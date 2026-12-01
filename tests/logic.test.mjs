@@ -252,13 +252,13 @@ test('raw newlines and single-backslash paths do not throw the verdict away', ()
 
   // A single backslash is not a legal escape, yet it is how Windows paths get
   // written. `\新` would otherwise sink the whole object.
-  const win = '{"passed":true,"reason":"已写入 D:\\新建文件夹\\灯.docx 并复核","left":[]}'
+  const win = '{"passed":true,"reason":"已写入 C:\\work\\story.docx 并复核","left":[]}'
   const verdict = extractJson(win)
   assert.equal(verdict.passed, true)
-  assert.ok(verdict.reason.includes('D:\\新建文件夹\\灯.docx'))
+  assert.ok(verdict.reason.includes('C:\\work\\story.docx'))
 
   // Both faults at once, and cut off mid-string: still a usable verdict.
-  const both = '{"passed":false,"reason":"已写入 D:\\新建文件夹\\灯.docx\n但仍缺结尾'
+  const both = '{"passed":false,"reason":"已写入 C:\\work\\story.docx\n但仍缺结尾'
   const repaired = extractJson(both)
   assert.ok(repaired)
   assert.equal(repaired.passed, false)

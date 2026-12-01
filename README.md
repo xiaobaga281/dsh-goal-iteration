@@ -4,6 +4,18 @@
 
 解决的不是「判完成」，而是「目标指导性逐轮衰减」——用户给了总目标，每轮只完成一小块，几轮之后目标已经没人记得原来要什么了。
 
+## 宣传图
+
+四张宣传图同时收进 npm 包（`promo/*.png`）和 GitHub 仓库；下面用固定版本 CDN 引用，README 与 npm 页读取同一份发布物。图源说明见 `promo/README.md`。
+
+| 目标自迭代 | 一轮要过六道关 |
+| --- | --- |
+| ![目标自迭代主视觉](https://cdn.jsdelivr.net/npm/dsh-goal-iteration@2.27.1/promo/01-hero.png) | ![一轮要过六道关](https://cdn.jsdelivr.net/npm/dsh-goal-iteration@2.27.1/promo/02-mechanism.png) |
+
+| 那一行自己会说真话 | 它修的不是「完成」 |
+| --- | --- |
+| ![那一行自己会说真话](https://cdn.jsdelivr.net/npm/dsh-goal-iteration@2.27.1/promo/03-frontend.png) | ![它修的不是「完成」](https://cdn.jsdelivr.net/npm/dsh-goal-iteration@2.27.1/promo/04-why.png) |
+
 ## 机制
 
 **1. 目标是五段式文档，锚点逐字不改**

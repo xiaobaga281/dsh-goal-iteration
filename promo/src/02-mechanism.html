@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>底层机制</title>
+<link rel="stylesheet" href="poster.css">
+<style>
+  .mech-eb{position:absolute;left:96px;top:106px}
+  .mech-h2{position:absolute;left:94px;top:132px}
+  .mech-sub{position:absolute;left:98px;top:212px;width:780px}
+  .mech-meta{position:absolute;right:96px;top:126px;text-align:right;font-family:var(--mono);
+    font-size:9.5px;line-height:2.1;letter-spacing:.16em;color:var(--fg3)}
+  .mech-meta b{color:rgba(111,215,255,.7);font-weight:400}
+</style>
+</head>
+<body>
+<div class="stage">
+  <div class="grid"></div>
+  <div class="grain"></div>
+
+  <div class="brand">
+    <svg width="22" height="22" viewBox="0 0 36 36" aria-hidden="true">
+      <defs><linearGradient id="bi" x1="0" y1="0" x2="1" y2="1">
+        <stop offset="0" stop-color="#4f8cff"/><stop offset="1" stop-color="#7b5cff"/></linearGradient></defs>
+      <path d="M28 11a12 12 0 1 0 1.4 9" fill="none" stroke="url(#bi)" stroke-width="3.2" stroke-linecap="round"/>
+      <path d="M28 6v6h-6" fill="none" stroke="url(#bi)" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
+      <circle cx="18" cy="18" r="3.6" fill="#7b5cff"/>
+      <circle cx="18" cy="18" r="1.5" fill="#fff" opacity=".9"/>
+    </svg>
+    <span class="nm">dsh-goal-iteration</span>
+    <span class="tag">DSH PLUGIN</span>
+  </div>
+  <div class="meta">v2.27.0 · 02 / 04</div>
+
+  <div class="eyebrow mech-eb">UNDERLYING MECHANISM · 底层机制</div>
+  <h2 class="h2 mech-h2">一轮，要过六道关</h2>
+  <p class="lede mech-sub">完成权不在执行模型手里：判决由<b>证据</b>决定，Host 在裁决前再核一遍。</p>
+  <div class="mech-meta"><b>146</b> TESTS · 6 SUITES<br>GOAL MODE · NATIVE</div>
+
+  <div class="pipe">
+    <div class="card">
+      <div class="no">01
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="#8fb6ff" stroke-width="1.4">
+          <rect x="4" y="10" width="16" height="10.5" rx="2"/><path d="M8 10V7.2A4 4 0 0 1 16 7.2V10"/>
+        </svg>
+      </div>
+      <div class="t">锚点</div>
+      <div class="d">只取该 goal 首个 create 的原文，<span class="nw">逐字</span>写进每一轮；之后任何 edit 都碰不到它。</div>
+      <div class="tag">不可改写</div>
+    </div>
+
+    <div class="card">
+      <div class="no">02
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="#8fb6ff" stroke-width="1.4">
+          <path d="M12 3 3 8l9 5 9-5-9-5Z"/><path d="m3 13 9 5 9-5"/>
+        </svg>
+      </div>
+      <div class="t">五段式目标</div>
+      <div class="d">锚点 / <span class="nw">上轮遗留</span> / <span class="nw">本轮焦点</span> / <span class="nw">上轮判决</span> / 验收；每轮整体重写，<span class="nw">锚段原样搬运</span>。</div>
+      <div class="tag">焦点只写一段</div>
+    </div>
+
+    <div class="card">
+      <div class="no">03
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="#8fb6ff" stroke-width="1.4">
+          <rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3"/><path d="M13 15h4"/>
+        </svg>
+      </div>
+      <div class="t">执行轮</div>
+      <div class="d">模型照目标干活；update_goal 的 complete / pause 被 guard 拦下，blocked 放行。</div>
+      <div class="tag">完成权收回</div>
+    </div>
+
+    <div class="card">
+      <div class="no">04
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="#8fb6ff" stroke-width="1.4">
+          <path d="M12 3 5 6v6c0 4.4 3 7.4 7 9 4-1.6 7-4.6 7-9V6l-7-3Z"/><circle cx="12" cy="11" r="2.6"/><path d="m12 13.6 0 3"/>
+        </svg>
+      </div>
+      <div class="t">独立验证器</div>
+      <div class="d">另一条模型，只读证据与产物；结算账本后只吐 JSON，anchorHits 逐字点名锚点。</div>
+      <div class="tag">对不上＝判决作废</div>
+    </div>
+
+    <div class="card">
+      <div class="no">05
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="#8fb6ff" stroke-width="1.4">
+          <path d="M4 4v16M20 4v16M4 9h16M4 15h16"/>
+        </svg>
+      </div>
+      <div class="t">Host 通过门</div>
+      <div class="d">账本、TODO、回读、产物现状、artifactRefs 全对齐，passed:true 才成立。</div>
+      <div class="tag">说通过不算</div>
+    </div>
+
+    <div class="card">
+      <div class="no">06
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="#8fb6ff" stroke-width="1.4">
+          <path d="M6 21V4M6 4h11l-2 4 2 4H6"/>
+        </svg>
+      </div>
+      <div class="t">判决落地</div>
+      <div class="d">通过→收工；未通过→写回<span class="nw">新焦点</span>，自动续轮；该停时停，账本留下。</div>
+      <div class="tag">绝不留半截</div>
+    </div>
+  </div>
+
+  <div class="gate">
+    <div class="lb">HOST GATE<b>裁决前再核一遍</b></div>
+    <div class="items">
+      <div class="it"><span class="ck">✓</span>锚点逐条有证据</div>
+      <div class="it"><span class="ck">✓</span>账本空 · TODO 清</div>
+      <div class="it"><span class="ck">✓</span>写入都有回读</div>
+      <div class="it"><span class="ck">✓</span>相关产物全 fresh</div>
+      <div class="it"><span class="ck">✓</span>artifactRefs 对上 hash</div>
+    </div>
+  </div>
+
+  <div class="panel doc">
+    <div class="phead"><span class="t">目标 = 五段式文档</span><span class="s">每轮整体重写 · 锚点不参与截断</span></div>
+    <div class="rows">
+      <div class="dr anchor"><span class="k">锚点·逐字不改</span><span class="v">做一个精美精致的、自行车骑鹈鹕的 HTML 页面</span></div>
+      <div class="dr"><span class="k">上轮遗留</span><span class="v">喙与车把还穿插着；车链没有画</span></div>
+      <div class="dr focus"><span class="k">本轮焦点</span><span class="v">把车链和脚踏画出来，修喙与车把的穿插<span class="pill">预算 2 / 4</span></span></div>
+      <div class="dr verdict"><span class="k">上轮判决</span><span class="v">未通过 · 对应锚点「自行车骑鹈鹕的 HTML 页面」· 路由 deepseek-chat</span></div>
+      <div class="dr"><span class="k">验收</span><span class="v">鹈鹕与自行车一眼可辨；车架 / 链条 / 辐条完整；光影统一</span></div>
+    </div>
+  </div>
+
+  <div class="panel stop">
+    <div class="phead"><span class="t">停，也要停得明白</span><span class="s">NEVER SILENT</span></div>
+    <div class="rows">
+      <div class="sr"><span class="dot"></span><span class="st"><b>预算用尽</b>：焦点上方标「预算用尽」，账本原样留给下一棒</span></div>
+      <div class="sr"><span class="dot"></span><span class="st"><b>账本连续 3 轮不变</b>：判停滞，写回账本并暂停</span></div>
+      <div class="sr"><span class="dot"></span><span class="st"><b>验证器故障 / 坏 JSON</b>：该轮不记为已审，点播放重审</span></div>
+      <div class="sr"><span class="dot"></span><span class="st"><b>方向漂移</b>：焦点对不上锚点任何一条 → 判未通过、留空焦点停机交人</span></div>
+      <div class="note">自动续轮若静默失败，表现和「插件没装」完全一样。所以停必须留着原因，也留着账本。</div>
+    </div>
+  </div>
+
+  <div class="foot">
+    <span>dsh-goal-iteration · MIT</span>
+    <span class="r"><span>docs/DESIGN.md</span><span>v2.27.0</span></span>
+  </div>
+
+  <div class="vig"></div>
+  <div class="corner tl"></div><div class="corner tr"></div><div class="corner bl"></div><div class="corner br"></div>
+</div>
+</body>
+</html>
+

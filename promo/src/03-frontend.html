@@ -1,0 +1,216 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>前端动效</title>
+<link rel="stylesheet" href="poster.css">
+<style>
+  .fe-eb{position:absolute;left:96px;top:106px}
+  .fe-h2{position:absolute;left:94px;top:132px}
+  .fe-sub{position:absolute;left:98px;top:212px;width:820px}
+  .fe-meta{position:absolute;right:96px;top:126px;text-align:right;font-family:var(--mono);
+    font-size:9.5px;line-height:2.1;letter-spacing:.16em;color:var(--fg3)}
+  .fe-meta b{color:rgba(111,215,255,.7);font-weight:400}
+
+  .chat{left:96px;top:250px;width:872px;height:426px}
+  .chat .phead{padding:18px 24px 12px;border-bottom:1px solid rgba(255,255,255,.06)}
+  .chat .phead .t{font-family:var(--mono);font-size:10px;letter-spacing:.14em;color:var(--fg2)}
+  .chat .phead .s{font-size:9px}
+  .chat .body{padding:10px 24px 0}
+  .turnbar{display:flex;align-items:center;gap:8px;height:18px;font-family:var(--mono);
+    font-size:9px;letter-spacing:.12em;color:var(--fg3)}
+  .turnbar .tri{width:0;height:0;border-left:4px solid rgba(111,215,255,.55);
+    border-top:3px solid transparent;border-bottom:3px solid transparent}
+  .turnbar .n{margin-left:auto;color:rgba(242,244,247,.24)}
+  .msg{padding:9px 0 6px 0;font-size:12px;line-height:1.9;color:var(--fg3)}
+  .msg .ev{display:inline-flex;align-items:center;gap:6px;margin-left:8px;padding:1px 7px;
+    border:1px solid rgba(99,217,166,.22);border-radius:3px;font-family:var(--mono);font-size:8.5px;
+    letter-spacing:.06em;color:rgba(99,217,166,.8);vertical-align:1px}
+  .rowblock{position:relative;display:block;padding:6px 0 10px}
+  .rowblock .girow{height:34px;--rule:rgba(255,255,255,.30)}
+  .rowblock .girow.done .lab{color:var(--done)}
+  .rowblock .girow .lab{font-size:14px;letter-spacing:.3em;margin-right:-.3em;color:rgba(242,244,247,.46)}
+  .verdictbox{margin:2px 0 0 10px;padding:8px 0 8px 14px;border-left:1px solid rgba(255,255,255,.09);
+    display:grid;grid-template-columns:62px 1fr;gap:4px 16px;font-size:11px;line-height:1.6;color:var(--fg2)}
+  .verdictbox .k{font-family:var(--mono);font-size:9px;letter-spacing:.1em;color:rgba(242,244,247,.34);padding-top:2px}
+  .verdictbox .v{min-width:0}
+  .verdictbox .bad{color:rgba(227,166,72,.92)}
+  .verdictbox .ok{color:rgba(99,217,166,.9)}
+  .chat .hint{margin-top:4px;font-family:var(--mono);font-size:9.5px;letter-spacing:.1em;color:rgba(242,244,247,.3)}
+  .chat .pos{position:absolute;left:24px;right:24px;bottom:14px;padding-top:9px;border-top:1px solid rgba(255,255,255,.05);
+    font-family:var(--mono);font-size:9px;letter-spacing:.1em;color:rgba(242,244,247,.34)}
+
+  .states{left:992px;top:250px;width:512px;height:426px}
+  .states .phead{padding:18px 24px 12px;border-bottom:1px solid rgba(255,255,255,.06)}
+  .stlist{padding:4px 24px 0}
+  .st{display:grid;grid-template-columns:10px 1fr auto;gap:4px 12px;padding:10px 0;
+    border-bottom:1px solid rgba(255,255,255,.05);align-items:baseline}
+  .st:last-child{border-bottom:0}
+  .st .dot{width:5px;height:5px;border-radius:50%;background:var(--c);box-shadow:0 0 8px var(--c);
+    transform:translateY(-2px)}
+  .st .l{font-size:12.5px;letter-spacing:.06em;color:var(--fg);font-weight:500}
+  .st .h{font-family:var(--mono);font-size:8.5px;letter-spacing:.04em;color:var(--fg3)}
+  .st .m{grid-column:2/4;font-size:10px;line-height:1.5;color:var(--fg3);margin-top:-1px}
+  .st .m b{color:var(--fg2);font-weight:400}
+  .states .note{padding:10px 24px 0;font-size:10px;line-height:1.6;color:rgba(242,244,247,.32)}
+
+  .story{position:absolute;left:96px;top:700px;width:1408px;height:128px;display:flex;gap:30px;align-items:flex-start}
+  .frames{display:flex;flex-direction:column;flex:0 0 912px}
+  .frow{display:flex;gap:18px}
+  .frame{width:292px}
+  .frame .t{font-family:var(--mono);font-size:9.5px;letter-spacing:.12em;color:var(--fg3);margin-bottom:7px;
+    display:flex;justify-content:space-between}
+  .frame .t b{color:rgba(111,215,255,.78);font-weight:400}
+  .mini{position:relative;height:34px;display:flex;align-items:center;gap:10px}
+  .mini .ln{flex:1 1 0;height:1px;background:rgba(255,255,255,.26)}
+  .mini .ln.l,.mini .ln.r{background:rgba(255,255,255,.26)}
+  .mini .lab{font-size:11px;letter-spacing:.26em;margin-right:-.26em;color:rgba(242,244,247,.52);white-space:nowrap}
+  .mini .hl{position:absolute;inset:0;display:flex;align-items:center;gap:10px;
+    -webkit-mask-image:linear-gradient(90deg,transparent 0%,#000 40%,#000 60%,transparent 100%);
+    mask-image:linear-gradient(90deg,transparent 0%,#000 40%,#000 60%,transparent 100%);
+    -webkit-mask-size:22% 100%;mask-size:22% 100%;
+    -webkit-mask-position:var(--p,50%) 0;mask-position:var(--p,50%) 0;
+    -webkit-mask-repeat:no-repeat;mask-repeat:no-repeat}
+  .mini .hl .ln.l{background:linear-gradient(90deg,transparent,#6FD7FF);filter:drop-shadow(0 0 3px rgba(111,215,255,.8))}
+  .mini .hl .ln.r{background:linear-gradient(270deg,transparent,#6FD7FF);filter:drop-shadow(0 0 3px rgba(111,215,255,.8))}
+  .mini .hl .lab{color:#fff;text-shadow:0 0 8px rgba(111,215,255,.9)}
+  .rail{position:relative;height:1px;margin-top:22px;background:rgba(255,255,255,.10)}
+  .rail .tick{position:absolute;top:-2px;width:1px;height:5px;background:rgba(255,255,255,.26)}
+  .rail .tick span{position:absolute;top:10px;left:0;transform:translateX(-50%);font-family:var(--mono);
+    font-size:8px;letter-spacing:.1em;color:var(--fg3);white-space:nowrap}
+  .rail .tick.first span{transform:none;left:-1px}
+  .rail .tick.end span{transform:translateX(-100%)}
+  .rail .end span{color:rgba(111,215,255,.75)}
+  .story .txt{flex:1 1 auto;padding-left:26px;border-left:1px solid rgba(255,255,255,.08);padding-top:1px}
+  .story .txt .h{font-size:14px;font-weight:600;letter-spacing:.04em;color:var(--fg)}
+  .story .txt p{font-size:10.5px;line-height:1.8;color:var(--fg2);margin-top:7px;max-width:420px}
+  .story .txt code{font-family:var(--mono);font-size:9.5px;color:rgba(111,215,255,.8)}
+</style>
+</head>
+<body>
+<div class="stage">
+  <div class="grid"></div>
+  <div class="grain"></div>
+
+  <div class="brand">
+    <svg width="22" height="22" viewBox="0 0 36 36" aria-hidden="true">
+      <defs><linearGradient id="bi" x1="0" y1="0" x2="1" y2="1">
+        <stop offset="0" stop-color="#4f8cff"/><stop offset="1" stop-color="#7b5cff"/></linearGradient></defs>
+      <path d="M28 11a12 12 0 1 0 1.4 9" fill="none" stroke="url(#bi)" stroke-width="3.2" stroke-linecap="round"/>
+      <path d="M28 6v6h-6" fill="none" stroke="url(#bi)" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
+      <circle cx="18" cy="18" r="3.6" fill="#7b5cff"/>
+      <circle cx="18" cy="18" r="1.5" fill="#fff" opacity=".9"/>
+    </svg>
+    <span class="nm">dsh-goal-iteration</span>
+    <span class="tag">DSH PLUGIN</span>
+  </div>
+  <div class="meta">v2.27.0 · 03 / 04</div>
+
+  <div class="eyebrow fe-eb">FRONTEND · 对话流里的一行</div>
+  <h2 class="h2 fe-h2">那一行，自己会说真话</h2>
+  <p class="lede fe-sub">状态说的不是「第几轮」，而是<b>目标有没有被重写</b>；颜色说的不是情绪，是判决走到哪。</p>
+  <div class="fe-meta"><b>CSS</b> MASK · NO LIGHT BAND<br>1.5s / 1.45s / .4s</div>
+
+  <div class="panel chat">
+    <div class="phead"><span class="t">会话 · 目标模式</span><span class="s">goal · rev 7 · phase active</span></div>
+    <div class="body">
+      <div class="turnbar"><i class="tri"></i>继续执行目标 · 第 3 / 8 轮<span class="n">turn/start</span></div>
+      <div class="msg">补齐车链齿形，喙与车把改为前后遮挡。<span class="ev">bike.html · 已写入 · 已回读</span></div>
+
+      <div class="rowblock">
+        <div class="girow" style="--sweep:50%">
+          <i class="ln l"></i><b class="lab">目标自迭代</b><i class="ln r"></i>
+          <div class="hl"><i class="ln l"></i><b class="lab">目标自迭代</b><i class="ln r"></i></div>
+        </div>
+      </div>
+
+      <div class="turnbar" style="margin-top:2px"><i class="tri"></i>继续执行目标 · 第 4 / 8 轮<span class="n">turn/start</span></div>
+      <div class="msg" style="padding:7px 0 2px">试着把光影与色温统一到同一套。</div>
+
+      <div class="rowblock" style="padding-top:2px">
+        <div class="girow done">
+          <i class="ln l"></i><b class="lab">目标已迭代</b><i class="ln r"></i>
+        </div>
+        <div class="verdictbox">
+          <span class="k">判决</span><span class="v bad">未通过 · 锚点条款已点名</span>
+          <span class="k">对应锚点</span><span class="v">做一个精美精致的、自行车骑鹈鹕的 HTML 页面</span>
+          <span class="k">理由</span><span class="v">链条只有轮廓，没有齿形；喙与车把仍互相穿插</span>
+          <span class="k">路由</span><span class="v ok">deepseek/deepseek-chat</span>
+        </div>
+      </div>
+
+      <div class="hint">整行是按钮：Enter / 空格 / 点击 → 展开判决，不必翻诊断文件</div>
+    </div>
+    <div class="pos">行挂在 turn/end.seq + 0.2 · groupTree: turn · 每一轮都有自己的一行</div>
+  </div>
+
+  <div class="panel states">
+    <div class="phead"><span class="t">五种说法</span><span class="s">ROW STATES</span></div>
+    <div class="stlist">
+      <div class="st"><span class="dot" style="--c:#6FD7FF"></span><span class="l">目标自迭代</span><span class="h">#6FD7FF</span>
+        <span class="m">最新一轮、判决未落地 · <b>扫光 1.5s 循环</b></span></div>
+      <div class="st"><span class="dot" style="--c:#63D9A6"></span><span class="l">目标已迭代</span><span class="h">#63D9A6</span>
+        <span class="m">被审计过、objective 已改写 · <b>末次扫光 1.45s</b></span></div>
+      <div class="st"><span class="dot" style="--c:#E3A648"></span><span class="l">目标已暂停</span><span class="h">#E3A648</span>
+        <span class="m">phase = paused · <b>扫光原地淡出 .4s</b></span></div>
+      <div class="st"><span class="dot" style="--c:#F2765B"></span><span class="l">目标受阻</span><span class="h">#F2765B</span>
+        <span class="m">执行模型自己说走不下去 · <b>淡出 .4s</b></span></div>
+      <div class="st"><span class="dot" style="--c:#63D9A6"></span><span class="l">目标无需迭代</span><span class="h">#63D9A6</span>
+        <span class="m">首轮或收口轮直接通过、从未改写 · <b>无扫光 · 共 N 轮 · 账本已清</b></span></div>
+    </div>
+    <div class="note" style="border-top:1px solid rgba(255,255,255,.06);padding-top:10px">
+      <b style="color:rgba(242,244,247,.45);font-weight:400">不画</b>：非最新轮且判决未落地；未审计的轮（aborted / max-tokens / error）不画任何行。<br>
+      颜色全部走宿主主题别名，浅色主题跟随宿主；扫光只点亮线和字，不留光带。
+    </div>
+  </div>
+
+  <div class="story">
+    <div class="frames">
+      <div class="frow">
+        <div class="frame">
+          <div class="t"><b>① 入场 · 0.15s</b><span>MASK 6%</span></div>
+          <div class="mini" style="--p:6%">
+            <i class="ln l"></i><b class="lab">目标自迭代</b><i class="ln r"></i>
+            <div class="hl"><i class="ln l"></i><b class="lab">目标自迭代</b><i class="ln r"></i></div>
+          </div>
+        </div>
+        <div class="frame">
+          <div class="t"><b>② 行进 · 0.75s</b><span>MASK 50%</span></div>
+          <div class="mini" style="--p:50%">
+            <i class="ln l"></i><b class="lab">目标自迭代</b><i class="ln r"></i>
+            <div class="hl"><i class="ln l"></i><b class="lab">目标自迭代</b><i class="ln r"></i></div>
+          </div>
+        </div>
+        <div class="frame">
+          <div class="t"><b>③ 退场 · 1.28s</b><span>MASK 88%</span></div>
+          <div class="mini" style="--p:88%">
+            <i class="ln l"></i><b class="lab">目标自迭代</b><i class="ln r"></i>
+            <div class="hl"><i class="ln l"></i><b class="lab">目标自迭代</b><i class="ln r"></i></div>
+          </div>
+        </div>
+      </div>
+      <div class="rail">
+        <span class="tick first" style="left:0"><span>0.00</span></span>
+        <span class="tick" style="left:50%"><span>0.75</span></span>
+        <span class="tick" style="left:84%"><span>1.28</span></span>
+        <span class="tick end" style="left:100%"><span>1.50s · infinite</span></span>
+      </div>
+    </div>
+    <div class="txt">
+      <div class="h">扫光不是光带</div>
+      <p>一枚 <code>22%</code> 宽的窄窗遮罩压在同一行的副本上平移，只有被扫到的规则线与字自己亮起；落地时走完最后一趟再退出，字交叉换位落成薄荷绿。</p>
+      <p style="color:rgba(242,244,247,.34)"><code>1.5s</code> · <code>cubic-bezier(.45,0,.55,1)</code> · 落地末次 1.45s</p>
+    </div>
+  </div>
+
+  <div class="foot">
+    <span>dsh-goal-iteration · MIT</span>
+    <span class="r"><span>src/client.js</span><span>docs/DESIGN.md</span><span>v2.27.0</span></span>
+  </div>
+
+  <div class="vig"></div>
+  <div class="corner tl"></div><div class="corner tr"></div><div class="corner bl"></div><div class="corner br"></div>
+</div>
+</body>
+</html>
+
