@@ -20,23 +20,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          registry-url: https://registry.npmjs.org
-
-      - name: Fetch published npm release
+      - name: Download published npm release
         run: |
-          for i in 1 2 3 4 5 6; do
-            npm pack dsh-goal-iteration@2.27.0 --pack-destination /tmp && exit 0
-            sleep 15
-          done
-          exit 1
+          curl --fail --location --retry 6 --retry-delay 10 \
+            https://registry.npmjs.org/dsh-goal-iteration/-/dsh-goal-iteration-2.27.0.tgz \
+            -o /tmp/dsh-goal-iteration-2.27.0.tgz
+          mkdir -p /tmp/release
+          tar -xzf /tmp/dsh-goal-iteration-2.27.0.tgz -C /tmp/release
 
       - name: Unpack release over the repository
         run: |
-          rm -rf /tmp/release && mkdir -p /tmp/release
-          tar -xzf /tmp/dsh-goal-iteration-2.27.0.tgz -C /tmp/release
           rsync -a --exclude .git --exclude .github --exclude .gitignore /tmp/release/package/ ./
 
       - name: Commit synced files
