@@ -7,9 +7,11 @@
 | 文件 | 职责 |
 | --- | --- |
 | `index.js` | Host 半：完成权守卫、按 agent 注册的系统提示段、轮末验证、路由回退、判决落地、诊断轮转；注册 `goal-iteration` 投影；轮数上限与配置的跟进（`budgetPatch`：建目标必对齐、`resume` 与审计开头向上跟进、永不低于已用轮数）、停机时留一轮余量（`parkPatch`）、`resume` 时归一化被恢复的停机目标 |
-| `logic.js` | 纯函数：objective 五段解析/合成、判决段的写与读（含 `anchorHits`）、`quoteAnchor` 锚点条款核对、`PARK` 停机标记、`unparkObjective`、锚点查找、证据与待办收集、引用路径核验、历史与停滞、提示词、JSON 解析、轮投影的折叠（`emptyRounds` / `foldRounds` / `roundsView` / 两个 schema） |
+| `logic.js` | 纯函数：objective 五段解析/合成、判决段的写与读（含 `anchorHits`、`artifactRefs`）、`quoteAnchor` 锚点条款核对、`PARK` 停机标记、`unparkObjective`、锚点查找、证据与待办收集、引用路径核验、历史与停滞、提示词、JSON 解析、轮投影的折叠（`emptyRounds` / `foldRounds` / `roundsView` / 两个 schema） |
+| `artifacts.js` | 产物审计：从本轮 tool call 提取写入/回读/检查、按当前磁盘状态生成 manifest（fresh / stale / missing / unreadable / unchecked）、原子 sidecar、有界文本读取、Host 侧通过门 `gateVerdict` |
 | `client.js` | Client 半：对话流里的那一行（六种状态 + 可展开的判决），以及插件页里本行的配置页 |
 | `tests/logic.test.mjs` | `logic.js` 的单元测试，`node --test` 直接跑 |
+| `tests/artifacts.test.mjs` | 产物审计：写入/补丁路径提取、只写不读拒绝、读/验证命令、`echo` 不算、stale/missing/unchecked、图片/密钥/忽略目录/越界、上限、goal 隔离的 sidecar 往返、判决引用 |
 | `tests/host.test.mjs` | Host 装配冒烟测试：用假 DSH 包加载 `index.js`，验证守卫、按 agent 注册的提示段及其生命周期、schema↔配置页对照 |
 | `tests/verdict.test.mjs` | 驱动 `apply()` 跑 `turn/end`，覆盖全部判决分支、路由回退与跳过条件 |
 | `tests/projection.test.mjs` | 投影与 `goal/changed` 的两处纠正：折叠（预算 edit 不是改写、无目标会话 `turn/start` 不换对象）、落地归属、被停的轮不抢下一轮、判决挂哪一轮、引用稳定、两个 schema 永不抛、真实四轮流、恢复归一化、预算对齐（建目标 / 恢复 / 审计三处跟进、停机留余量）、审计读投影 |
@@ -36,7 +38,7 @@ turn/end             ← 本插件在这里介入
        ├─ sessions.flush → snapshotEvents
        ├─ 解析锚点 / 账本 / 焦点 / 验收 / 判决 / TODO / 被移除待办 / 历史 / 证据
        ├─ 路由列表：[配置路由（若未记为坏）, 会话路由]   各自独立超时
-       ├─ 独立 LLM 调用（无工具），坏 JSON / 没点名锚点 → 同路由带补充要求再问一次；打不通则试下一条
+       ├─ 独立验证器调用（默认带只读产物工具；没有工具通道时降级为纯文本证据），坏 JSON / 没点名锚点 → 同路由带补充要求再问一次；打不通则试下一条
        ├─ normalizeVerdict → quoteAnchor（只留逐字命中的锚点条款）→ verifyCitedPaths（点名的绝对路径不存在就强制未通过）
        └─ applyVerdict
             ├─ passed && 账本非空  → 改读为 failed
@@ -78,9 +80,22 @@ session append cannot reenter while another append is being published
 
 `buildVerifierInput` 按这个顺序给：锚点 → 上轮遗留 → 历次改写（最近 4 次）→ 【停滞警告】（若有）→ 执行模型自述 → 【预算告急/用尽】（若有）→ 本轮焦点 → 验收 → TODO → 被移除待办 → 轮次 → 证据。2.23 起按轮裁剪：第一轮（无历次改写、无账本）整段省略「历次改写」；没有 TODO 也没有被移除的待办时整段省略，不再用三行占位。
 
-`normalizeVerdict`：`left` / `missing` cap 24，`acceptance` cap 6。cap 是防跑飞，不是预算——溢出由 `composeObjective` 计数处理。
+`normalizeVerdict`：`left` / `missing` cap 24，`acceptance` cap 6；另记 `leftSpecified`，区分「验证器显式写了 `left`（包括 `[]`）」与「完全漏写」。显式空账本才允许清空 carried，漏写仍按上一轮账本保守带回。cap 是防跑飞，不是预算——溢出由 `composeObjective` 计数处理。
 
 `verifyCitedPaths(reason, exists)` 接在 `normalizeVerdict` 之后：`citedPaths` 只读盘符路径、以扩展名结尾的 POSIX 绝对路径、显式 `./`/`../` 相对路径三种形态（`http://`、`a/b`、`1/2` 都不算），只核对**绝对**的那部分是否 `existsSync`，缺一个就返回 `missing`，调用方强制 `passed: false` 并把「引用路径不存在：…」追加进 reason。账本里的路径不查（那是「还欠」的清单），相对路径也不查（按宿主 cwd 解析会冤判）。
+
+**产物现状（2.26）。** 验证器不再只读本轮文本证据。`maybeVerify` 在 `flush` 之后调用 `scanArtifacts`：
+
+1. `collectWrites` 只认 `tool/call` 里写工具（`write` / `edit` / `apply_patch` / …）的路径字段、路径数组和补丁头；相对路径按会话 `header.cwd` 解析（`resolveSessionWorkspace` 还认最新 `working-directory/change`，`process.cwd()` 只作兜底），越界、`node_modules`、`.git`、密钥类文件不登记。`collectObserved` 另外把显式 `present` 的交付和成功 shell 结果里点名的现有文件纳入候选——python-docx 的 `saved ...docx` 就靠这条；候选本身不算写入，仍要回读/验证。
+2. `collectReadbacks` 认读工具的路径，以及**读/验证命令**里出现的路径；工具的 `isError` 结果不算回读，`echo`、`test -f` 这类只打印/只探存在的命令也不算。`collectChecks` 记录本轮 shell 命令、`isError` / 可选 `exitCode` 与输出 hash（最多 8 条）。
+3. 每个路径 `snapshotFile` 取当前 hash/size，与上一轮 manifest 比：本轮写过 → `fresh`；外部改动 → `stale`；文件没了 → `missing`；图片/二进制 → `unreadable`；旧条目没有 hash 可对 → `unchecked`。`readback` 只认**写入之后**的本轮读回、命令里点名该路径、或成功的 test/build/lint/render 类命令；写之前的读、`echo`、`test -f` 都不算，旧轮的 `readback` 也不会替本轮写入作证。最后（及倒数第二轮）`forceRefresh` 重新探测所有相关文本/HTML/DOCX 产物（重算 hash、刷新摘录）。DOCX 通过 ZIP 中央目录取 `word/document.xml`、解压后压成纯文本；`.doc` / 图片 / PDF 仍是 `unreadable`。
+4. manifest 原子写 `~/.dsh/goal-iteration-artifacts/<session>.json`（`DSH_GOAL_ITERATION_HOME` 可改根），带 `goalId`，同一会话换目标时不会继承上一个目标的清单；最多 64 条。`artifactSection` 把当前状态、hash、大小、轮次、是否回读和**新鲜文本/HTML/DOCX 摘录**放进验证器输入，总字符受 `maxArtifactTotalChars` 限制。
+
+**Host 门，不是提示词门。** `gateVerdict` 在 `applyVerdict` 之前跑：`passed:true` 时，本轮每个写入必须有回读/成功验证命令；所有 `relevant` 产物不能是 `stale` / `missing` / `unreadable` / `unchecked`，且必须已经有过回读或验证结果；所有 relevant 的文本/HTML/DOCX 产物还必须出现在本轮 `read_artifact` 的 `readIds` 里（只 `list_artifacts`、只看摘录、只信执行模型自述都不算）；有 relevant 产物时 `artifactRefs` 必须非空，至少一项指向相关产物，每一项的 id 存在、hash 与当前文件一致（接受产物现状里显示的至少 8 位前缀）、状态为 `fresh`。门在裁决前会再次 `snapshotFile` 重算所有 relevant 产物的 hash——扫描之后、模型回答期间被改掉的文件同样按 `stale` 拒绝。任何一条不成立就把 `passed` 改 `false`，reason 追加「产物检查：…」。这样「上一轮产物现在被改坏了」不会再因为本轮没重新读写而过审；「没读产物就判通过」也不会过。
+
+**只读产物工具（P1b）。** `callVerifier` 从一次性调用变成最多 4 次模型往返：模型可以调用 `list_artifacts`（只列清单元数据）和 `read_artifact`（按 id 读文本/HTML/DOCX 片段，单次 ≤8 KB，整轮 ≤48 KB，最多 `maxArtifactToolCalls` 次，默认 12）。工具只读 manifest 内、仍在工作区、非密钥、非二进制的文件（DOCX 例外：抽取正文）；Host 执行后把结果作为 tool 消息回填，读取会刷新该条 hash/状态并把 id 记入 `readIds`。验证器第一次给出判决时若还有 relevant 产物没读，同路由带缺失 id 清单再跑一次（已读 id 不再要求）；仍不读则 Host 门拒绝，并把下一焦点写成逐项读取，而不是直接停死。路由不支持工具时第一次请求失败即降级为纯文本；工具预算用尽后最后一轮撤掉工具，逼模型按已有证据输出 JSON。`ctx.llm.prepareCall` 的一次性 dispatch 限制在这里不适用：每个往返走 `ctx.llm.stream`，prepareCall 只用于校验路由和取配置。诊断步骤 `artifact-scan` / `artifact-tool-call` / `artifact-tool-denied` / `artifact-tool-cap` / `artifact-gate` / `verify-retry`（`why: artifacts-unread`）。
+
+**视觉（P2）没有假装。** 图片/二进制产物只登记 hash、大小和 `unreadable`，不把「文件存在」当「画面合格」；验证器路由没有图像块通道时，这类产物不能支撑 `passed:true`。截图语义判断要等宿主提供视觉附件通道，本版不做主观审美评分，也不自行起浏览器。
 
 **判决必须点名锚点（2.24）。** 验证器输出多一个 `anchorHits`：逐字引用锚点原文中本轮证据对照过的条款片段，1–6 条。它在验证器循环里就核：回复可用 = `extractJson` 解得开 **且** `quoteAnchor(normalizeVerdict(parsed).anchorHits, anchor).length > 0`。`quoteAnchor` 两侧去掉所有空白后 `includes`（锚点在目标里可能被折行、引用没有），丢非字符串 / 空 / 重复 / 非逐字的项，锚点为空返回 `[]`。一条都对不上与坏 JSON 走同一条路：`retried` 单标志，同一路由 `attempts.splice(index + 1, 0, attempt)` 再问一次，仍不行就抛 → 验证器故障停机（不走回退路由——是模型答得不对，不是路由坏）。再问时 prompt = 原 input + `ANCHOR_RETRY_NOTE`（只对「没点名锚点」附注；坏 JSON 不附，因为它缺的不是提醒），超时按 prompt 长度算。诊断 `verify-retry` 带 `why`。循环结束后写入的 `anchorHits` 只保留逐字命中的项，所以目标里与展开面板里的「对应锚点」只会有用户自己的话。为什么要这条：锚点逐字不改、每轮注入、验证器 schema 碰不到，这些都是硬保证，但没有东西要求验证器**说自己对照了锚点的哪一句**——判决理由可以写得很像样却与锚点一字不沾。`anchorHits` 把「对照过」变成可核对的声明；提示词同时要求：焦点对不上锚点任何一条 = 方向漂了 → `passed:false`、`nextFocus:''` 停机交人。**自定义 `system` 提示必须要求输出 `anchorHits`**，否则每次判决都被当不可读判决停机。
 
@@ -92,7 +107,7 @@ session append cannot reenter while another append is being published
 2. goal id / revision 不匹配 → 跳过（CAS）。
 3. phase 非 active → 跳过（人已暂停/阻塞）。
 4. `passed && nextCarried.length > 0` → 改读为 failed，reason 追加「账本仍有 N 项未结，不允许通过」。
-5. `passed` → complete。
+5. `passed` → 先把带 reason/anchorHits/route 的 `passed` 判决写回 objective，再 `complete`。投影从 objective 读通过理由；旧目标没有这段时保持空理由，不借用上一轮失败段。写回失败仍会 complete，但会留 `could not edit goal` 警告。
 6. `stopped` 三选一：无 focus / `round >= maxRounds` / `detectStall`。写回账本 + notice + pause。这笔 `edit` 走 `parkPatch`：若 `roundsStarted + 1 > maxGoalRounds`，同一笔里把上限留一轮余量——否则预算用尽一停，播放键永远按不下去。验证器崩溃的停机路径（`verify-failed`）也走它。
 7. 否则 iterate：`remaining = maxRounds - round`，`remaining <= 2` 时加预算 notice；edit → resume。
 

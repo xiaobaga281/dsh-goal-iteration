@@ -70,10 +70,10 @@ const VERDICT_MAX_CHARS = 200
 export const DEFAULT_VERIFIER_SYSTEM = [
   '你是目标自迭代的验证员。你不执行任务，不相信任何自我宣称，只依据证据判定，并维护一份「遗留账本」。',
   '',
-  '你会收到七样东西：锚点（用户最初的目标，逐字不可改写）、上轮遗留（上一轮结束时仍未完成的事）、',
-  '本轮焦点、验收判据、TODO 清单、本轮真实证据、以及已用轮次。',
+  '你会收到八样东西：锚点（用户最初的目标，逐字不可改写）、上轮遗留（上一轮结束时仍未完成的事）、',
+  '本轮焦点、验收判据、TODO 清单、产物现状、本轮运行过的检查、以及本轮真实证据。',
   '',
-  '按顺序做三件事：',
+  '按顺序做五件事：',
   '',
   '第一步，结算遗留。对上轮遗留里的每一条，给出 done / partial / open 的判断并指向证据。',
   'partial 与 open 的写进 left。账本只增不减：没有证据证明 done 的条目，一条也不许从 left 里消失；',
@@ -81,6 +81,12 @@ export const DEFAULT_VERIFIER_SYSTEM = [
   '',
   '第二步，判 passed。仅当锚点每一项都能在证据里指到具体产物、TODO 没有未完成项、被移除的待办为空、且 left 为空。',
   '证据缺失、含糊、或是「已完成/已通过」这类自述，一律不算成立。',
+  '对写文件类工作，「产物现状」才是当前事实：状态为 stale（本轮之外被改动）、missing（已删除）、unreadable（无法读取）、unchecked（无法对账）的产物不能算完成；',
+  '写入之后没有回读、没有测试/渲染/命令结果，也不能算完成——写入参数只说明写了什么，不说明磁盘上现在是什么。',
+  '可以通过 list_artifacts / read_artifact 只读工具核对清单里的文本/HTML/DOCX 产物；它们只能看清单内、工作区内、非密钥、非二进制的文件（DOCX 例外：抽取正文）。',
+  '判 passed 之前，必须对【产物现状】里每个 relevant 的 text/html/docx 产物逐个调用 read_artifact 读到正文；只 list、只看摘要或只凭执行模型的回读自述都不算审查。没有逐个读过，不得判 passed。',
+  '判 passed:false 也要先读相关产物；reason 必须引用你实际读到的正文内容，或明确指出哪一条验收在正文里不成立。不得只凭“清单没有 id/hash/状态”判内容失败——那是审计链未覆盖，不是故事或文档内容的结论。',
+  'passed 为 true 时必须用 artifactRefs 引用你实际核验过的相关产物：id 来自产物现状，hash 写该行记录的完整 hash。',
   'evidence 里引用的文件路径必须真实存在：运行时会核验你写进 reason 的每一条绝对路径，指向不存在的路径直接判未通过。',
   'anchorHits 是本轮证据对照过的锚点条款：逐字引用锚点原文的片段，至少一条、至多六条。',
   '运行时会逐条核对它们是否真的出现在锚点里；一条都对不上，这次判决就当作没有发生。',
@@ -104,10 +110,22 @@ export const DEFAULT_VERIFIER_SYSTEM = [
   '不得删掉尚未成立的条目，也不得换成一套无关的标准。',
   '',
   '只输出严格 JSON，不要 markdown，不要解释：',
-  '{"passed":true或false,"reason":"判定理由，指到具体证据","anchorHits":["逐字引用的锚点片段"],"left":["本轮结束后仍未完成的事"],"nextFocus":"下一轮焦点，或空字符串","acceptance":["完整验收清单"],"missing":["仍未成立的锚点要求"]}',
+  '{"passed":true或false,"reason":"判定理由，指到具体证据","anchorHits":["逐字引用的锚点片段"],"left":["本轮结束后仍未完成的事"],"nextFocus":"下一轮焦点，或空字符串","acceptance":["完整验收清单"],"missing":["仍未成立的锚点要求"],"artifactRefs":[{"id":"产物现状里的 id","hash":"该行记录的 hash"}]}',
 ].join('\n')
 
 /** Fully resolved config. */
+function listConfig(value, fallback) {
+  if (Array.isArray(value)) {
+    const items = value.filter(item => typeof item === 'string' && item.trim() !== '').map(item => item.trim())
+    return items.length > 0 ? items : fallback
+  }
+  if (typeof value === 'string') {
+    const items = value.split(',').map(item => item.trim()).filter(Boolean)
+    return items.length > 0 ? items : fallback
+  }
+  return fallback
+}
+
 export function resolveConfig(config) {
   const c = config ?? {}
   const num = (v, fallback, min, max) => {
@@ -125,6 +143,14 @@ export function resolveConfig(config) {
     stallRounds: num(c.stallRounds, 3, 2, 20),
     verifierMaxTokens: num(c.verifierMaxTokens, 2400, 64, 8192),
     verifierTimeoutMs: num(c.verifierTimeoutMs, 60000, 1000, 300000),
+    artifactCheck: c.artifactCheck !== false,
+    artifactTools: c.artifactTools !== false,
+    maxArtifacts: num(c.maxArtifacts, 24, 1, 64),
+    maxArtifactTotalChars: num(c.maxArtifactTotalChars, 8000, 1000, 40000),
+    maxArtifactToolCalls: num(c.maxArtifactToolCalls, 12, 1, 24),
+    writeTools: listConfig(c.writeTools, ['write', 'edit', 'apply_patch', 'create_file', 'multi_edit', 'str_replace_editor']),
+    readTools: listConfig(c.readTools, ['read', 'view', 'cat', 'open', 'read_file', 'read_many_files', 'read_multiple_files']),
+    shellTools: listConfig(c.shellTools, ['bash', 'shell', 'exec', 'run_command', 'run', 'pwsh', 'powershell', 'cmd']),
     // The decision trail is rewritten in place once it outgrows this, so it
     // stays a file a person can open. Zero is not offered: the env switch
     // `DSH_GOAL_ITERATION_DIAG=0` is how the trail is turned off entirely.
@@ -603,7 +629,7 @@ export function removedTodos(events, turn) {
  * Close a JSON object the model was cut off in the middle of, and repair the
  * two things a model writing prose inside JSON gets wrong on its own: literal
  * newlines/tabs inside a string, and Windows paths written with single
- * backslashes (`D:\新建文件夹` — `\新` is not a valid escape, so the whole object
+ * backslashes (`C:\work\story.md` — `\w` is not a valid escape, so the whole object
  * is unparseable even though every character the person needs is right there).
  *
  * The cost of giving up is high and invisible: a real audit is thrown away, the
@@ -711,9 +737,23 @@ export function normalizeVerdict(raw) {
     // model wrote them; `quoteAnchor` is what decides whether they are quotes.
     anchorHits: strings(v.anchorHits, ANCHOR_HITS_CAP),
     left: strings(v.left, LEDGER_CAP),
+    // An empty `left` is a decision, not an omission. The ledger is carried
+    // forward only when the verifier did not write the field at all; otherwise
+    // a verifier that explicitly closes every carried item could never pass.
+    leftSpecified: Object.hasOwn(v, 'left') && Array.isArray(v.left),
     nextFocus: typeof v.nextFocus === 'string' ? v.nextFocus.trim() : '',
     acceptance: strings(v.acceptance, 6),
     missing: strings(v.missing, LEDGER_CAP),
+    // What the verdict actually inspected on disk. The id is required; the
+    // hash is optional here but the Host gate rejects a ref without a matching one.
+    artifactRefs: Array.isArray(v.artifactRefs)
+      ? v.artifactRefs.filter(item => item !== null && typeof item === 'object'
+        && typeof item.id === 'string' && item.id.trim() !== '')
+        .map(item => ({
+          id: item.id.trim(),
+          ...(typeof item.hash === 'string' && item.hash.trim() !== '' ? { hash: item.hash.trim() } : {}),
+        })).slice(0, 24)
+      : [],
   }
 }
 
@@ -764,7 +804,7 @@ export function verifyCitedPaths(reason, exists) {
 }
 
 /** Build the verifier's user input. */
-export function buildVerifierInput({ anchor, carried, selfReport, focus, acceptance, todos, removed, history, round, maxRounds, evidence }) {
+export function buildVerifierInput({ anchor, carried, selfReport, focus, acceptance, todos, removed, history, round, maxRounds, evidence, artifacts, checks }) {
   const lists = (value) => Array.isArray(value) ? value : []
   const todoLines = lists(todos).length > 0
     ? lists(todos).map(item => `- [${item.status}] ${item.content}`).join('\n')
@@ -814,6 +854,12 @@ export function buildVerifierInput({ anchor, carried, selfReport, focus, accepta
   // instead of printing three placeholder lines the verifier has to read past.
   const firstRound = past.length === 0 && lists(carried).length === 0
   const anyTodo = lists(todos).length > 0 || lists(removed).length > 0
+  const checkLines = lists(checks).length > 0
+    ? lists(checks).map((item, index) => {
+      const code = item?.exitCode !== undefined ? `exit ${item.exitCode}` : (item?.ok === false ? 'ERROR' : 'ok')
+      return `${index + 1}. [${code}] ${String(item?.command ?? '').slice(0, 300)}${item?.outputHash ? ` (output ${item.outputHash})` : ''}`
+    }).join('\n')
+    : ''
   return [
     '锚点（用户最初的目标，逐字不可改写）：',
     String(anchor ?? ''),
@@ -856,6 +902,8 @@ export function buildVerifierInput({ anchor, carried, selfReport, focus, accepta
       : []),
     `已用轮次：第 ${round} / ${maxRounds} 轮。`,
     '',
+    ...(String(artifacts ?? '').trim() !== '' ? [String(artifacts).trim(), ''] : []),
+    ...(checkLines !== '' ? ['本轮运行过的检查（只能作为证据，不能由你另行发明命令）：', checkLines, ''] : []),
     '本轮真实证据：',
     String(evidence ?? '') || '（本轮没有可核验的输出或工具记录）',
     '',
@@ -944,14 +992,22 @@ const audited = (ended) => ended !== '' && !isBrokenReason(ended)
 /** The verdict one goal mutation wrote, given the objective it left behind. */
 function verdictOf(operation, objective) {
   const stated = parseObjective(objective).verdict
-  // A close writes no objective, so the verdict segment it carries is the
-  // previous round's: its reason and route were always read that way, but its
-  // anchor clauses would be a claim about a round nobody judged.
+  // A passed audit now writes its own objective before `complete` (2.27), so
+  // both the edit and the close can carry the real pass reason and anchor
+  // clauses. Older goals still close without that edit: fall back to an empty
+  // reason rather than pretending the previous round's failure belonged here.
   if (operation === 'complete') {
-    return { kind: 'passed', anchorHits: [], reason: stated?.reason ?? '', route: stated?.route ?? '' }
+    return {
+      kind: 'passed',
+      anchorHits: stated?.kind === 'passed' ? (stated.anchorHits ?? []) : [],
+      reason: stated?.kind === 'passed' ? (stated.reason ?? '') : '',
+      route: stated?.kind === 'passed' ? (stated.route ?? '') : '',
+    }
   }
   const parked = parkedObjective(objective)
-  const kind = parked.parked ? (parked.kind === 'error' ? 'broken' : 'stopped') : 'failed'
+  const kind = parked.parked
+    ? (parked.kind === 'error' ? 'broken' : 'stopped')
+    : (stated?.kind === 'passed' ? 'passed' : 'failed')
   return { kind, anchorHits: stated?.anchorHits ?? [], reason: stated?.reason ?? '', route: stated?.route ?? '' }
 }
 

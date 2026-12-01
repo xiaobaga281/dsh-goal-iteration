@@ -12,8 +12,8 @@
  *      complete/pause is denied by a tool guard; a system-prompt section says
  *      so up front. Only the runtime ends a goal.
  *   2. The next round's aim. After every goal turn the plugin disarms automatic
- *      continuation, asks an independent, tool-less verifier to audit the round
- *      against the user's literal anchor, and writes the verdict back:
+ *      continuation, asks an independent verifier to audit the round against
+ *      the user's literal anchor, and writes the verdict back:
  *        passed                    → complete
  *        failed + focus            → rewrite objective (anchor kept verbatim), resume
  *        failed, no focus          → stop with the ledger, do not spin
@@ -36,7 +36,19 @@
 import { createRequire } from 'node:module'
 import { appendFileSync, existsSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
+import {
+  artifactSection,
+  gateVerdict,
+  isSecretPath,
+  loadManifest,
+  readArtifactText,
+  resolveSessionWorkspace,
+  saveManifest,
+  scanArtifacts,
+  snapshotFile,
+  withinRoot,
+} from './artifacts.js'
 import {
   DEFAULT_VERIFIER_SYSTEM,
   resolveConfig,
@@ -82,7 +94,7 @@ const dshRequire = createRequire(
 )
 const schemastery = dshRequire('@deepseek-ai/schemastery')
 const z = schemastery.default ?? schemastery
-const { createUserMessage } = dshRequire('@deepseek-ai/dsh-llm')
+const { createUserMessage, createAssistantMessage, createToolResultMessage } = dshRequire('@deepseek-ai/dsh-llm')
 const { isVolatile } = dshRequire('@deepseek-ai/cosmokit')
 
 /** Diagnostic name of this Host plugin. */
@@ -151,6 +163,14 @@ export const Config = z.object({
   stallRounds: z.number().step(1).min(2).max(20).default(3),
   verifierMaxTokens: z.number().step(1).min(64).max(8192).default(2400),
   verifierTimeoutMs: z.number().step(1).min(1000).max(300000).default(60000),
+  artifactCheck: z.boolean().default(true),
+  artifactTools: z.boolean().default(true),
+  maxArtifacts: z.number().step(1).min(1).max(64).default(24),
+  maxArtifactTotalChars: z.number().step(1).min(1000).max(40000).default(8000),
+  maxArtifactToolCalls: z.number().step(1).min(1).max(24).default(12),
+  writeTools: z.string().default('write,edit,apply_patch,create_file,multi_edit,str_replace_editor'),
+  readTools: z.string().default('read,view,cat,open,read_file,read_many_files,read_multiple_files'),
+  shellTools: z.string().default('bash,shell,exec,run_command,run,pwsh,powershell,cmd'),
   diagMaxBytes: z.number().step(1).min(65536).max(536870912).default(5242880),
 })
 
@@ -167,8 +187,198 @@ function plainConfig(value) {
 /** Re-export the default prompt for consumers/tests. */
 export { DEFAULT_VERIFIER_SYSTEM }
 
-/** One-shot verifier call: no tools, full history in, strict JSON out. */
-async function callVerifier(ctx, route, cfg, input, signal) {
+/** Read-only tools the verifier may use to inspect the manifest. */
+const ARTIFACT_TOOL_SCHEMAS = [
+  {
+    name: 'list_artifacts',
+    description: '列出本会话已登记的产物（id/path/kind/bytes/hash/round/status）；不返回文件内容。',
+    parameters: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'read_artifact',
+    description: '读取清单内一个文本/HTML/DOCX 产物的有界片段。只能读工作区内已登记的产物；图片/二进制/密钥不可读。',
+    parameters: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: '产物 id，来自产物现状或 list_artifacts' },
+        offset: { type: 'number', description: '起始字符偏移，默认 0' },
+        limit: { type: 'number', description: '最多读取字符数，默认 4000，硬上限 8000' },
+      },
+      required: ['id'],
+      additionalProperties: false,
+    },
+  },
+]
+
+/**
+ * Clip a string to a UTF-8 byte budget without splitting a code point badly.
+ */
+function clipUtf8(text, maxBytes) {
+  if (Buffer.byteLength(text) <= maxBytes) return text
+  let clipped = ''
+  let used = 0
+  for (const char of text) {
+    const size = Buffer.byteLength(char)
+    if (used + size > maxBytes) break
+    clipped += char
+    used += size
+  }
+  return clipped
+}
+
+/**
+ * The only way the verifier touches the filesystem: a read-only view over the
+ * manifest. No shell, no recursion, no arbitrary path — a path is used only
+ * after it was registered by a real write in a round.
+ */
+function createArtifactToolkit({ manifest, root, cfg, round, trace }) {
+  let bytes = 0
+  const readIds = new Set()
+  const budget = Math.min(48000, cfg.maxArtifactTotalChars * 4)
+  const serialized = () => JSON.stringify(manifest.map(item => ({
+    id: item.id,
+    path: item.path,
+    kind: item.kind,
+    bytes: item.size,
+    hash: item.hash,
+    round: item.round,
+    status: item.status,
+    readback: item.readback === true,
+    relevant: item.relevant === true,
+  })))
+  return {
+    schemas: ARTIFACT_TOOL_SCHEMAS,
+    readIds,
+    async run(call) {
+      const name = String(call?.name ?? '')
+      if (name === 'list_artifacts') {
+        const payload = serialized()
+        const size = Buffer.byteLength(payload)
+        if (bytes + size > budget) {
+          trace({ step: 'artifact-tool-cap', round, tool: name, reason: 'bytes' })
+          return { text: '本轮读取预算不足以列出完整清单，请基于产物现状给出判决', isError: true }
+        }
+        bytes += size
+        trace({ step: 'artifact-tool-call', round, tool: name, count: manifest.length })
+        return { text: payload }
+      }
+      if (name !== 'read_artifact') return { text: `未知工具：${name}`, isError: true }
+      let args = {}
+      try {
+        const parsed = typeof call.arguments === 'string'
+          ? JSON.parse(call.arguments || '{}')
+          : call.arguments
+        if (parsed !== null && typeof parsed === 'object') args = parsed
+      } catch {
+        return { text: '参数不是合法 JSON', isError: true }
+      }
+      const id = typeof args.id === 'string' ? args.id.trim() : ''
+      const entry = manifest.find(item => item.id === id)
+      if (entry === undefined) {
+        trace({ step: 'artifact-tool-denied', round, tool: name, id, why: 'not-found' })
+        return { text: `没有 id 为 ${id || '?'} 的产物`, isError: true }
+      }
+      if (!withinRoot(root, entry.path)) {
+        trace({ step: 'artifact-tool-denied', round, tool: name, id, why: 'outside-root' })
+        return { text: '该产物不在当前工作区内，拒绝读取', isError: true }
+      }
+      if (isSecretPath(entry.path)) {
+        trace({ step: 'artifact-tool-denied', round, tool: name, id, why: 'secret' })
+        return { text: '该产物被判定为密钥类文件，拒绝读取', isError: true }
+      }
+      if (entry.kind === 'image' || entry.kind === 'binary') {
+        trace({ step: 'artifact-tool-denied', round, tool: name, id, why: 'binary' })
+        return { text: `该产物是 ${entry.kind}，不能在文本通道读取；其状态为 ${entry.status}`, isError: true }
+      }
+      const offset = Number.isFinite(Number(args.offset)) ? Math.max(0, Math.min(200000, Math.floor(Number(args.offset)))) : 0
+      const limit = Number.isFinite(Number(args.limit))
+        ? Math.max(1, Math.min(8000, Math.floor(Number(args.limit))))
+        : Math.min(4000, cfg.maxArtifactTotalChars)
+      if (bytes >= budget) {
+        trace({ step: 'artifact-tool-cap', round, tool: name, reason: 'bytes' })
+        return { text: '本轮读取预算已用尽，请基于已有证据给出判决', isError: true }
+      }
+      const budgeted = Math.min(limit, budget - bytes)
+      const text = readArtifactText(entry.path, offset + budgeted)
+      if (text === undefined) {
+        trace({ step: 'artifact-tool-denied', round, tool: name, id, why: 'unreadable' })
+        return { text: '文件无法读取', isError: true }
+      }
+      const raw = text.text.slice(offset, offset + budgeted)
+      if (raw === '') {
+        trace({ step: 'artifact-tool-denied', round, tool: name, id, why: 'eof' })
+        return { text: `偏移 ${offset} 已超出文件末尾`, isError: true }
+      }
+      // 8 KB is a byte budget, not a character budget: Chinese text at 8,000
+      // characters would otherwise be 24 KB in the verifier's context.
+      const remaining = budget - bytes
+      if (remaining <= 256) {
+        trace({ step: 'artifact-tool-cap', round, tool: name, reason: 'bytes' })
+        return { text: '本轮读取预算已用尽，请基于已有证据给出判决', isError: true }
+      }
+      const slice = clipUtf8(raw, Math.min(8192, remaining - 256))
+      const stat = snapshotFile(entry.path)
+      if (stat !== undefined && stat.hash !== undefined) {
+        entry.hash = stat.hash
+        entry.size = stat.size
+        entry.status = 'fresh'
+        entry.readback = true
+        entry.checkKind = 'tool-read'
+      } else {
+        entry.status = 'unreadable'
+      }
+      trace({ step: 'artifact-tool-call', round, tool: name, id, chars: slice.length })
+      readIds.add(entry.id)
+      const response = `【产物 ${entry.id}】${entry.path} (hash ${String(entry.hash ?? '')}${offset > 0 || text.truncated || offset + budgeted < text.text.length || slice.length < raw.length ? '，片段' : ''})\n${slice}`
+      bytes += Buffer.byteLength(response)
+      return { text: response }
+    },
+  }
+}
+
+/** One model stream: join text, assemble tool calls from deltas and block ends. */
+async function streamVerifier(ctx, callConfig, messages, tools, cfg, signal) {
+  let text = ''
+  let finish = ''
+  let failure = null
+  const calls = new Map()
+  const absorb = (id, name, args) => {
+    if (typeof id !== 'string' || id === '') return
+    const entry = calls.get(id) ?? { id, name: '', arguments: '' }
+    if (typeof name === 'string' && name !== '') entry.name = name
+    if (typeof args === 'string') entry.arguments += args
+    calls.set(id, entry)
+  }
+  for await (const chunk of ctx.llm.stream({
+    ...callConfig,
+    messages,
+    ...(tools !== undefined ? { tools } : {}),
+    system: cfg.system,
+    purpose: 'goal-iteration-verifier',
+    signal,
+  })) {
+    if (signal.aborted) break
+    if (chunk.type === 'text-delta' && typeof chunk.text === 'string') text += chunk.text
+    else if (chunk.type === 'tool-call-delta') absorb(chunk.id, chunk.name, chunk.argumentsDelta)
+    else if (chunk.type === 'finish') {
+      finish = String(chunk.reason?.kind ?? '')
+      if (chunk.reason?.failure !== undefined) failure = chunk.reason.failure
+    } else if (chunk.type === 'block-end' && chunk.block?.type === 'tool-call'
+      && typeof chunk.block.id === 'string' && chunk.block.id !== '') {
+      // The completed block is authoritative; deltas may have been partial.
+      const previous = calls.get(chunk.block.id)
+      calls.set(chunk.block.id, {
+        id: chunk.block.id,
+        name: chunk.block.name || previous?.name || '',
+        arguments: chunk.block.arguments || previous?.arguments || '',
+      })
+    }
+  }
+  return { text, calls: [...calls.values()].filter(item => item.name !== ''), finish, failure }
+}
+
+/** A verifier call with a bounded, read-only artifact-tool loop. */
+async function callVerifier(ctx, route, cfg, input, signal, toolkit) {
   let call
   try {
     call = await ctx.llm.prepareCall({
@@ -186,18 +396,62 @@ async function callVerifier(ctx, route, cfg, input, signal) {
     content: [{ type: 'text', text: input }],
     source: VERIFIER_SOURCE,
   })]
-  let text = ''
-  for await (const chunk of call.stream({
-    ...call.config,
-    messages,
-    system: cfg.system,
-    purpose: 'goal-iteration-verifier',
-    signal,
-  })) {
-    if (signal.aborted) break
-    if (chunk.type === 'text-delta') text += chunk.text
+  const tools = toolkit === undefined ? undefined : toolkit.schemas
+  let executed = 0
+  // Three tool-reading requests plus one final answer request: four model
+  // round trips at most, even when the model calls tools on every request.
+  for (let step = 0; step < 3; step += 1) {
+    // The first request may discover that the route cannot take tools at all;
+    // that is a degraded audit, not a dead goal, so it is retried once as text.
+    let result
+    try {
+      result = await streamVerifier(ctx, call.config, messages, tools, cfg, signal)
+    } catch (error) {
+      if (tools === undefined || step > 0) throw error
+      result = await streamVerifier(ctx, call.config, messages, undefined, cfg, signal)
+    }
+    if (result.calls.length === 0 || toolkit === undefined) {
+      if (result.text === '' && result.failure !== null) {
+        const error = new Error(String(result.failure?.message ?? 'verifier route failed'))
+        error.routeUnreachable = true
+        throw error
+      }
+      return { text: result.text, finish: result.finish }
+    }
+    messages.push(createAssistantMessage({
+      content: [
+        ...(result.text.trim() === '' ? [] : [{ type: 'text', text: result.text }]),
+        ...result.calls.map(item => ({
+          type: 'tool-call',
+          id: item.id,
+          name: item.name,
+          arguments: item.arguments,
+        })),
+      ],
+      source: { kind: 'model', provider: route.provider, model: route.model },
+    }))
+    for (const item of result.calls) {
+      let outcome
+      if (executed >= cfg.maxArtifactToolCalls) {
+        outcome = { text: '工具调用预算已用尽，请直接给出判决 JSON', isError: true }
+      } else {
+        executed += 1
+        outcome = await toolkit.run(item)
+      }
+      messages.push(createToolResultMessage({
+        callId: item.id,
+        content: [{ type: 'text', text: outcome.text }],
+        isError: outcome.isError === true,
+      }))
+    }
+    if (executed >= cfg.maxArtifactToolCalls || step === 2) {
+      // Force the answer: the tools are withdrawn and the model has to write
+      // the JSON with what it already read.
+      const final = await streamVerifier(ctx, call.config, messages, undefined, cfg, signal)
+      return { text: final.text, finish: final.finish }
+    }
   }
-  return text
+  return { text: '', finish: '' }
 }
 
 /**
@@ -640,9 +894,11 @@ export function apply(ctx, config) {
     const ref = { id: current.id, revision: current.revision }
 
     // The ledger that will be written if this verdict iterates: what the
-    // verifier says is still open, or — when it forgot to restate it — what
-    // the goal already carried. The ledger never shrinks by omission.
-    const nextCarried = verdict.left.length > 0 ? verdict.left : carried
+    // verifier says is still open, or — when it forgot to restate the field
+    // at all — what the goal already carried. An explicit empty `left` is a
+    // resolution, not an omission: otherwise a verifier that closes every
+    // carried item could never let the goal pass.
+    const nextCarried = verdict.leftSpecified === true ? verdict.left : carried
     const nextAcceptance = verdict.acceptance.length > 0 ? verdict.acceptance : acceptance
     // "left must be empty to pass" is written in the prompt; this makes it true
     // whatever the model does. A pass with open items is re-read as a fail.
@@ -655,12 +911,35 @@ export function apply(ctx, config) {
       : verdict
 
     if (effective.passed) {
-      // The verdict passed, so the goal is over no matter what the snapshot says
-      // right now. Guarding on `active` used to leave a goal that had been
-      // paused a moment earlier sitting at 「目标已暂停」 while the audit that
-      // closed it had already been written — the person saw a parked goal and a
-      // passing verdict at the same time.
-      if (current.phase !== 'complete') ctx.goals.complete(agent, ref)
+      // A pass has to leave its own reason on the goal before closing it: the
+      // projection and the expanded row read the verdict from the objective,
+      // and a bare `complete` would keep showing the previous round's failure
+      // (or no reason at all). Write the passed verdict first, then close the
+      // revision it produced.
+      if (current.phase !== 'complete') {
+        const passedObjective = composeObjective(
+          {
+            anchor,
+            carried: nextCarried,
+            focus: parseObjective(current.objective).focus,
+            acceptance: nextAcceptance,
+            verdict: {
+              kind: 'passed',
+              anchorHits: effective.anchorHits ?? [],
+              reason: effective.reason,
+              route,
+            },
+          },
+          cfg.maxObjectiveChars,
+        )
+        const edited = passedObjective === current.objective
+          ? current
+          : editGoal(agent, current, { objective: passedObjective })
+        const target = edited ?? current
+        if (target.phase !== 'complete') {
+          ctx.goals.complete(agent, { id: target.id, revision: target.revision })
+        }
+      }
       return `round ${round}: verified complete`
     }
 
@@ -875,6 +1154,55 @@ export function apply(ctx, config) {
           warn(`checkpoint before verifying turn ${turn} failed: ${error?.message ?? error}`)
         }
         const settled = session.snapshotEvents()
+        // What is on disk *now*: writes this round, read-backs, hashes, and
+        // the previous manifest reconciled against them. This is what turns
+        // "the round's transcript" into "the current artifact state".
+        const workspace = resolveSessionWorkspace(settled, session)
+        let audit = { manifest: [], writes: [], checks: [] }
+        let auditError = ''
+        if (cfg.artifactCheck) {
+          try {
+            const previous = loadManifest(session.id, goalId)
+            const roundNo = round === 0 ? 1 : round
+            audit = scanArtifacts({
+              events: settled,
+              turn: auditedTurn,
+              root: workspace,
+              previous,
+              anchor,
+              carried,
+              focus: current.focus,
+              round: roundNo,
+              opts: {
+                maxArtifacts: cfg.maxArtifacts,
+                writeTools: cfg.writeTools,
+                readTools: cfg.readTools,
+                shellTools: cfg.shellTools,
+                forceRefresh: roundNo >= roundCap(goal, cfg) - 1,
+              },
+            })
+            saveManifest(session.id, audit.manifest, goalId)
+            trace({
+              step: 'artifact-scan',
+              turn,
+              round,
+              root: workspace,
+              writes: audit.writes.length,
+              artifacts: audit.manifest.length,
+              stale: audit.manifest.filter(item => item.status === 'stale').length,
+              missing: audit.manifest.filter(item => item.status === 'missing').length,
+              unreadable: audit.manifest.filter(item => item.status === 'unreadable').length,
+            })
+          } catch (error) {
+            auditError = String(error?.message ?? error)
+            trace({ step: 'artifact-scan-failed', turn, round, reason: auditError.slice(0, 200) })
+            warn(`artifact scan failed on round ${round}: ${auditError}`)
+          }
+        }
+        const artifactText = artifactSection(audit.manifest, {
+          maxChars: cfg.maxArtifactTotalChars,
+          maxArtifacts: cfg.maxArtifacts,
+        })
         // The closing self-report is shown on its own and left out of the
         // evidence, which used to carry it a second time.
         const report = lastAssistantMessage(settled, auditedTurn)
@@ -892,6 +1220,8 @@ export function apply(ctx, config) {
           // with 256 rounds must not be told its budget ran out at round 8.
           maxRounds: roundCap(goal, cfg),
           evidence: collectRoundEvidence(settled, auditedTurn, cfg.maxEvidenceChars, report?.event?.seq),
+          artifacts: artifactText,
+          checks: audit.checks,
         })
 
         // The configured model is a preference, not a single point of failure.
@@ -915,6 +1245,9 @@ export function apply(ctx, config) {
         let text = null
         let failure = null
         let used = null
+        const toolkit = cfg.artifactTools && audit.manifest.length > 0
+          ? createArtifactToolkit({ manifest: audit.manifest, root: workspace, cfg, round: round === 0 ? 1 : round, trace })
+          : undefined
         // An unusable reply is not the same failure as an unreachable route. The
         // model answered — it just wrote something JSON cannot carry, or a
         // verdict that quotes no clause of the anchor — so the cheapest recovery
@@ -925,9 +1258,11 @@ export function apply(ctx, config) {
         // What the re-ask has to fix, appended to the same input. Only a reply
         // that named no anchor clause gets a note: it is told what is missing.
         let retryNote = ''
+        let readRetried = false
+        let readRetryNote = ''
         for (let index = 0; index < attempts.length; index += 1) {
           const attempt = attempts[index]
-          const prompt = input + retryNote
+          const prompt = input + retryNote + readRetryNote
           // Each route gets its own full window. A fallback that inherits the
           // time the broken route already burned is not a fallback.
           const attemptController = new AbortController()
@@ -937,30 +1272,64 @@ export function apply(ctx, config) {
             && (attempts[0].provider !== attempt.provider || attempts[0].model !== attempt.model)
           trace({ step: 'verify-route', turn, provider: attempt.provider, model: attempt.model, timeoutMs, maxTokens: cfg.verifierMaxTokens, fallback: fellBack })
           try {
-            const reply = await callVerifier(ctx, attempt, cfg, prompt, attemptController.signal)
+            const reply = await callVerifier(ctx, attempt, cfg, prompt, attemptController.signal, toolkit)
             if (attemptController.signal.aborted) throw new Error(`verifier timed out after ${timeoutMs}ms`)
+            const replyText = reply.text
             // Two things make a reply unusable. JSON that will not parse, and a
             // verdict none of whose anchor quotes is actually in the anchor: the
             // alignment record is the point of the audit, and a verdict that
             // cannot say which of the user's words it checked has not checked.
-            const parsed = extractJson(reply)
+            const parsed = extractJson(replyText)
             const named = parsed !== undefined && quoteAnchor(normalizeVerdict(parsed).anchorHits, anchor).length > 0
             if (!named) {
               const why = parsed === undefined
                 ? 'verifier reply was unreadable'
                 : 'verifier reply quoted no clause of the anchor'
-              const detail = `${why} (${reply.length} chars, tail ${JSON.stringify(reply.slice(-120))})`
+              const detail = `${why} (${replyText.length} chars, tail ${JSON.stringify(replyText.slice(-120))}, finish ${reply.finish || 'none'}, route ${attempt.provider}/${attempt.model})`
               if (retried === false) {
                 retried = true
                 if (parsed !== undefined) retryNote = ANCHOR_RETRY_NOTE
-                trace({ step: 'verify-retry', turn, round, chars: reply.length, tail: reply.slice(-120), why })
+                trace({
+                  step: 'verify-retry',
+                  turn,
+                  round,
+                  chars: replyText.length,
+                  tail: replyText.slice(-120),
+                  finish: reply.finish,
+                  provider: attempt.provider,
+                  model: attempt.model,
+                  why,
+                })
                 attempts.splice(index + 1, 0, attempt)
                 failure = new Error(detail)
                 continue
               }
               throw new Error(detail)
             }
-            text = reply
+            // A verdict about files the verifier has not opened is exactly the
+            // shallow audit this plugin exists to prevent. Give the same route
+            // one clean second pass with the missing ids spelled out; its tool
+            // budget starts over, and already-read ids are not asked for again.
+            const unread = toolkit === undefined
+              ? []
+              : audit.manifest.filter(item => item.relevant
+                && (item.kind === 'text' || item.kind === 'html' || item.kind === 'document')
+                && !toolkit.readIds.has(item.id))
+            if (unread.length > 0 && readRetried === false) {
+              readRetried = true
+              readRetryNote = `\n\n【补充要求】你还没有读取本轮相关产物：${unread.map(item => `${item.id}（${item.path}）`).join('、')}。请先逐个调用 read_artifact 读到正文，再给最终判决；只 list_artifacts 不算审查。`
+              trace({
+                step: 'verify-retry',
+                turn,
+                round,
+                why: 'artifacts-unread',
+                ids: unread.map(item => item.id),
+              })
+              attempts.splice(index + 1, 0, attempt)
+              failure = new Error('verifier skipped artifact reads')
+              continue
+            }
+            text = replyText
             used = attempt
             if (fellBack) {
               warn(`verifier route ${attempts[0].provider}/${attempts[0].model} failed; fell back to ${attempt.provider}/${attempt.model}`)
@@ -986,7 +1355,40 @@ export function apply(ctx, config) {
         // The record carries only the quotes that are really the user's words;
         // a paraphrase is dropped here, after having served its purpose above.
         const parsed = normalizeVerdict(extractJson(text))
-        const verdict = { ...parsed, anchorHits: quoteAnchor(parsed.anchorHits, anchor) }
+        const quoted = { ...parsed, anchorHits: quoteAnchor(parsed.anchorHits, anchor) }
+        // The Host gate, not the prompt, is what makes a pass mean "the current
+        // artifact state supports it". A write with no read-back, a changed or
+        // deleted tracked file, or a missing artifactRef stops the pass here.
+        const verdict = cfg.artifactCheck
+          ? gateVerdict(quoted, { manifest: audit.manifest, writes: audit.writes, verifierReads: toolkit?.readIds })
+          : quoted
+        // A pass the gate refused only because the verifier skipped some
+        // relevant files must not park the goal: the next round has one clear
+        // job — read every one of them, then decide again.
+        if (cfg.artifactCheck && quoted.passed === true && verdict.passed === false && toolkit !== undefined) {
+          const unread = audit.manifest.filter(item => item.relevant
+            && (item.kind === 'text' || item.kind === 'html' || item.kind === 'document')
+            && !toolkit.readIds.has(item.id))
+          if (unread.length > 0 && String(verdict.nextFocus ?? '').trim() === '') {
+            verdict.nextFocus = `逐个 read_artifact 读取相关产物后再判决：${unread.map(item => `${item.id}（${item.path}）`).join('、')}`
+          }
+        }
+        // A scan that could not run cannot prove the artifacts are current. Do
+        // not turn that into a pass, and do not save the empty manifest over the
+        // real one: the next round needs the history this one failed to read.
+        if (cfg.artifactCheck && auditError !== '' && verdict.passed === true) {
+          verdict.passed = false
+          verdict.reason = `${verdict.reason}${verdict.reason === '' ? '' : ' '}（产物检查：本轮产物扫描失败，无法确认当前状态）`
+        }
+        if (verdict.passed !== quoted.passed) {
+          trace({
+            step: 'artifact-gate',
+            turn,
+            round,
+            reason: verdict.reason.slice(-200),
+          })
+        }
+        if (cfg.artifactCheck && auditError === '') saveManifest(session.id, audit.manifest, goalId)
         // A verdict that cites files which are not there is not evidence, it is
         // a sentence that sounds like evidence. Only absolute paths are checked:
         // a relative one resolves against the Host's working directory, which is

@@ -30,7 +30,8 @@ DSH 原生 goal 有三件事同时成立，导致它形同虚设：
 | **锚点** | 最初那次 `/goal` 的目标原文 | **逐字不改**。`findAnchor` 只认该 goal 第一个 `create`，后续 `edit` 里写的锚点永远不读 |
 | **本轮焦点** | 这一轮具体要干成什么 | 每轮由验证器重写，写进 `【本轮焦点】` |
 | **上轮遗留账本** | 上一轮承认没做完的项 | **只靠证据销账**。账本非空时验证器判通过也不算通过，会被降级为失败并追加「账本仍有 N 项未结」 |
-| **独立验证器** | 另一条模型（默认 `model-pool / deepseek-v4.1-flash`） | 无工具、只看证据、只吐 JSON。路由不通才回退到会话自己的模型 |
+| **独立验证器** | 另一条模型（默认 `model-pool / deepseek-v4.1-flash`） | 只看证据、只吐 JSON；2.26 起可用两个只读产物工具，2.27 起可读清单内文本/HTML/DOCX，且 relevant 产物必须逐个读到正文。路由不通才回退到会话自己的模型 |
+| **产物状态** | 本轮写入/回读/检查 + 跨轮 manifest | **当前磁盘才算数**。写后没回读、`stale` / `missing` / `unreadable` 一律不能支撑通过；Host 门在 `applyVerdict` 前跑 |
 | **续轮与收口** | 未达标自动续，达标 complete | 只有三种情况允许停：没活可干、预算用尽、连续停滞 |
 
 目标被组织成五段式，每轮重写后交给执行模型：
@@ -81,7 +82,7 @@ DSH 原生 goal 有三件事同时成立，导致它形同虚设：
 ### C. 不许自己停（可靠性）
 
 - **不得把一次真实审计当成失败。** 验证器写长 `reason` 会撞 token 上限被截断，字符串未闭合；此时不能判"没有 JSON"就停。
-- 截断之外，模型还有两种常见自毁：**字符串里写裸换行**、**Windows 路径只写一个反斜杠**（`D:\新建文件夹` 里的 `\新` 不是合法转义）。三者都要能修。
+- 截断之外，模型还有两种常见自毁：**字符串里写裸换行**、**Windows 路径只写一个反斜杠**（`C:\work\story.md` 里的 `\w` 不是合法转义）。三者都要能修。
 - **读不出判决 ≠ 审计失败。** 同一条路由再问一次，只有第二次还读不出才停。
 - **判决必须点名锚点（2.24）。** 「目标一轮轮迭代会不会偏离最初愿景」——硬保证一直在锚点这一侧（逐字不改、每轮注入、验证器 schema 碰不到、账本只增不减、停滞检测），缺的是验证器侧的**可核对声明**：没有东西要求它说自己对照了锚点的哪一句，判决理由可以写得很像样却与锚点一字不沾。现在验证器必须输出 `anchorHits`（逐字引用锚点片段，1–6 条），运行时逐条核对，**一条都对不上就当这次判决没有发生**（与坏 JSON 同路：同路由再问一次，附一句补充要求；仍不行 → 验证器故障停机，不走回退路由——是答得不对，不是路由坏）。写进目标的只留逐字命中的项，所以「对应锚点」里只会有用户自己的话。提示词同步要求：焦点对不上锚点任何一条 = 方向漂了 → `passed:false`、空焦点停机交人。它不改变锚点本身，也不改判决的四种去向，只是让每份判决都带上「我对照的是哪几句」。代价：自定义 `system` 提示必须要求输出 `anchorHits`，否则每次判决都被当不可读。
 - **真要停，原因必须出现在界面上。**
@@ -90,7 +91,7 @@ DSH 原生 goal 有三件事同时成立，导致它形同虚设：
 
 ### D. 完成与收口
 
-- 完成的三个条件同时成立：验证器判通过、账本清空、没有新的焦点。
+- 完成的条件同时成立：验证器判通过、账本清空、没有新的焦点、锚点相关产物当前状态全部 `fresh`（且已有回读/验证结果），`artifactRefs` 至少点名一个相关产物且 id/hash 与当前文件一致（2.26）。
 - 完成后：各行显示「目标已迭代」，最底部加一行「目标已完成」，带轮次与"账本已清"。
 - **不伪造对话消息**（写 `assistant/message` 等于冒充模型发言），**不改锚点**（改了就破坏"逐字不改"）。收口只能落在那一行上。
 - 目标实体保留在 `complete` 态，不 `clear`：清掉会让会话 projection 失去 current goal，所有行的归属一起失效，历史全灭。
@@ -104,7 +105,7 @@ DSH 原生 goal 有三件事同时成立，导致它形同虚设：
 
 - 验证器路由与模型（跟随会话 / 指定路由）。
 - 最多续轮（本插件自动续轮的次数，不是原生的 256）。
-- 其余（系统提示、停滞阈值、证据上限、token 上限、超时）走 profile 的 `cordis.patch.yml`。
+- 其余（系统提示、停滞阈值、证据上限、token 上限、超时、产物清单上限、只读产物工具开关、工具名）走 profile 的 `cordis.patch.yml`。
 
 ---
 
@@ -159,7 +160,7 @@ DSH 原生 goal 有三件事同时成立，导致它形同虚设：
 
 ---
 
-## 六、判决表（现行，2.23.0）
+## 六、判决表（现行，2.27.0）
 
 **每结束一轮，就在那一轮的 `turn/end` 上留一行，历史全部保留。** 行落在这一轮「已完成 / 已停止」页脚之后、下一轮「继续执行目标」条的上面——读起来就是「介绍下面那一轮的那句话」。
 
@@ -197,9 +198,9 @@ DSH 原生 goal 有三件事同时成立，导致它形同虚设：
 
 ## 八、现状
 
-- 版本 **2.24.3**，116 条测试全绿。2.18.2 在真实 DSH 窗口里操控屏幕验证：三轮边界上「已迭代」都在下一轮条上方，「已暂停」只有一行、在最后一轮页脚之后，seq 4 的 `goal` 命令行回到会话开头。2.18.3 收紧落地判据（只认审计过的轮自己的落地），被手动中止的 r2 不再和 r3 一起显示「已迭代」。2.19.0 是卫生与正确性（提示段按 agent 注册、停机 edit 不计停滞、证据与自述去重、主题别名改正、诊断轮转、`engines.dsh`、回放脚本与 fixture 入库）。2.20.0 恢复闭环：`resume` 时归一化停机目标（`stalled` / `budget` 留焦点，`stopped` / `error` 用账本当焦点，丢掉已展示的判决段），`create` 时把宿主 `maxGoalRounds` 对齐成配置值。2.21.0 投影架构：新增 `goal-iteration` 投影（`stateVersion: 1`、`summary: false`、引用稳定、两个 schema 永不抛），删掉 `goal-iteration-round` Definition 与 `Objective` 正则，行由组件读两个投影画出，Host 审计改读 `roundFacts`（可用则查折叠，不可用退回事件扫描）。2.22.0 判决展开：目标第五段 + 整行可点开（`Enter` / 空格 / 点击，展开判决 / 理由 / 路由），「目标发生错误」改认 `verdict.kind === 'broken'`。2.23.0 验证器提质：`reason` 里点名的绝对路径逐个核验（缺一个强制未通过），验证器输入按轮裁剪（第一轮无「历次改写」段，无待办时无 TODO 段），系统提示补一条「引用路径必须真实存在」。2.23.1 审查修复（对照宿主源码复核 2.20–2.23 全部实现）：首轮 `mode` 改按轮号（预算对齐把 revision 推到 2，按 revision 判会把首轮画成迭代行——2.24.1 连这个分支一起撤了）；预算用尽停机留一轮余量、`resume`/审计时上限向配置跟进且不低于已用轮数（宿主 `resume` 在用满时直接拒绝且无 UI 可改上限，2.20 的对齐让这条死路必撞）；无目标会话的 `turn/start` 不再让投影换对象；`turn/end` 无 reason 不动。2.24.0 判决点名锚点：验证器输出 `anchorHits`（逐字引用锚点片段，1–6 条），`quoteAnchor` 逐条核对，一条都对不上视同不可读判决（同路由带补充要求再问一次 → 仍不行停机，`verify-retry` 带 `why`）；目标第五段变四行（多「对应锚点：a｜b」），投影与展开面板带上 `anchorHits`，旧 checkpoint 行补空数组；提示词要求焦点对不上锚点即判漂移停机。2.24.1 首轮也走迭代行：`resolveRow(phase, landed, newest)` 去掉 `first` 分支，投影删 `mode` 字段（折叠 / 视图 / 两个 schema / 回放脚本同步），真机上第 2 轮条上面从此有首轮那一行。2.24.2 结构整理：删掉已经失真的 `tools/assemble.mjs`（离线复现宿主排序，不参与测试，对项目自带 fixture 也报假回归）、`logic.js` 里只有测试在用的 `lastAssistantText`、测试里的死 fixture 与死捕获位，收掉无人 import 的 `export`，合并重复注释、清掉运行期垃圾 `debug.log`。2.24.3 收尾行的「共 N 轮 · 账本已清」副标题并入薄荷绿（`[data-noop] .dsh-gi-sub`）——它本来挂在一个从不出现的 `[data-finish]` 上，所以一直是灰的。
-- 文件：`index.js`（Host：验证器调用与锚点闸门、判决、续轮、guard、按 agent 的提示段、投影注册、`goal/changed` 的两处纠正）、`logic.js`（纯函数：目标编解析、判决写读含 `anchorHits`、`quoteAnchor`、`PARK` 停机标记、`unparkObjective`、引用路径核验、JSON 提取与修复、轮投影折叠）、`client.js`（浏览器：那一行、状态机、展开与键盘、配置页）、`locale/{zh,en}.json`、`tests/` 五套 + `tests/fixtures/`、`tools/replay.mjs`、`CHANGELOG.md`。
-- 诊断：`C:\Users\25616\.dsh\goal-iteration-diag.jsonl`，记录 `skip / verify-start / verify-route / route-broken / verify-retry（含 why）/ verdict（含 anchorHits）/ cited-path-missing / verify-failed / parked / budget-synced / resume-normalized`，每行带 `session`，超过 5 MB 轮转。
+- 版本 **2.27.0**，146 条测试全绿。2.27.0 修正验证器看到的工作区：`resolveSessionWorkspace` 优先取会话 `header.cwd`，其次 `working-directory/change`，再退回 durable session event；桌面进程的 profile 目录只作最后兜底，不再把真实会话工作区的写入当成越界。新增「观察到的产物」：`present` 的交付和成功 shell 输出里点名的现有文件进入清单候选；DOCX 通过内置 ZIP/`word/document.xml` 抽取正文，`read_artifact` 可读；`gateVerdict` 要求所有 relevant 的文本/HTML/DOCX 产物都被验证器实际读取，只 `list_artifacts` 不算。验证器第一次漏读时同路由带 id 清单再跑一次，仍不读则 Host 门拒绝并把下一焦点写成逐项读取。通过时先把带 reason/anchorHits/route 的 `passed` 判决写回 objective 再 `complete`，投影行读到的是本轮通过理由，不是上一轮失败理由。2.26.1 修复账本显式清空：`normalizeVerdict` 保留 `leftSpecified`，`applyVerdict` 只在验证器漏写 `left` 时沿用旧 carried；验证器显式返回 `left: []` 时允许通过，不再被上一轮遗留强制改判失败。2.26.0 产物状态审计：验证器不再只读本轮文本证据，`artifacts.js` 从 `tool/call` 提取写入/回读/检查，跨轮维护 manifest 并按当前磁盘状态标 `fresh` / `stale` / `missing` / `unreadable` / `unchecked`；Host 在 `applyVerdict` 前跑 `gateVerdict`——写后无回读/成功验证命令、relevant 产物不 fresh 或从未回读、`artifactRefs` 没有指向相关产物或 id/hash 对不上，任一成立就把 `passed:true` 降成未通过；门在裁决前还会对 relevant 产物重算一次 hash，扫描后被改掉的也拒绝。验证器新增两个只读工具 `list_artifacts` / `read_artifact`（单次 ≤8 KB、整轮 ≤48 KB、最多 12 次、只读清单元数据与文本/HTML/DOCX），路由不支持工具时降级为预加载文本。最后一轮强制刷新相关文本/HTML/DOCX 产物的状态与摘录。图片/二进制只登记 hash 与大小、标 `unreadable`，没有视觉通道不能支撑通过。**历史：** 2.18.2 在真实 DSH 窗口里操控屏幕验证：三轮边界上「已迭代」都在下一轮条上方，「已暂停」只有一行、在最后一轮页脚之后，seq 4 的 `goal` 命令行回到会话开头。2.18.3 收紧落地判据（只认审计过的轮自己的落地），被手动中止的 r2 不再和 r3 一起显示「已迭代」。2.19.0 是卫生与正确性（提示段按 agent 注册、停机 edit 不计停滞、证据与自述去重、主题别名改正、诊断轮转、`engines.dsh`、回放脚本与 fixture 入库）。2.20.0 恢复闭环：`resume` 时归一化停机目标（`stalled` / `budget` 留焦点，`stopped` / `error` 用账本当焦点，丢掉已展示的判决段），`create` 时把宿主 `maxGoalRounds` 对齐成配置值。2.21.0 投影架构：新增 `goal-iteration` 投影（`stateVersion: 1`、`summary: false`、引用稳定、两个 schema 永不抛），删掉 `goal-iteration-round` Definition 与 `Objective` 正则，行由组件读两个投影画出，Host 审计改读 `roundFacts`（可用则查折叠，不可用退回事件扫描）。2.22.0 判决展开：目标第五段 + 整行可点开（`Enter` / 空格 / 点击，展开判决 / 理由 / 路由），「目标发生错误」改认 `verdict.kind === 'broken'`。2.23.0 验证器提质：`reason` 里点名的绝对路径逐个核验（缺一个强制未通过），验证器输入按轮裁剪（第一轮无「历次改写」段，无待办时无 TODO 段），系统提示补一条「引用路径必须真实存在」。2.23.1 审查修复（对照宿主源码复核 2.20–2.23 全部实现）：首轮 `mode` 改按轮号（预算对齐把 revision 推到 2，按 revision 判会把首轮画成迭代行——2.24.1 连这个分支一起撤了）；预算用尽停机留一轮余量、`resume`/审计时上限向配置跟进且不低于已用轮数（宿主 `resume` 在用满时直接拒绝且无 UI 可改上限，2.20 的对齐让这条死路必撞）；无目标会话的 `turn/start` 不再让投影换对象；`turn/end` 无 reason 不动。2.24.0 判决点名锚点：验证器输出 `anchorHits`（逐字引用锚点片段，1–6 条），`quoteAnchor` 逐条核对，一条都对不上视同不可读判决（同路由带补充要求再问一次 → 仍不行停机，`verify-retry` 带 `why`）；目标第五段变四行（多「对应锚点：a｜b」），投影与展开面板带上 `anchorHits`，旧 checkpoint 行补空数组；提示词要求焦点对不上锚点即判漂移停机。2.24.1 首轮也走迭代行：`resolveRow(phase, landed, newest)` 去掉 `first` 分支，投影删 `mode` 字段（折叠 / 视图 / 两个 schema / 回放脚本同步），真机上第 2 轮条上面从此有首轮那一行。2.24.2 结构整理：删掉已经失真的 `tools/assemble.mjs`（离线复现宿主排序，不参与测试，对项目自带 fixture 也报假回归）、`logic.js` 里只有测试在用的 `lastAssistantText`、测试里的死 fixture 与死捕获位，收掉无人 import 的 `export`，合并重复注释、清掉运行期垃圾 `debug.log`。2.24.3 收尾行的「共 N 轮 · 账本已清」副标题并入薄荷绿（`[data-noop] .dsh-gi-sub`）——它本来挂在一个从不出现的 `[data-finish]` 上，所以一直是灰的。
+- 文件：`index.js`（Host：验证器调用与锚点闸门、产物工具循环、判决、续轮、guard、按 agent 的提示段、投影注册、`goal/changed` 的两处纠正）、`artifacts.js`（产物提取、当前状态清单、原子 sidecar、有界读取、Host 通过门）、`logic.js`（纯函数：目标编解析、判决写读含 `anchorHits` / `artifactRefs`、`quoteAnchor`、`PARK` 停机标记、`unparkObjective`、引用路径核验、JSON 提取与修复、轮投影折叠）、`client.js`（浏览器：那一行、状态机、展开与键盘、配置页）、`locale/{zh,en}.json`、`tests/` 六套 + `tests/fixtures/`、`tools/replay.mjs`、`CHANGELOG.md`。
+- 诊断：`~/.dsh/goal-iteration-diag.jsonl`，记录 `skip / verify-start / verify-route / route-broken / verify-retry（含 why/finish/provider/model）/ verdict（含 anchorHits）/ cited-path-missing / artifact-scan / artifact-tool-call / artifact-tool-denied / artifact-tool-cap / artifact-gate / verify-failed / parked / budget-synced / resume-normalized`，每行带 `session`，超过 5 MB 轮转。
 
 ---
 
@@ -210,3 +211,5 @@ DSH 原生 goal 有三件事同时成立，导致它形同虚设：
 - "预算行"是写进 objective 文本里的，没有独立字段；`GoalSnapshot` 本身不带 notice。
 - 插件私有投影 key（`goal-iteration`）在**真实宿主**里的可达性只有源码层面的存在性证明（`dsh-goal` 的 `goal`、宿主的 `todos` 是同一条注册路径），没有屏幕实测——交付环境里无法操控 DSH 窗口。万一宿主不下发，症状是所有轮行都不出现，插件其余部分（守卫、验证、续轮、预算对齐、恢复归一化）不受影响。
 - 预算用尽停机后，宿主自己的目标条会按 `roundsStarted / maxGoalRounds` 显示成 `8 / 9`——那一位是 2.23.1 留给播放键的余量。客户端包不在手头的源码里，它到底怎么画这个数没有核实过；只影响停机期间的一个数字，下一轮开出来就是 `9 / 9` 或跟进后的新 M。实机测试时顺带看一眼。
+- 产物审计没有视觉通道：图片/截图只登记 hash 与大小、标 `unreadable`，「画面是否合格」不能自动判通过；也不做主观审美打分。
+- 本轮 shell 检查只记录、不在通过前重跑（防止验证器/插件自造命令）。需要重跑时由执行模型在轮内跑，插件认它本轮的 `exitCode` 与输出 hash。

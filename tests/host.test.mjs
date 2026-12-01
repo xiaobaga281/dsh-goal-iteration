@@ -12,6 +12,7 @@ import { pathToFileURL } from 'node:url'
 
 // --- fake DSH installation so createRequire resolves our stubs --------------
 const root = mkdtempSync(join(tmpdir(), 'gi-host-'))
+process.env.DSH_GOAL_ITERATION_HOME = join(root, 'goal-home')
 writeFileSync(join(root, 'package.json'), JSON.stringify({ name: 'fake-dsh' }))
 const scope = join(root, 'node_modules', '@deepseek-ai')
 mkdirSync(join(scope, 'schemastery'), { recursive: true })
@@ -37,7 +38,11 @@ writeFileSync(join(scope, 'dsh-llm', 'package.json'), JSON.stringify({
   name: '@deepseek-ai/dsh-llm', main: 'index.js',
 }))
 writeFileSync(join(scope, 'dsh-llm', 'index.js'), `
-module.exports = { createUserMessage: (input) => ({ id: 'm1', ...input }) }
+module.exports = {
+  createUserMessage: (input) => ({ id: 'm1', ...input }),
+  createAssistantMessage: (input) => ({ id: 'm2', ...input }),
+  createToolResultMessage: (input) => ({ id: 'm3', ...input }),
+}
 `)
 
 writeFileSync(join(scope, 'cosmokit', 'package.json'), JSON.stringify({

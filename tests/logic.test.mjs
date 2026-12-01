@@ -284,6 +284,10 @@ test('normalizeVerdict defaults safely and bounds lists', () => {
   assert.deepEqual(out.acceptance, ['a', 'b'])
   assert.deepEqual(out.missing, ['c'])
   assert.deepEqual(out.left, [], 'a verdict with no ledger leaves the list empty')
+  assert.equal(out.leftSpecified, false, 'an omitted ledger is not an explicit closure')
+  assert.equal(normalizeVerdict({ passed: true, left: [] }).leftSpecified, true, 'an explicit empty ledger is a closure')
+  assert.equal(normalizeVerdict({ passed: true, left: ['欠一项'] }).leftSpecified, true)
+  assert.equal(normalizeVerdict({ passed: true, left: null }).leftSpecified, false, 'a malformed ledger falls back to the carried one')
 })
 
 test('the verifier prompt asks for the anchor clauses it checked, and says what a drift looks like', () => {
@@ -351,6 +355,10 @@ test('resolveConfig applies defaults and clamps', () => {
   assert.equal(d.system, DEFAULT_VERIFIER_SYSTEM)
   assert.equal(d.maxObjectiveChars, 4000)
   assert.equal(d.maxRounds, 8)
+  assert.equal(d.artifactCheck, true)
+  assert.equal(d.maxArtifacts, 24)
+  assert.equal(d.maxArtifactToolCalls, 12)
+  assert.ok(d.shellTools.includes('pwsh'))
   const c = resolveConfig({ enabled: false, maxObjectiveChars: 50, maxRounds: -2, verifierTimeoutMs: 999999 })
   assert.equal(c.enabled, false)
   assert.equal(c.maxObjectiveChars, 200)

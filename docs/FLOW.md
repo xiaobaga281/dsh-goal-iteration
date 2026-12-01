@@ -41,6 +41,7 @@ turn N 结束
       → drivable()? phase==='active' && activation==='armed'
          （被 disarm 了 → 不开轮，把决定权留给插件）
   → 插件跑验证器（拿本轮的产物、TODO、被移除待办、历次改写当证据，对照锚点审计）
+      Host 先按 tool call 与当前磁盘生成产物清单；验证器可调 list_artifacts / read_artifact 核对文本/HTML/DOCX，relevant 的这几类必须逐个读到正文，passed:true 还要过 Host 的 gateVerdict
       回复必须同时满足：JSON 可解析、anchorHits 至少一条逐字出现在锚点里
       不满足 → 同一路由带着补充要求再问一次 → 仍不满足 → 视同验证器坏
   → 判决：

@@ -6,16 +6,18 @@
  */
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { shortHash } from '../artifacts.js'
 
 // Tests must not append to the real decision trail in the user's ~/.dsh.
 process.env.DSH_GOAL_ITERATION_DIAG = '0'
 
 // --- fake DSH installation so createRequire resolves our stubs --------------
 const root = mkdtempSync(join(tmpdir(), 'gi-verdict-'))
+process.env.DSH_GOAL_ITERATION_HOME = join(root, 'goal-home')
 writeFileSync(join(root, 'package.json'), JSON.stringify({ name: 'fake-dsh' }))
 const scope = join(root, 'node_modules', '@deepseek-ai')
 mkdirSync(join(scope, 'schemastery'), { recursive: true })
@@ -33,7 +35,11 @@ module.exports.default = z
 `)
 writeFileSync(join(scope, 'dsh-llm', 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh-llm', main: 'index.js' }))
 writeFileSync(join(scope, 'dsh-llm', 'index.js'), `
-module.exports = { createUserMessage: (input) => ({ id: 'm1', ...input }) }
+module.exports = {
+  createUserMessage: (input) => ({ id: 'm1', ...input }),
+  createAssistantMessage: (input) => ({ id: 'm2', ...input }),
+  createToolResultMessage: (input) => ({ id: 'm3', ...input }),
+}
 `)
 writeFileSync(join(scope, 'cosmokit', 'package.json'), JSON.stringify({ name: '@deepseek-ai/cosmokit', main: 'index.js' }))
 // Volatile fields parse into a reference holding `get()`; that is all the
@@ -46,7 +52,7 @@ module.exports = {
 
 process.env.DSH_INSTALL_DIR = root
 const mod = await import(pathToFileURL(join(process.cwd(), 'index.js')).href)
-const { composeObjective } = await import(pathToFileURL(join(process.cwd(), 'logic.js')).href)
+const { composeObjective, parseObjective } = await import(pathToFileURL(join(process.cwd(), 'logic.js')).href)
 
 const ANCHOR = '把 dashboard 的 12 个指标全部接上真实数据源'
 /** A clause of the anchor a well-behaved verifier quotes back. */
@@ -88,6 +94,52 @@ function makeEvents(turn = 1, round = 1) {
   ]
 }
 
+/** One goal round that wrote and read back `report.txt` in `cwd`. */
+function artifactEvents(cwd, turn = 1) {
+  return [
+    { seq: 0, type: 'session', cwd },
+    {
+      seq: 0.5,
+      type: 'goal/change',
+      data: { kind: 'goal/change', operation: 'create', goal: { id: 'goal-1', revision: 1, objective: ANCHOR } },
+    },
+    { seq: 1, type: 'turn/start', data: { turn } },
+    {
+      seq: 2,
+      type: 'user/message',
+      data: { turn, source: { kind: 'goal', round: 1 }, message: { content: [{ type: 'text', text: 'go' }] } },
+    },
+    {
+      seq: 3,
+      type: 'assistant/message',
+      data: { message: { content: [{ type: 'text', text: '写好了 report.txt' }] } },
+    },
+    {
+      seq: 3.1,
+      type: 'tool/call',
+      data: { name: 'write', arguments: JSON.stringify({ file_path: 'report.txt' }), callId: 'w1' },
+    },
+    {
+      seq: 3.2,
+      type: 'tool/call',
+      data: { name: 'read', arguments: JSON.stringify({ path: 'report.txt' }), callId: 'r1' },
+    },
+    { seq: 4, type: 'turn/end', data: { turn, reason: { kind: 'stop' } } },
+  ]
+}
+
+/** A verifier tool call chunk set for one `read_artifact`/`list_artifacts`. */
+async function* toolTurn(name, args, id) {
+  yield { type: 'tool-call-delta', index: 0, id, name, argumentsDelta: args }
+  yield { type: 'block-end', index: 0, block: { type: 'tool-call', id, name, arguments: args } }
+  yield { type: 'finish', reason: { kind: 'tool-calls' } }
+}
+
+async function* answerTurn(text) {
+  yield { type: 'text-delta', text }
+  yield { type: 'finish', reason: { kind: 'stop' } }
+}
+
 /**
  * A fake cordis context plus a fake goal/session/agent triple.
  * @param reply - verifier text; a function receives the request input.
@@ -98,6 +150,20 @@ function harness({ reply, goal = makeGoal(), events = makeEvents(), config = {} 
   const session = { id: 's1', snapshotEvents: () => events }
   const agent = { session, status: 'idle' }
   const state = { goal, input: '', routes: [] }
+  const answerStream = async function* (req) {
+    // A route that never answers: it only returns once its signal is
+    // aborted, which is what a real timeout looks like from here.
+    if (req?.provider === 'hang') {
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, 5000)
+        req?.signal?.addEventListener('abort', () => { clearTimeout(timer); resolve() }, { once: true })
+      })
+      return
+    }
+    state.input = req?.messages?.[0]?.content?.[0]?.text ?? ''
+    const text = typeof reply === 'function' ? reply(state.input) : reply
+    yield { type: 'text-delta', text }
+  }
 
   const ctx = {
     logger: { warn: (message) => calls.push(['warn', message]) },
@@ -147,24 +213,9 @@ function harness({ reply, goal = makeGoal(), events = makeEvents(), config = {} 
       async prepareCall(request) {
         state.routes.push(request?.provider)
         if (request?.provider === 'dead') throw new Error('route is gone')
-        return {
-          config: {},
-          stream: async function* (req) {
-            // A route that never answers: it only returns once its signal is
-            // aborted, which is what a real timeout looks like from here.
-            if (request?.provider === 'hang') {
-              await new Promise((resolve) => {
-                const timer = setTimeout(resolve, 5000)
-                req?.signal?.addEventListener('abort', () => { clearTimeout(timer); resolve() }, { once: true })
-              })
-              return
-            }
-            state.input = req?.messages?.[0]?.content?.[0]?.text ?? ''
-            const text = typeof reply === 'function' ? reply(state.input) : reply
-            yield { type: 'text-delta', text }
-          },
-        }
+        return { config: { provider: request.provider, model: request.model }, stream: answerStream }
       },
+      stream: answerStream,
     },
   }
 
@@ -184,7 +235,113 @@ const verbs = calls => calls.filter(([name]) => name !== 'warn').map(([name]) =>
 test('a passing verdict completes the goal and never asks for another round', async () => {
   const h = harness({ reply: '{"anchorHits":["12 个指标全部接上真实数据源"],"passed":true,"reason":"三个指标都指到了具体产物","nextFocus":""}' })
   await runTurn(h)
-  assert.deepEqual(verbs(h.calls), ['disarm', 'complete'])
+  assert.deepEqual(verbs(h.calls), ['disarm', 'edit', 'complete'])
+  assert.equal(h.state.goal.phase, 'complete')
+  const written = parseObjective(h.state.goal.objective).verdict
+  assert.equal(written?.kind, 'passed')
+  assert.equal(written?.reason, '三个指标都指到了具体产物')
+  assert.deepEqual(written?.anchorHits, ['12 个指标全部接上真实数据源'])
+})
+
+test('an explicit empty ledger clears carried work and lets a pass complete', async () => {
+  const h = harness({
+    goal: makeGoal({
+      objective: composeObjective({ anchor: ANCHOR, carried: ['还欠一项'], focus: '收口', acceptance: [] }, 2000),
+    }),
+    reply: JSON.stringify({
+      anchorHits: [HIT],
+      passed: true,
+      reason: '收口完成，遗留已销账',
+      left: [],
+      nextFocus: '',
+    }),
+  })
+  await runTurn(h)
+  assert.deepEqual(verbs(h.calls), ['disarm', 'edit', 'complete'], 'a verifier that explicitly closes the ledger must be able to pass')
+})
+
+test('an omitted ledger is still carried forward', async () => {
+  const h = harness({
+    goal: makeGoal({
+      objective: composeObjective({ anchor: ANCHOR, carried: ['还欠一项'], focus: '收口', acceptance: [] }, 2000),
+    }),
+    reply: JSON.stringify({
+      anchorHits: [HIT],
+      passed: true,
+      reason: '看起来做完了',
+      nextFocus: '',
+    }),
+  })
+  await runTurn(h)
+  assert.ok(!verbs(h.calls).includes('complete'), 'a pass that forgets the ledger must not silently erase it')
+  const written = h.calls.find(([name]) => name === 'edit')[1]
+  assert.match(written, /还欠一项/, 'the old ledger survives an omitted field')
+})
+
+test('the verifier reads a tracked artifact through its read-only tool before passing', async () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'gi-tool-loop-'))
+  try {
+    writeFileSync(join(cwd, 'report.txt'), 'the report is real')
+    const hash = shortHash(readFileSync(join(cwd, 'report.txt')))
+    const h = harness({ events: artifactEvents(cwd) })
+    h.ctx.llm.stream = async function* (req) {
+      h.state.requests = (h.state.requests ?? 0) + 1
+      h.state.seen = [...(h.state.seen ?? []), req]
+      if (h.state.requests === 1) {
+        yield* toolTurn('read_artifact', '{"id":"a1"}', 't1')
+        return
+      }
+      yield* answerTurn(JSON.stringify({
+        passed: true,
+        reason: 'report.txt 已写并读回',
+        anchorHits: [HIT],
+        artifactRefs: [{ id: 'a1', hash }],
+        nextFocus: '',
+      }))
+    }
+    await runTurn(h)
+    assert.equal(h.state.requests, 2)
+    assert.equal(h.state.seen[0].tools.length, 2)
+    const toolMessage = h.state.seen[1].messages.find(message => message.callId === 't1')
+    assert.match(toolMessage.content[0].text, /the report is real/)
+    assert.deepEqual(verbs(h.calls), ['disarm', 'edit', 'complete'])
+  } finally {
+    rmSync(cwd, { recursive: true, force: true })
+  }
+})
+
+test('a verifier that keeps calling tools is stopped after four model round trips', async () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'gi-tool-cap-'))
+  try {
+    writeFileSync(join(cwd, 'report.txt'), 'done')
+    const hash = shortHash(readFileSync(join(cwd, 'report.txt')))
+    const h = harness({ events: artifactEvents(cwd) })
+    h.ctx.llm.stream = async function* (req) {
+      h.state.requests = (h.state.requests ?? 0) + 1
+      h.state.seen = [...(h.state.seen ?? []), req]
+      if (h.state.requests <= 2) {
+        yield* toolTurn('list_artifacts', '{}', `t${h.state.requests}`)
+        return
+      }
+      if (h.state.requests === 3) {
+        yield* toolTurn('read_artifact', JSON.stringify({ id: 'a1' }), 't3')
+        return
+      }
+      yield* answerTurn(JSON.stringify({
+        passed: true,
+        reason: '清单已核对',
+        anchorHits: [HIT],
+        artifactRefs: [{ id: 'a1', hash }],
+        nextFocus: '',
+      }))
+    }
+    await runTurn(h)
+    assert.equal(h.state.requests, 4)
+    assert.equal(h.state.seen[3].tools, undefined, 'the final answer must be forced without tools')
+    assert.deepEqual(verbs(h.calls), ['disarm', 'edit', 'complete'])
+  } finally {
+    rmSync(cwd, { recursive: true, force: true })
+  }
 })
 
 test('a failing verdict with a focus rewrites the objective, keeps the anchor verbatim, and resumes', async () => {
@@ -222,7 +379,7 @@ test('a dead configured route falls back to the model this session runs on', asy
   // One try on the broken route, then the session's own model answers. The
   // goal finishes; a stale setting must not turn into a parked goal.
   assert.deepEqual(h.state.routes, ['dead', 'session-live'])
-  assert.deepEqual(verbs(h.calls), ['disarm', 'complete'])
+  assert.deepEqual(verbs(h.calls), ['disarm', 'edit', 'complete'])
   assert.equal(h.calls.some(([verb, text]) => verb === 'warn' && /fell back/.test(text)), true)
   assert.equal(h.state.goal.phase, 'complete')
 })
@@ -244,7 +401,7 @@ test('a route that hangs is abandoned on time, and the fallback gets its own ful
   // One attempt on the hanging route, then the session's model — which must
   // not inherit the second already burned by the first.
   assert.deepEqual(h.state.routes, ['hang', 'session-live'])
-  assert.deepEqual(verbs(h.calls), ['disarm', 'complete'])
+  assert.deepEqual(verbs(h.calls), ['disarm', 'edit', 'complete'])
 })
 
 test('an unreadable verifier reply is asked again before anything is parked', async () => {
@@ -259,7 +416,7 @@ test('an unreadable verifier reply is asked again before anything is parked', as
   // A reply with no verdict in it is not an audit that failed — the same route
   // is asked once more before the goal is parked over it.
   assert.equal(attempts, 2, 'the unreadable reply must be retried')
-  assert.deepEqual(verbs(h.calls), ['disarm', 'complete'])
+  assert.deepEqual(verbs(h.calls), ['disarm', 'edit', 'complete'])
 })
 
 test('a verifier that stays unreadable parks the goal, and the round is audited again once the person resumes', async () => {
@@ -278,7 +435,7 @@ test('a verifier that stays unreadable parks the goal, and the round is audited 
   h.calls.length = 0
   await runTurn(h)
   assert.equal(attempts, 3, 'the same turn must be audited again, not skipped as already seen')
-  assert.deepEqual(verbs(h.calls), ['disarm', 'complete'])
+  assert.deepEqual(verbs(h.calls), ['disarm', 'edit', 'complete'])
 })
 
 test('a verdict that quotes no clause of the anchor is asked again, told what is missing, and only then parks', async () => {
@@ -571,7 +728,7 @@ test('a plain turn is ignored once the goal round behind it was audited', async 
     fn(h.session, { type: 'turn/end', data: { turn: 1, reason: { kind: 'stop' } } })
   }
   await new Promise(resolve => setTimeout(resolve, 30))
-  assert.deepEqual(verbs(h.calls), ['disarm', 'complete'], 'round 1 is audited')
+  assert.deepEqual(verbs(h.calls), ['disarm', 'edit', 'complete'], 'round 1 is audited')
 
   // Only now does a plain turn open: the gap the verifier is supposed to land in.
   events.push({ seq: 2, type: 'turn/start', data: { turn: 2 } })
@@ -607,14 +764,14 @@ test('the first round is audited even though the message that created the goal i
   ]
   const h = harness({ reply: '{"anchorHits":["12 个指标全部接上真实数据源"],"passed":true,"reason":"三个指标都在"}', events })
   await runTurn(h, { type: 'turn/end', data: { turn: 1, reason: { kind: 'stop' } } })
-  assert.deepEqual(verbs(h.calls), ['disarm', 'complete'])
+  assert.deepEqual(verbs(h.calls), ['disarm', 'edit', 'complete'])
 })
 
 test('the same turn is verified once even when turn/end repeats', async () => {
   const h = harness({ reply: '{"anchorHits":["12 个指标全部接上真实数据源"],"passed":true,"reason":"done"}' })
   await runTurn(h)
   await runTurn(h)
-  assert.deepEqual(verbs(h.calls), ['disarm', 'complete'])
+  assert.deepEqual(verbs(h.calls), ['disarm', 'edit', 'complete'])
 })
 
 test('a goal replaced mid-verification is left alone', async () => {

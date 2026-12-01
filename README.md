@@ -50,7 +50,7 @@
 **3. 轮末独立验证**
 
 - 目标轮次 `turn/end` 时同步 `disarm`，抢在轮次驱动器看到 `idle` 之前，避免它带着旧目标排下一轮。
-- 一次独立 LLM 调用（无工具、只读证据）拿到：锚点、上轮遗留、历次改写、执行模型自述、预算状态、本轮焦点、验收判据、TODO、**本轮中途被移除的待办**、本轮真实证据。
+- 独立验证器调用（默认带 `list_artifacts` / `read_artifact` 只读工具；路由不支持工具时降级为纯文本证据）拿到：锚点、上轮遗留、历次改写、执行模型自述、预算状态、本轮焦点、验收判据、TODO、**本轮中途被移除的待办**、本轮真实证据。
 - 验证器按五步走：结算遗留 → 判 passed → 写 nextFocus → 看预算 → 看方向。
 - 返回严格 JSON：
 
@@ -94,6 +94,15 @@
 - 宿主重启会把验证器连根拔掉，留下 active+disarmed 的僵尸目标。下一次 `turn/end` 时若发现最后一个 goal 轮从未被审过，就补审它。
 - 补审只审**拿得出证据**的轮：`aborted` / `max-tokens` / `error` 的轮不审。`interrupted`（宿主重启时被截断）和 `forked` 照审——这正是目标在重启后能自己接上、而不是永远 disarmed 挂着的原因。六种结束原因各自的归宿钉在 `logic.test.mjs` 的表里。
 
+**8. 产物状态：通过 = 当前磁盘成立，不是本轮说过**
+
+- 每轮结束从 `tool/call` 提取写入/编辑/补丁目标，从读工具和读/验证命令提取回读，从 shell 结果记录 `isError` / 可选 `exitCode` / 输出 hash；再把显式 `present` 的交付、成功 shell 结果里点名的现有文件纳入候选（python-docx 的 `saved ...docx` 就属于这一类）。按当前磁盘重新 hash，与上一轮清单对账：写过 → `fresh`，外部改过 → `stale`，删了 → `missing`，图片/二进制 → `unreadable`。工作区根取会话 `header.cwd`，不再用桌面进程的 profile 目录兜底。
+- 清单原子写 `~/.dsh/goal-iteration-artifacts/<session>.json`，带 `goalId`，同一会话换目标不会继承旧清单；跨轮保留。验证器输入新增「产物现状」：锚点/账本/焦点相关与本轮写入优先，其余在字符余量内；带 hash 与有界摘录。DOCX 会从 `word/document.xml` 抽取正文，不再当成不可读二进制。
+- **通过门在 Host**：`passed:true` 必须同时满足「锚点每一项有当前证据 + 账本为空 + TODO 无未完成 + removed 为空 + 本轮写入都有回读/成功验证命令 + relevant 产物全部 fresh 且已有回读/验证结果 + relevant 的文本/HTML/DOCX 产物都已被验证器实际 `read_artifact` 读过 + `artifactRefs` 至少一项指向相关产物、id/hash/status 与当前文件一致」。门在裁决前会再算一次 relevant 产物的 hash，扫描后被改掉的文件同样按 stale 拒绝。验证器可以在判决里说通过，Host 不认就会降成未通过并写明原因。
+- 验证器还能用两个只读工具：`list_artifacts`（清单元数据）和 `read_artifact`（按 id 读文本/HTML/DOCX 片段，单次 ≤8 KB、整轮 ≤48 KB、最多 12 次）。只能读清单内、工作区内、非密钥、非二进制的产物（DOCX 例外：抽取正文）；第一次判决前有 relevant 产物没读，会自动带补充要求再跑一次，最终仍不读则门拒绝并把下一焦点写成逐项读取。不支持工具的路由自动降级为预加载文本。
+- 通过时先把带 reason/anchorHits/route 的通过判决写回 objective，再结束目标；展开行读到的通过理由就是这一轮实际审查的理由，不会是上一轮的失败理由。旧目标没有这段时显示空理由，不借用失败段。
+- 最后一轮和倒数第二轮会强制重新核对所有锚点相关文本/HTML/DOCX 产物（重算 hash，并把新鲜摘录放进验证器输入），防止「改 B 弄坏 A」在收口轮漏检。图片不做主观审美打分；没有视觉通道时按 `unreadable` 保守处理，不能默认通过。
+
 ## 对话流里的那一行
 
 先有迭代，再有下一轮。运行时每续开一轮都会写一条带目标来源的 `user/message`（`source = {kind:'goal', goalId, round, revision}`），这一行就画在**那一轮结束之后**——挂在它自己的 `turn/end` 上（锚点取 `turn/end.seq + 0.2`，宿主给一轮留的 seq 邻域：条 `start−0.1`、max-tokens `+0.05`、页脚 `+0.1`、本行 `+0.2`，`groupTree: 'turn'`），正好在下一轮的「继续执行目标」条之上，读起来就是引出下一轮的那句话。完整流程见 [docs/FLOW.md](docs/FLOW.md)。
@@ -125,20 +134,20 @@
 
 保存走宿主自己的配置编辑器。`provider` / `model` / `maxRounds` 是 volatile 字段，**保存即生效**，验证器下一轮直接按新配置跑。
 
-其余字段在 profile 的 `cordis.patch.yml` 里微调：`enabled`、`system`（验证器系统提示——**自定义时必须要求输出 `anchorHits`**，逐字引用锚点片段至少一条，否则 2.24 起每次判决都会被当成不可读判决而停机）、`stallRounds`（停滞阈值，默认 3）、`maxEvidenceChars`（默认 14000）、`maxObjectiveChars`（默认 4000）、`verifierMaxTokens`（默认 2400）、`verifierTimeoutMs`（默认 60000，基础值）、`diagMaxBytes`（诊断文件上限，默认 5 MB）。配置页只放三个 volatile 字段，schema 与页面的对应关系由 `host.test.mjs` 钉死。
+其余字段在 profile 的 `cordis.patch.yml` 里微调：`enabled`、`system`（验证器系统提示——**自定义时必须要求输出 `anchorHits`**，逐字引用锚点片段至少一条，否则 2.24 起每次判决都会被当成不可读判决而停机）、`stallRounds`（停滞阈值，默认 3）、`maxEvidenceChars`（默认 14000）、`maxObjectiveChars`（默认 4000）、`verifierMaxTokens`（默认 2400）、`verifierTimeoutMs`（默认 60000，基础值）、`artifactCheck`（默认开）、`artifactTools`（只读产物工具，默认开）、`maxArtifacts`（清单上限，默认 24）、`maxArtifactTotalChars`（「产物现状」总字符上限，默认 8000）、`maxArtifactToolCalls`（验证器工具调用上限，默认 12）、`writeTools` / `readTools` / `shellTools`（逗号分隔的工具名；`shellTools` 默认含 `pwsh` / `powershell` / `cmd`，换 profile 工具名时改这里，不在代码里硬编码）、`diagMaxBytes`（诊断文件上限，默认 5 MB）。配置页只放三个 volatile 字段，schema 与页面的对应关系由 `host.test.mjs` 钉死。
 
 ## 诊断
 
-`~\.dsh\goal-iteration-diag.jsonl` 每次决策追加一行，每行带 `session`：`skip`（含原因）、`verify-start`、`verify-route`（含 fallback 标记与超时）、`verify-retry`（含 `why`：回复不可读 / 没点名任何锚点条款）、`route-broken`、`verdict`（含 `anchorHits`）、`cited-path-missing`（判决点名的文件不存在）、`verify-failed`、`parked`、`budget-synced`（目标上限向配置跟进，`operation` 标明是建目标、点播放还是审计时）、`resume-normalized`（点播放时把停机标记归一化成真实焦点）。文件超过 `diagMaxBytes` 时丢掉旧的一半再写，不会无限长。测试里用 `DSH_GOAL_ITERATION_DIAG=0` 关闭。
+`~\.dsh\goal-iteration-diag.jsonl` 每次决策追加一行，每行带 `session`：`skip`（含原因）、`verify-start`、`verify-route`（含 fallback 标记与超时）、`verify-retry`（含 `why`：回复不可读 / 没点名任何锚点条款，含 `finish` / `provider` / `model`）、`route-broken`、`verdict`（含 `anchorHits`）、`cited-path-missing`（判决点名的文件不存在）、`artifact-scan`（本轮写入数、清单数、stale/missing/unreadable 数）、`artifact-tool-call` / `artifact-tool-denied` / `artifact-tool-cap`（验证器读了什么、被拒原因、预算耗尽）、`artifact-gate`（Host 把 passed 降级的原因）、`verify-failed`、`parked`、`budget-synced`（目标上限向配置跟进，`operation` 标明是建目标、点播放还是审计时）、`resume-normalized`（点播放时把停机标记归一化成真实焦点）。文件超过 `diagMaxBytes` 时丢掉旧的一半再写，不会无限长。测试里用 `DSH_GOAL_ITERATION_DIAG=0` 关闭。
 
 ## 测试
 
 ```sh
-npm test      # node --test tests/{logic,host,verdict,projection,client}.test.mjs
+npm test      # node --test tests/{logic,artifacts,host,verdict,projection,client}.test.mjs
 npm run replay  # node tools/replay.mjs tests/fixtures/stream-park-resume.jsonl，按真实日志逐事件打印每行说什么
 ```
 
-116 条：`logic` 纯函数（五段式往返、锚点不截断、账本溢出计数、`removedTodos`、`goalHistory`/`detectStall` 与停机 edit 不计、`parkedObjective` 四种停机标记、判决写读往返、`anchorHits` 上限与默认、系统提示的锚点规则、引用路径只认三种形态、证据去重、六种结束原因、配置钳位）、`host` 装配与守卫（按 agent 注册提示段、created/disposed 生命周期、schema↔配置页对照）、`verdict` 判决全分支（含回退、超时、失败重审、补审计跳过、停滞、预算、passed+账本降级、没点名锚点再问→续轮 / 停机、空白差异仍算引用）、`projection` 投影（折叠、落地归属、被停的轮不抢下一轮、判决挂在哪一轮、四行判决段与 `quoteAnchor`、旧 checkpoint 行补 `anchorHits`、引用稳定与无目标会话不换对象、两个 schema 永不抛、真实四轮流、恢复归一化、预算对齐与停机留余量、审计读投影）、`client` 浏览器半契约（驱动源、行定位、各态文案表含首轮两态、展开与键盘含「对应锚点」行、主题别名与裸色、词典键、配置页、脱敏 transcript 回放）。
+146 条：`logic` 纯函数（五段式往返、锚点不截断、账本溢出计数、`removedTodos`、`goalHistory`/`detectStall` 与停机 edit 不计、`parkedObjective` 四种停机标记、判决写读往返、`anchorHits` 上限与默认、系统提示的锚点规则、引用路径只认三种形态、证据去重、六种结束原因、配置钳位、显式空账本与省略账本的区分）、`artifacts` 产物审计（写入/补丁路径提取、只写不读拒绝、shell 读/验证命令算回读、测试必须在写入之后、写前读不算、`echo` 不算、无结果/非零退出与 `echo test` 不算、stale/missing、扫描后又被改的文件、图片/密钥/越界、上限、goal 隔离的 sidecar 往返、`artifactRefs` 8 位前缀与无关产物拒绝、会话 header cwd 优先、present 的 DOCX 抽取与 shell 输出观察、验证器未读正文拒绝）、`host` 装配与守卫（按 agent 注册提示段、created/disposed 生命周期、schema↔配置页对照）、`verdict` 判决全分支（含回退、超时、失败重审、补审计跳过、停滞、预算、passed+账本降级、显式销账通过、漏写账本保留、验证器先读产物再通过、没点名锚点再问→续轮 / 停机、空白差异仍算引用、只读产物工具回填与 4 次往返上限）、`projection` 投影（折叠、落地归属、被停的轮不抢下一轮、判决挂在哪一轮、四行判决段与 `quoteAnchor`、旧 checkpoint 行补 `anchorHits`、引用稳定与无目标会话不换对象、两个 schema 永不抛、真实四轮流、恢复归一化、预算对齐与停机留余量、审计读投影）、`client` 浏览器半契约（驱动源、行定位、各态文案表含首轮两态、展开与键盘含「对应锚点」行、主题别名与裸色、词典键、配置页、脱敏 transcript 回放）。
 
 ## 兼容
 

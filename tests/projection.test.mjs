@@ -32,6 +32,7 @@ import {
 
 // Tests must not append to the real decision trail in the user's ~/.dsh.
 process.env.DSH_GOAL_ITERATION_DIAG = '0'
+process.env.DSH_GOAL_ITERATION_HOME = mkdtempSync(join(tmpdir(), 'gi-projection-home-'))
 
 // --- fake DSH installation so createRequire resolves our stubs --------------
 const root = mkdtempSync(join(tmpdir(), 'gi-projection-'))
@@ -150,9 +151,29 @@ test('landed belongs to the round whose own audit rewrote the objective', () => 
   const paused = foldRounds(foldRounds(audited, goalChange('pause', next)), goalChange('resume', next))
   assert.equal(roundsView(paused).rounds[0].landed, true)
   assert.equal(paused.rounds[0].verdict.kind, 'failed')
-  // A close writes no objective; the pass is still the round's verdict.
+  // A close that writes no objective still records a pass, but without a
+  // reason. 2.27 writes the pass verdict into the objective first; the close
+  // then inherits the real reason and anchor clauses.
   const passed = foldRounds(foldRounds(state, goalChange('complete', ANCHOR)), goalChange('complete', ANCHOR))
   assert.deepEqual(roundsView(passed).rounds[0].verdict, { kind: 'passed', anchorHits: [], reason: '', route: '' })
+  const passedObjective = composeObjective({
+    anchor: ANCHOR,
+    focus: '先接上 3 个核心指标',
+    verdict: { kind: 'passed', anchorHits: [HIT], reason: '已逐个读取产物并核对通过', route: 'deepseek/flash' },
+  }, 2000)
+  const passedWithReason = foldAll([
+    goalChange('create', ANCHOR),
+    goalMessage(1, 1, 1, ANCHOR),
+    ended(1),
+    goalChange('edit', passedObjective),
+    goalChange('complete', passedObjective),
+  ])
+  assert.deepEqual(roundsView(passedWithReason).rounds[0].verdict, {
+    kind: 'passed',
+    anchorHits: [HIT],
+    reason: '已逐个读取产物并核对通过',
+    route: 'deepseek/flash',
+  })
   // An edit that changes nothing is not a verdict either.
   assert.equal(roundsView(foldRounds(state, goalChange('edit', ANCHOR))).rounds[0].verdict, undefined)
   // The view never carries the objective itself: only numbers and what was said.
@@ -332,6 +353,10 @@ function harness({ goal = goalOf(), events = [], projection, reply, config = {} 
   const calls = []
   const listeners = {}
   const state = { goal, inputs: [] }
+  const answerStream = async function* (request) {
+    state.inputs.push(request?.messages?.[0]?.content?.[0]?.text ?? '')
+    yield { type: 'text-delta', text: reply ?? `{"passed":true,"reason":"ok","anchorHits":["${HIT}"],"left":[],"nextFocus":"","acceptance":[],"missing":[]}` }
+  }
   const session = { id: 's1', snapshotEvents: () => state.events ?? events }
   const agent = { session, status: 'idle' }
   let definition
@@ -358,14 +383,9 @@ function harness({ goal = goalOf(), events = [], projection, reply, config = {} 
     },
     llm: {
       async prepareCall() {
-        return {
-          config: {},
-          stream: async function* (request) {
-            state.inputs.push(request?.messages?.[0]?.content?.[0]?.text ?? '')
-            yield { type: 'text-delta', text: reply ?? `{"passed":true,"reason":"ok","anchorHits":["${HIT}"],"left":[],"nextFocus":"","acceptance":[],"missing":[]}` }
-          },
-        }
+        return { config: {}, stream: answerStream }
       },
+      stream: answerStream,
     },
   }
   if (projection !== undefined) {

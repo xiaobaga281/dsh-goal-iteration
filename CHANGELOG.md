@@ -2,6 +2,61 @@
 
 从 2.18.2 起记（更早的版本没有留记录）。格式：版本 — 一句话；下面按「修复 / 改动 / 卫生」列。
 
+## 2.27.0 — 验证器看真实工作区，逐个读产物再判决
+
+2.26.1 在桌面目标里遇到一个真实误判：会话工作目录本来是一个真实工作区，`artifact-scan` 却把 root 落成了桌面进程的 profile 目录，于是 `write` 写的 Markdown、生成脚本全被当成越界文件，python-docx 生成的 DOCX 也没有登记；验证器只看到空清单，就以「没有 id/hash」判未通过。文件其实都在，失败的是审计链，不是内容。
+
+**修复**
+
+- `resolveSessionWorkspace` 优先取会话 `header.cwd`，其次最新的 `working-directory/change`，再退回 durable session event；`process.cwd()` 只作最后兜底。桌面进程从 profile 启动时，不再把会话工作区错认成 profile。
+- 新增「观察到的产物」：`present` / `present_files` 等显式交付，以及成功 shell 结果里点名的现有文件（python-docx 的 `saved ...docx`、PDF 复制等）会进入清单候选；它们仍不是写入自证，必须有回读或验证结果才能支撑通过。
+- `.docx` 不再按不透明二进制处理：内置 ZIP + `word/document.xml` 提取，`read_artifact` 可以读到正文；`.doc` / 图片 / PDF 仍按原规则标 `unreadable`。
+- `read_artifact` 成功的 id 记入本轮 `readIds`；`gateVerdict` 在 `passed:true` 时要求所有 relevant 的文本/HTML/DOCX 产物都已被验证器实际读过。只调用 `list_artifacts`、只看摘录或只信执行模型的自述都不算。
+- 验证器第一次给出的判决若还有 relevant 产物没读，同路由带补充要求再跑一次（已经读过的 id 不再要求）；仍不读则 Host 门拒绝，并把下一焦点写成「逐个 read_artifact 读取…」而不是直接停死。
+- 系统提示同步收紧：判通过前必须逐个读正文；判不通过也必须先读，reason 要引用正文里实际成立/不成立的点，不能只拿「清单没有 id/hash/状态」当内容结论。
+- 通过时先把 `passed` 判决（reason / anchorHits / route）写回 objective，再 `complete`；投影从 objective 读回通过理由，不再沿用上一轮的失败理由。`verdictOf('complete')` 只把带 `kind:'passed'` 的段当通过理由，旧目标没有这段时保持空理由。
+
+**配置**
+
+- `maxArtifactToolCalls` 默认从 6 提到 12，上限 24；`maxArtifacts` 仍为 24。
+
+**测试**
+
+- 新增 3 条：session header 与进程 cwd 不同时取会话工作区；`present` 的 DOCX 进入清单且可抽取正文；成功 shell 输出点名的文件被观察。全套 146 条全绿。
+- 实际会话重扫：root 取到真实会话工作区，清单包含 Markdown、DOCX 和生成脚本；`read_artifact` 抽取 DOCX 正文后逐项读取，`gateVerdict` 通过。
+
+## 2.26.1 — 明确销账才能清空账本
+
+2.26.0 的验证器在最后一轮已经判 `passed:true` 时，仍会因为 `left` 的处理被改判失败：`normalizeVerdict` 把「验证器显式写了 `left: []`」和「验证器完全没有写 `left`」都归一成空数组，`applyVerdict` 无法区分两者，于是无论验证器是否明确销账都回退到上一轮的 carried 账本。结果是只要前几轮留下过未结项，后续轮次即使已把每项做完，也永远不能通过，最终在预算处分歧停机。真机两轮验收复现：第二轮产物已齐、验证器判通过，但 `left` 仍是上一轮的 5 条，目标停在 `budget reached`。
+
+**修复**
+
+- `normalizeVerdict` 保留 `leftSpecified`：只有验证器真的写了 `left`（包括空数组）才视为一次账本更新；缺字段才沿用旧账本。
+- `applyVerdict` 用 `leftSpecified` 决定是否清空 carried；显式空账本可以通过，漏写账本仍然保守保留旧账。
+- 补两条行为测试：显式空 `left` 能完成；省略 `left` 仍不能抹掉旧账。全套 143 条全绿。
+
+## 2.26.0 — 产物状态审计：通过看当前磁盘，不看本轮自述
+
+2.24 的验证器只读本轮文本证据：`write` 调用参数只说明「写了什么」，上一轮产物如果本轮没被重新读，验证器不知道它现在是什么样。于是 `passed` 的口径是全局的，证据却是局部的——改 B 弄坏 A、删掉上一轮已销账的文件、写一半没跑测试，都能因为账本看起来清空而过审。这个版本把「上一轮判断」和「当前产物状态」分开，并把通过门移到 Host。
+
+**改动**
+
+- 新增 `artifacts.js`：从 `tool/call` 提取写入/编辑/补丁目标，从读工具和读/验证命令提取回读（失败的读结果、`echo` / `test -f` 不算），从 shell 结果记录 `isError` / 可选 `exitCode` / 输出 hash；按当前磁盘重新 hash 生成 `fresh` / `stale` / `missing` / `unreadable` / `unchecked` 清单，跨轮原子写 `~/.dsh/goal-iteration-artifacts/<session>.json`（带 `goalId`，换目标不继承旧清单；`DSH_GOAL_ITERATION_HOME` 可改根，最多 64 条）。
+- 验证器输入新增「产物现状」：已登记产物按锚点/账本/焦点相关与本轮写入优先排序，带 hash、大小、轮次、是否回读和有界文本摘录；不做全量工作区扫描，跳过 `node_modules`、`.git`、二进制、密钥和越界路径。
+- Host 侧 `gateVerdict`：`passed:true` 必须满足「本轮每个写入都有回读或成功的 test/build/lint/render 命令 + relevant 产物全部 fresh 且有过回读/验证结果 + `artifactRefs` 至少一项指向相关产物、id/hash/status 与当前文件一致」。门在裁决前再次按当前文件重算 hash，扫描之后被改掉的文件同样拒绝；缺一项直接降 `false`，reason 追加「产物检查：…」。`applyVerdict` 原有的「passed + 账本非空降级」保留，两道门串联。
+- 只读产物工具 `list_artifacts` / `read_artifact`：验证器最多 4 次模型往返、`maxArtifactToolCalls` 次工具调用；单次 ≤8 KB、整轮 ≤48 KB；只读清单内、工作区内、非密钥、非二进制的文本/HTML。读取刷新该条 hash/状态；不支持工具的路由第一次请求失败后降级为纯文本；预算用尽撤掉工具逼最终 JSON。每个往返走 `ctx.llm.stream`，`prepareCall` 只做路由校验——它的一次性 dispatch 不允许工具循环复用。
+- 最后一轮和倒数第二轮 `forceRefresh` 重新核对所有锚点相关文本/HTML 产物（重算 hash、刷新摘录），防止收口轮漏检「改 B 弄坏 A」。
+- 验证器空回复诊断补 `finish` / `provider` / `model`，与「JSON 不可读」分开看。
+- 图片/二进制产物只登记 hash/大小，标 `unreadable`；没有视觉通道时不能支撑 `passed:true`，不做主观审美评分，也不自行起浏览器。
+
+**配置**
+
+- 新增 `artifactCheck`（默认开）、`artifactTools`（默认开）、`maxArtifacts`（24）、`maxArtifactTotalChars`（8000）、`maxArtifactToolCalls`（6）、`writeTools` / `readTools` / `shellTools`（逗号分隔，换工具名不用改代码；`shellTools` 默认含 `pwsh` / `powershell` / `cmd`）。
+
+**测试**
+
+- 新增 `tests/artifacts.test.mjs` 23 条；`verdict` 补两条真实的工具循环（`read_artifact` 回填、4 次往返后强制收口）；全套 141 条全绿。覆盖只写不读拒绝、测试必须在写入之后才算验证、shell 读/验证命令算回读、`echo` 不算、无结果/非零退出的命令不算、`echo test` 不算验证、后一轮重写丢失旧回读、stale/missing、扫描后又被改的文件、图片/密钥/忽略目录/越界、命令检查输出 hash、sidecar 往返与上限、`artifactRefs` 8 位前缀与无关产物拒绝、最终轮强制刷新、verifier 输入与配置钳位。
+
 ## 2.24.3 — 收尾行的轮数副标题并入薄荷绿
 
 2.24.2 清掉的 `[data-finish]` 规则本来是想给「共 N 轮 · 账本已清」这截副标题上色，但没有任何状态会写 `data-finish`，所以它从来没生效，收尾行的副标题一直是灰的（DESIGN 里写的是整行薄荷绿）。现在把同一份颜色挂到真正会出现的 `[data-noop]` 上。
