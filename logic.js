@@ -1,0 +1,1157 @@
+/**
+ * Pure logic for dsh-goal-iteration: objective shaping, evidence folding,
+ * verifier prompt building, verdict parsing and the round projection fold.
+ * No DSH imports — unit-testable.
+ * @module dsh-goal-iteration/logic
+ */
+
+/** Section markers of the objective written back into the goal. */
+export const MARK = {
+  anchor: '【锚点·逐字不改】',
+  carried: '【上轮遗留】',
+  focus: '【本轮焦点】',
+  verdict: '【上轮判决】',
+  accept: '【验收】',
+}
+
+/**
+ * The lines a parked objective wears. The plugin writes them when it parks a
+ * goal and reads them back from the durable log afterwards (the stall window,
+ * a resume), so both sides share this one table and cannot drift apart.
+ */
+export const PARK = {
+  /** Focus of a stop with no next focus: the ledger itself is the hand-over. */
+  stopped: '（已停下，等人接手：',
+  /** Focus of a goal parked because the verifier could not answer. */
+  error: '（已暂停，等人接手）',
+  /** Notices above a real focus: why a goal with work left was still parked. */
+  stalled: '（停滞：',
+  budget: '（预算用尽：',
+  verifier: '（验证器本轮没能给出可读判决',
+}
+
+/**
+ * The one word each verdict kind is written with. The objective carries the
+ * label, so a verdict read back out of the durable log needs no side table: the
+ * label is the kind.
+ */
+const VERDICT = {
+  passed: '通过',
+  failed: '未通过',
+  stopped: '停机',
+  broken: '验证器故障',
+}
+
+/** The route line of a written verdict, and the one prefix that separates it. */
+const ROUTE_PREFIX = '[路由] '
+
+/** The anchor line of a written verdict: which of the user's words it checked. */
+const ANCHOR_PREFIX = '对应锚点：'
+
+/** Most anchor clauses one verdict may name; the rest are the model rambling. */
+const ANCHOR_HITS_CAP = 6
+
+/** Worst case the anchor line may take inside the verdict segment. */
+const ANCHOR_LINE_MAX_CHARS = 80
+
+/**
+ * Appended to the same input when a reply named no clause of the anchor: the
+ * re-ask is about exactly that, so it says exactly that.
+ */
+export const ANCHOR_RETRY_NOTE = '\n\n【补充要求】上一次回复的 anchorHits 为空，或没有一条逐字出现在锚点里。anchorHits 必须逐字引用锚点原文中本轮证据对照过的条款片段，至少一条。'
+
+/**
+ * Worst case a written verdict may occupy in the objective: the plan allows
+ * 200 characters, and the reason — not the ledger — is what gets shortened.
+ */
+const VERDICT_MAX_CHARS = 200
+
+/** Default verifier system prompt. */
+export const DEFAULT_VERIFIER_SYSTEM = [
+  '你是目标自迭代的验证员。你不执行任务，不相信任何自我宣称，只依据证据判定，并维护一份「遗留账本」。',
+  '',
+  '你会收到七样东西：锚点（用户最初的目标，逐字不可改写）、上轮遗留（上一轮结束时仍未完成的事）、',
+  '本轮焦点、验收判据、TODO 清单、本轮真实证据、以及已用轮次。',
+  '',
+  '按顺序做三件事：',
+  '',
+  '第一步，结算遗留。对上轮遗留里的每一条，给出 done / partial / open 的判断并指向证据。',
+  'partial 与 open 的写进 left。账本只增不减：没有证据证明 done 的条目，一条也不许从 left 里消失；',
+  '你新发现但遗留里没有的缺口，也追加进 left。',
+  '',
+  '第二步，判 passed。仅当锚点每一项都能在证据里指到具体产物、TODO 没有未完成项、被移除的待办为空、且 left 为空。',
+  '证据缺失、含糊、或是「已完成/已通过」这类自述，一律不算成立。',
+  'evidence 里引用的文件路径必须真实存在：运行时会核验你写进 reason 的每一条绝对路径，指向不存在的路径直接判未通过。',
+  'anchorHits 是本轮证据对照过的锚点条款：逐字引用锚点原文的片段，至少一条、至多六条。',
+  '运行时会逐条核对它们是否真的出现在锚点里；一条都对不上，这次判决就当作没有发生。',
+  '本轮焦点若对不上锚点里的任何一条，说明方向已经漂了：passed 给 false，nextFocus 返回空字符串让人定方向，anchorHits 写锚点里仍然没人做的那几条。',
+  '',
+  '第三步，写 nextFocus。优先从 left 里挑最关键的一条作为下一轮焦点。',
+  '你可以提出遗留之外的新方向，但那是「追加」不是「替换」：left 会被完整写回目标的【上轮遗留】段，',
+  '下一轮仍然看得见每一项欠账。禁止缩小范围、偷换目标或转向锚点没要求的优化。',
+  '如果证据不足以判断、缺口需要人来决定、或再跑一轮不会更接近锚点，nextFocus 返回空字符串。',
+  '',
+  '第四步，看预算。输入里出现【预算告急】或【预算用尽】时，收口优先于扩张：',
+  '不再用一轮去铺新的面，先把已有成果做成完整可用、彼此一致的状态，缺口如实写进 left。',
+  '【预算用尽】时 nextFocus 必须是空字符串，left 必须是完整清单——目标停在这里，人接手时看到的是账本，不是半截工程。',
+  '',
+  '第五步，看方向。输入里出现【停滞警告】时，说明你前两轮选的焦点一项账本都没推进：',
+  '这不是执行模型的问题，是焦点选错了。nextFocus 必须换方向——换切入点、换方法、或拆得更细——',
+  '或者承认当前条件下推不动，返回空字符串让人来定方向。写出和「历次改写」里一样的焦点等于宣告停滞。',
+  '',
+  'acceptance 是截至本轮的完整验收清单（3 到 6 条），会被逐字写回目标：',
+  '保留已有条目，只允许把措辞改得更可验证、或补充锚点里原本就要求的新条目；',
+  '不得删掉尚未成立的条目，也不得换成一套无关的标准。',
+  '',
+  '只输出严格 JSON，不要 markdown，不要解释：',
+  '{"passed":true或false,"reason":"判定理由，指到具体证据","anchorHits":["逐字引用的锚点片段"],"left":["本轮结束后仍未完成的事"],"nextFocus":"下一轮焦点，或空字符串","acceptance":["完整验收清单"],"missing":["仍未成立的锚点要求"]}',
+].join('\n')
+
+/** Fully resolved config. */
+export function resolveConfig(config) {
+  const c = config ?? {}
+  const num = (v, fallback, min, max) => {
+    const n = Number(v)
+    return Number.isFinite(n) ? Math.max(min, Math.min(max, Math.floor(n))) : fallback
+  }
+  return {
+    enabled: c.enabled !== false,
+    provider: typeof c.provider === 'string' ? c.provider.trim() : '',
+    model: typeof c.model === 'string' ? c.model.trim() : '',
+    system: typeof c.system === 'string' && c.system.trim() !== '' ? c.system : DEFAULT_VERIFIER_SYSTEM,
+    maxEvidenceChars: num(c.maxEvidenceChars, 14000, 1000, 200000),
+    maxObjectiveChars: num(c.maxObjectiveChars, 4000, 200, 8000),
+    maxRounds: num(c.maxRounds, 8, 1, 256),
+    stallRounds: num(c.stallRounds, 3, 2, 20),
+    verifierMaxTokens: num(c.verifierMaxTokens, 2400, 64, 8192),
+    verifierTimeoutMs: num(c.verifierTimeoutMs, 60000, 1000, 300000),
+    // The decision trail is rewritten in place once it outgrows this, so it
+    // stays a file a person can open. Zero is not offered: the env switch
+    // `DSH_GOAL_ITERATION_DIAG=0` is how the trail is turned off entirely.
+    diagMaxBytes: num(c.diagMaxBytes, 5 * 1024 * 1024, 65536, 512 * 1024 * 1024),
+  }
+}
+
+/** Whether a user/message source identifies an admitted goal round. */
+export function isGoalRoundSource(source) {
+  return Boolean(source) && source.kind === 'goal' && Number(source.round) > 0
+}
+
+/** Locate the turn number that owns a session seq. */
+function findTurnOf(events, seq) {
+  let turn = 0
+  for (const e of events) {
+    if (e.type === 'turn/start') {
+      if (e.seq <= seq) turn = e.data?.turn ?? turn
+      else break
+    }
+  }
+  return turn
+}
+
+/** Locate the seq range of one turn. */
+export function turnBounds(events, turn) {
+  let start = -1
+  let end = -1
+  for (const event of events) {
+    if (event.type === 'turn/start' && event.data?.turn === turn) start = event.seq
+    if (event.type === 'turn/end' && event.data?.turn === turn && event.seq > start) end = event.seq
+  }
+  return { start, end }
+}
+
+/**
+ * Why a turn ended, or null while it is still open. A repaired audit of a
+ * stranded round must not run against a round that was aborted, capped or
+ * broken: that round never produced the evidence a verdict needs.
+ */
+export function turnEndReason(events, turn) {
+  let reason = null
+  for (const event of events) {
+    if (event.type === 'turn/end' && event.data?.turn === turn) reason = event.data?.reason?.kind ?? 'unknown'
+  }
+  return reason
+}
+
+/** Whether a turn-end reason means the round never finished cleanly. */
+export function isBrokenReason(reason) {
+  return reason === 'aborted' || reason === 'max-tokens' || reason === 'error'
+}
+
+/**
+ * Whether a remembered broken route is still inside its TTL. The memory exists
+ * so one outage costs one request; the TTL exists so a repaired route is tried
+ * again without restarting the Host.
+ */
+export function routeStillBroken(entry, now, ttlMs) {
+  if (!entry || typeof entry.at !== 'number') return false
+  return now - entry.at <= ttlMs
+}
+
+/**
+ * Every verdict ever written into one goal, oldest first: `{ focus, left }`
+ * read back from each durable `edit`. Rebuilt from the log, so it survives a
+ * restart and costs nothing to keep.
+ *
+ * A parked rewrite is not a verdict and is skipped. The plugin writes an edit
+ * when it parks a goal (budget, stall, a verifier that could not answer); that
+ * edit restates the ledger without any round having been judged, and counting
+ * it let one budget stop satisfy the stall window on the very next verdict
+ * after the person raised the budget and resumed.
+ */
+export function goalHistory(events, goalId) {
+  const out = []
+  for (const event of events) {
+    if (event.type !== 'goal/change') continue
+    const data = event.data
+    if (data?.kind !== 'goal/change' || data.operation !== 'edit') continue
+    if (data.goal?.id !== goalId) continue
+    const objective = data.goal.objective ?? ''
+    if (parkedObjective(objective).parked) continue
+    const parsed = parseObjective(objective)
+    out.push({ focus: parsed.focus, left: parsed.carried })
+  }
+  return out
+}
+
+const ledgerKey = (items) => [...new Set((items ?? [])
+  .filter(item => typeof item === 'string' && item.trim() !== '')
+  .map(item => item.trim()))].sort().join('\n')
+
+/**
+ * A goal is stalled when the ledger has not moved for `threshold` verdicts in
+ * a row: the previous `threshold - 1` rewrites carry the same open items as the
+ * one being written now. Same ledger, same focus family, new round — that is
+ * the "iterated many times, got nowhere" failure, and no prompt fixes it from
+ * inside; the person has to pick a direction. An empty ledger is not a stall.
+ */
+export function detectStall(history, currentLeft, threshold = 3) {
+  const current = ledgerKey(currentLeft)
+  const floor = Math.max(2, Number(threshold) || 3)
+  if (current === '' || history.length < floor - 1) return { stalled: false, kind: '' }
+  const recent = history.slice(-(floor - 1))
+  const allSame = recent.every(entry => ledgerKey(entry.left) === current)
+  return allSame ? { stalled: true, kind: 'ledger', rounds: floor } : { stalled: false, kind: '' }
+}
+
+/** The newest goal-round turn, or undefined when this session never ran one. */
+export function lastGoalRound(events) {
+  let result
+  for (const event of events) {
+    if (event.type === 'user/message' && isGoalRoundSource(event.data?.source)) {
+      const round = Number(event.data.source.round)
+      const turn = event.data.turn ?? findTurnOf(events, event.seq)
+      if (result === undefined || round >= result.round) result = { round, turn }
+    }
+  }
+  return result
+}
+
+/** Whether one turn is a goal round (it opened with a goal-sourced message). */
+export function isGoalRoundTurn(events, turn) {
+  const bounds = turnBounds(events, turn)
+  if (bounds.start < 0) return false
+  for (const event of events) {
+    if (event.type !== 'user/message' || event.seq < bounds.start) continue
+    if (bounds.end >= 0 && event.seq > bounds.end) break
+    if (isGoalRoundSource(event.data?.source)) return true
+  }
+  return false
+}
+
+/**
+ * True when this turn is the one that created the goal — the `create_goal` tool
+ * path, where the first round is the person's own message rather than a
+ * driver-issued `<goal_round>`.
+ */
+export function isGoalCreationTurn(events, turn, goalId) {
+  const bounds = turnBounds(events, turn)
+  if (bounds.start < 0) return false
+  for (const event of events) {
+    if (event.type !== 'goal/change') continue
+    if (bounds.end >= 0 && event.seq > bounds.end) break
+    if (event.seq < bounds.start) continue
+    if (event.data?.operation !== 'create') continue
+    if (String(event.data?.goal?.id ?? '') === String(goalId ?? '')) return true
+  }
+  return false
+}
+
+/**
+ * Write one verdict into the objective's own segment, so the next reader — the
+ * person opening the row, or the executor reading the objective next round —
+ * needs no side table. Four lines at most: the kind, the anchor clauses it
+ * checked, the reason, the route.
+ */
+export function composeVerdict(verdict, maxChars = VERDICT_MAX_CHARS) {
+  if (verdict === null || typeof verdict !== 'object') return ''
+  const kind = Object.hasOwn(VERDICT, verdict.kind) ? verdict.kind : 'failed'
+  const reason = typeof verdict.reason === 'string' ? verdict.reason.trim() : ''
+  const route = typeof verdict.route === 'string' ? verdict.route.trim() : ''
+  const hits = Array.isArray(verdict.anchorHits)
+    ? verdict.anchorHits.filter((hit) => typeof hit === 'string' && hit.trim() !== '').map((hit) => hit.trim())
+    : []
+  const cap = Math.max(40, Number(maxChars) || VERDICT_MAX_CHARS)
+  // The route is citation, not prose: it is short by construction, so the
+  // reason gives way first when the lines together outgrow the cap.
+  const routeLine = route === '' ? '' : `${ROUTE_PREFIX}${route.slice(0, 80)}`
+  const anchorText = hits.join('｜')
+  const anchorLine = anchorText === ''
+    ? ''
+    : `${ANCHOR_PREFIX}${anchorText.length > ANCHOR_LINE_MAX_CHARS ? `${anchorText.slice(0, ANCHOR_LINE_MAX_CHARS - 1)}…` : anchorText}`
+  const fixed = VERDICT[kind].length + (anchorLine === '' ? 0 : anchorLine.length + 1) + (routeLine === '' ? 0 : routeLine.length + 1)
+  const room = Math.max(0, cap - fixed - 1)
+  const keptReason = reason.length > room ? `${reason.slice(0, Math.max(0, room - 1)).trimEnd()}…` : reason
+  return [VERDICT[kind], ...(anchorLine === '' ? [] : [anchorLine]), ...(keptReason === '' ? [] : [keptReason]), ...(routeLine === '' ? [] : [routeLine])].join('\n')
+}
+
+/** Read a written verdict back out. `undefined` when the section is not one. */
+export function parseVerdict(text) {
+  const raw = typeof text === 'string' ? text.trim() : ''
+  if (raw === '') return undefined
+  const lines = raw.split('\n')
+  const head = lines[0].trim()
+  const kind = Object.keys(VERDICT).find((key) => VERDICT[key] === head)
+  if (kind === undefined) return undefined
+  let route = ''
+  let anchorHits = []
+  const rest = []
+  for (const line of lines.slice(1)) {
+    if (line.startsWith(ROUTE_PREFIX)) {
+      route = line.slice(ROUTE_PREFIX.length).trim()
+      continue
+    }
+    if (line.startsWith(ANCHOR_PREFIX)) {
+      anchorHits = line.slice(ANCHOR_PREFIX.length).split('｜').map((hit) => hit.trim()).filter((hit) => hit !== '')
+      continue
+    }
+    rest.push(line)
+  }
+  return { kind, anchorHits, reason: rest.join('\n').trim(), route }
+}
+
+/**
+ * The anchor clauses a verdict quotes that really are in the anchor. A quote
+ * that is not there is the verifier paraphrasing — or inventing — the user's
+ * words, and a record of alignment must not carry it. Whitespace is ignored on
+ * both sides: the anchor may be wrapped in the objective and the quote not.
+ */
+export function quoteAnchor(hits, anchor) {
+  const inAnchor = typeof anchor === 'string' ? anchor.replace(/\s+/g, '') : ''
+  if (inAnchor === '') return []
+  const kept = []
+  for (const hit of Array.isArray(hits) ? hits : []) {
+    if (typeof hit !== 'string') continue
+    const quote = hit.trim()
+    if (quote === '' || kept.includes(quote)) continue
+    if (inAnchor.includes(quote.replace(/\s+/g, ''))) kept.push(quote)
+  }
+  return kept
+}
+
+/** Split the objective back into its pieces. Tolerates plain text and older shapes. */
+export function parseObjective(text) {
+  const raw = typeof text === 'string' ? text : ''
+  const found = []
+  for (const [key, mark] of Object.entries(MARK)) {
+    const at = raw.indexOf(mark)
+    if (at >= 0) found.push({ key, at, end: at + mark.length })
+  }
+  found.sort((a, b) => a.at - b.at)
+  if (found.length === 0 || found[0].key !== 'anchor') {
+    return { anchor: raw.trim(), carried: [], focus: '', acceptance: [], verdict: undefined }
+  }
+  const section = new Map()
+  found.forEach((item, index) => {
+    const stop = index + 1 < found.length ? found[index + 1].at : raw.length
+    section.set(item.key, raw.slice(item.end, stop).trim())
+  })
+  const list = (key) => (section.get(key) ?? '')
+    .split('\n')
+    .map(line => line.replace(/^\s*\d+[.、)]\s*/, '').trim())
+    .filter(line => line !== '')
+  return {
+    anchor: section.get('anchor') ?? '',
+    carried: list('carried'),
+    focus: section.get('focus') ?? '',
+    acceptance: list('accept'),
+    verdict: parseVerdict(section.get('verdict')),
+  }
+}
+
+/**
+ * Whether an objective is one the plugin wrote to park the goal, and which
+ * kind of park it was. `parked: false` for a live objective; otherwise `kind`
+ * is `stopped` (no next focus), `error` (verifier silent), `stalled` or
+ * `budget`, and `focus` is the real focus the stop still carried, or ''.
+ *
+ * Every marker is matched at the very start of the focus section, which is
+ * where `composeObjective` writes both the focus and the notice above it; a
+ * focus that merely mentions "预算用尽" is a live one.
+ */
+export function parkedObjective(text) {
+  const section = parseObjective(text).focus
+  // A notice, when there is one, is the first line; the focus follows it.
+  const notice = ['stalled', 'budget', 'verifier'].find((kind) => section.startsWith(PARK[kind]))
+  const lineEnd = section.indexOf('\n')
+  const focus = notice === undefined ? section : (lineEnd < 0 ? '' : section.slice(lineEnd + 1).trim())
+  if (focus.startsWith(PARK.error)) return { parked: true, kind: 'error', focus: '' }
+  if (focus.startsWith(PARK.stopped)) return { parked: true, kind: 'stopped', focus: '' }
+  if (notice !== undefined) return { parked: true, kind: notice, focus }
+  return { parked: false, kind: '', focus: section }
+}
+
+/**
+ * Compose the objective written back into the goal.
+ *
+ * Only the ledger yields to the cap. The anchor is written whole and never
+ * counts against it — it is the one thing the person said and the plugin is
+ * not allowed to shorten it. Acceptance, the focus and the verdict are written
+ * whole too: they are short by construction, and a half-written focus is worse
+ * than a long objective. Ledger entries that do not fit are not dropped: they
+ * collapse into one trailing line that still counts them, so the verifier
+ * next round reads "there were more" instead of a clean list that lies by
+ * omission.
+ */
+export function composeObjective({ anchor, carried, focus, acceptance, notice, verdict }, maxChars) {
+  const list = (acceptance ?? []).filter(item => typeof item === 'string' && item.trim() !== '')
+  const left = (carried ?? []).filter(item => typeof item === 'string' && item.trim() !== '')
+  const anchorText = String(anchor ?? '').trim()
+  const focusText = String(focus ?? '').trim() || '（未指定，按锚点推进）'
+  // One line above the focus: budget pressure, or a stall the person has to
+  // break. The host re-reads the whole objective every round, so this is how
+  // the executor learns what the verifier knows.
+  const noticeText = typeof notice === 'string' && notice.trim() !== '' ? notice.trim() : ''
+  const cap = Math.max(200, Number(maxChars) || 2000)
+
+  const numbered = (items) => items.map((item, index) => `${index + 1}. ${item.trim()}`)
+  const acceptBlock = list.length > 0 ? ['', MARK.accept, ...numbered(list)] : []
+  const focusBlock = ['', MARK.focus, ...(noticeText !== '' ? [noticeText] : []), focusText]
+  // What the last audit said, kept where both the executor and the row can
+  // read it. The ledger and the focus are already above; this is the reason.
+  const verdictText = composeVerdict(verdict)
+  const verdictBlock = verdictText === '' ? [] : ['', MARK.verdict, ...verdictText.split('\n')]
+
+  // Everything except the ledger, in display order.
+  const fixed = [MARK.anchor, anchorText, ...focusBlock, ...verdictBlock, ...acceptBlock].join('\n')
+  // A ledger section costs its marker line, and room is held back for a
+  // summary line in case not every entry fits — the summary is what keeps the
+  // count honest, so it is paid for before any entry is.
+  const shortTail = (n) => `（另有 ${n} 条未逐条列出，见会话日志）`
+  const reserve = left.length > 0 ? shortTail(999).length + 1 : 0
+  const ledgerRoom = cap - fixed.length - MARK.carried.length - 2 - reserve
+  const kept = []
+  let used = 0
+  const overflow = []
+  for (const [index, item] of left.entries()) {
+    const line = `${index + 1}. ${item.trim()}`
+    if (overflow.length === 0 && used + line.length + 1 <= ledgerRoom) {
+      kept.push(line)
+      used += line.length + 1
+    } else {
+      overflow.push(item.trim())
+    }
+  }
+  if (overflow.length > 0) {
+    // Name what was left out if the room allows; otherwise the count alone.
+    const named = `（另有 ${overflow.length} 条未逐条列出：${overflow.join('；')}）`
+    kept.push(named.length + used <= ledgerRoom + reserve ? named : shortTail(overflow.length))
+  }
+
+  const lines = [MARK.anchor, anchorText]
+  if (kept.length > 0) lines.push('', MARK.carried, ...kept)
+  lines.push(...focusBlock, ...verdictBlock, ...acceptBlock)
+  const text = lines.join('\n').trim()
+  return text.length > cap ? `${text.slice(0, cap).trimEnd()}…` : text
+}
+
+/**
+ * Take a parked objective back to a live one — what a resume has to start from.
+ *
+ * Parking writes a notice and, for a stop with no next focus, throws the focus
+ * away. Both are right while the goal is parked and wrong the moment a person
+ * resumes it: the driver would run the next round on 「（已停下，等人接手）」
+ * and the verifier would audit that as if it were a direction.
+ *
+ * The real focus the park still carried is preferred (a stall or a budget stop
+ * knows what was left); otherwise the ledger becomes the focus, because closing
+ * it is exactly the work that remains. A parked goal the person edited by hand
+ * carries no marker and is returned untouched — those are their words.
+ */
+export function unparkObjective(text, maxChars) {
+  const parked = parkedObjective(text)
+  if (!parked.parked) return { changed: false, kind: '', text: typeof text === 'string' ? text : '' }
+  const parsed = parseObjective(text)
+  const ledgerFocus = parsed.carried.length > 0
+    ? `逐条销账：${parsed.carried.slice(0, 6).join('；')}`
+    : ''
+  return {
+    changed: true,
+    kind: parked.kind,
+    text: composeObjective({
+      anchor: parsed.anchor,
+      carried: parsed.carried,
+      focus: parked.focus !== '' ? parked.focus : ledgerFocus,
+      acceptance: parsed.acceptance,
+    }, maxChars),
+  }
+}
+
+/**
+ * The literal anchor for one goal id: the objective of its first durable
+ * `create`. A three-part objective stores the anchor verbatim inside, so
+ * repeated edits can never drift from what the user actually asked for.
+ */
+export function findAnchor(events, goalId) {
+  for (const event of events) {
+    if (event.type !== 'goal/change') continue
+    const data = event.data
+    if (data?.kind !== 'goal/change' || data.operation !== 'create') continue
+    if (data.goal?.id !== goalId) continue
+    return parseObjective(data.goal.objective ?? '').anchor
+  }
+  return undefined
+}
+
+/**
+ * Visible text from content blocks. Text blocks only: a `tool-call` block is
+ * the model's half of a call whose other half is the `tool/call` event the
+ * Host writes for the same call, and rendering both put every call into the
+ * evidence twice.
+ */
+function blocksText(blocks) {
+  if (!Array.isArray(blocks)) return ''
+  const out = []
+  for (const block of blocks) {
+    if (block?.type === 'text' && typeof block.text === 'string') out.push(block.text)
+  }
+  return out.join('\n')
+}
+
+/**
+ * Bounded evidence for one turn: assistant text, tool calls and tool results.
+ * Only events inside that turn are read, so no other turn can contaminate it.
+ *
+ * `omitSeq` is the round's closing self-report: it is shown to the verifier
+ * verbatim in its own section, so it is left out here rather than paid for
+ * twice against the cap.
+ */
+export function collectRoundEvidence(events, turn, cap, omitSeq) {
+  const bounds = turnBounds(events, turn)
+  if (bounds.start < 0 || bounds.end < 0) return ''
+  const lines = []
+  for (const event of events) {
+    if (event.seq <= bounds.start || event.seq > bounds.end) continue
+    if (event.type === 'assistant/message') {
+      if (event.seq === omitSeq) continue
+      const text = blocksText(event.data?.message?.content)
+      if (text !== '') lines.push(`[assistant]\n${text}`)
+    } else if (event.type === 'tool/result') {
+      const message = event.data?.message
+      const text = blocksText(message?.content)
+      if (text !== '') lines.push(`[tool:${message?.name ?? '?'}${message?.isError ? ' ERROR' : ''}]\n${text}`)
+    } else if (event.type === 'tool/call') {
+      const args = typeof event.data?.arguments === 'string' ? event.data.arguments : ''
+      lines.push(`[call ${event.data?.name ?? '?'}]\n${args.slice(0, 300)}`)
+    }
+  }
+  let text = lines.join('\n\n')
+  if (text.length > cap) text = `${text.slice(0, cap)}\n…[evidence truncated at ${cap} chars]`
+  return text
+}
+
+/** The standing todo list as of the end of a turn (latest whole write). */
+export function latestTodos(events, beforeSeq) {
+  let found
+  for (const event of events) {
+    if (beforeSeq !== undefined && event.seq > beforeSeq) break
+    if (event.type === 'todo/write') found = event.data?.todos
+  }
+  return Array.isArray(found) ? found : []
+}
+
+/**
+ * Todos that were on the list during the turn and then vanished without ever
+ * being marked completed. A model that clears its list has not finished it; the
+ * verifier has to see what was dropped, or "no open todos" becomes a claim the
+ * executor can make true by deleting the evidence for it.
+ */
+export function removedTodos(events, turn) {
+  const bounds = turnBounds(events, turn)
+  if (bounds.start < 0) return []
+  const lastStatus = new Map()
+  let final = []
+  for (const event of events) {
+    if (event.seq < bounds.start) continue
+    if (bounds.end >= 0 && event.seq > bounds.end) break
+    if (event.type !== 'todo/write' || !Array.isArray(event.data?.todos)) continue
+    for (const item of event.data.todos) {
+      if (item && typeof item.content === 'string' && item.content.trim() !== '') {
+        lastStatus.set(item.content, item.status)
+      }
+    }
+    final = event.data.todos
+  }
+  const present = new Set(final.map(item => item?.content))
+  return [...lastStatus]
+    .filter(([content, status]) => !present.has(content) && status !== 'completed')
+    .map(([content, status]) => ({ content, status }))
+}
+
+/** Parse a strict JSON object out of a model answer, tolerating code fences. */
+/**
+ * Close a JSON object the model was cut off in the middle of, and repair the
+ * two things a model writing prose inside JSON gets wrong on its own: literal
+ * newlines/tabs inside a string, and Windows paths written with single
+ * backslashes (`D:\新建文件夹` — `\新` is not a valid escape, so the whole object
+ * is unparseable even though every character the person needs is right there).
+ *
+ * The cost of giving up is high and invisible: a real audit is thrown away, the
+ * goal is parked, and it reads as the goal pausing itself for no reason. The
+ * cost of accepting a repaired object is that a `reason` may keep a partial
+ * sentence — and `passed`, `left` and `nextFocus` are what the caller acts on.
+ */
+function closeTruncatedJson(body) {
+  // Pass 1: rebuild the text so every string is legally escaped.
+  let text = ''
+  let inString = false
+  let escaping = false
+  for (const ch of body) {
+    if (inString === false) {
+      if (ch === '"') inString = true
+      text += ch
+      continue
+    }
+    if (escaping) {
+      // `\新` is not an escape: keep the backslash as a literal, which JSON
+      // spells `\\`.
+      text += '"\\/bfnrtu'.includes(ch) ? `\\${ch}` : `\\\\${ch}`
+      escaping = false
+      continue
+    }
+    if (ch === '\\') { escaping = true; continue }
+    if (ch === '"') { inString = false; text += ch; continue }
+    if (ch === '\n') { text += '\\n'; continue }
+    if (ch === '\r') { text += '\\r'; continue }
+    if (ch === '\t') { text += '\\t'; continue }
+    if (ch < ' ') { text += `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`; continue }
+    text += ch
+  }
+  // A reply cut off right after a backslash: keep it as a literal.
+  if (escaping) text += '\\\\'
+
+  // Pass 2: close the open string and the open brackets, in the order they opened.
+  const stack = []
+  let open = false
+  let escaped = false
+  for (const ch of text) {
+    if (open) {
+      if (escaped) escaped = false
+      else if (ch === '\\') escaped = true
+      else if (ch === '"') open = false
+      continue
+    }
+    if (ch === '"') open = true
+    else if (ch === '{') stack.push('}')
+    else if (ch === '[') stack.push(']')
+    else if (ch === '}' || ch === ']') stack.pop()
+  }
+  let fixed = text
+  if (open) fixed += '"'
+  // A dangling `"key":` or `,` cannot be closed into valid JSON: drop the tail.
+  fixed = fixed.replace(/,\s*$/, '').replace(/:\s*$/, '')
+  while (stack.length > 0) fixed += stack.pop()
+  return fixed
+}
+
+export function extractJson(text) {
+  const raw = String(text ?? '').trim()
+  if (raw === '') return undefined
+  const candidates = [raw]
+  const fenced = raw.match(/```(?:json)?\s*([\s\S]*?)```/i)
+  if (fenced) candidates.push(fenced[1].trim())
+  const braced = raw.match(/\{[\s\S]*\}/)
+  if (braced) candidates.push(braced[0])
+  const start = raw.indexOf('{')
+  if (start >= 0) {
+    const open = raw.slice(start)
+    candidates.push(open)
+    candidates.push(closeTruncatedJson(open))
+    const lastBreak = open.lastIndexOf(',')
+    if (lastBreak > 0) candidates.push(closeTruncatedJson(open.slice(0, lastBreak)))
+  }
+  for (const candidate of candidates) {
+    try {
+      const value = JSON.parse(candidate)
+      if (value && typeof value === 'object' && !Array.isArray(value)) return value
+    } catch {
+      // try the next candidate
+    }
+  }
+  return undefined
+}
+
+/**
+ * Normalize a raw verdict into a strict shape. The caps here are sanity bounds
+ * against a runaway model, not a budget: a verifier that reports twenty open
+ * items is reporting, not misbehaving, and the ledger is the one list that must
+ * never shrink by truncation. Anything past the cap is handled by the
+ * objective composer, which counts what it could not fit.
+ */
+export function normalizeVerdict(raw) {
+  const v = raw && typeof raw === 'object' ? raw : {}
+  const LEDGER_CAP = 24
+  const strings = (value, cap) => Array.isArray(value)
+    ? value.filter(item => typeof item === 'string' && item.trim() !== '').map(item => item.trim()).slice(0, cap)
+    : []
+  return {
+    passed: v.passed === true,
+    reason: typeof v.reason === 'string' ? v.reason.trim() : '',
+    // Which of the user's words this round was checked against. Kept as the
+    // model wrote them; `quoteAnchor` is what decides whether they are quotes.
+    anchorHits: strings(v.anchorHits, ANCHOR_HITS_CAP),
+    left: strings(v.left, LEDGER_CAP),
+    nextFocus: typeof v.nextFocus === 'string' ? v.nextFocus.trim() : '',
+    acceptance: strings(v.acceptance, 6),
+    missing: strings(v.missing, LEDGER_CAP),
+  }
+}
+
+/**
+ * File paths a piece of prose claims to have produced. Only three shapes are
+ * read, and every one of them is unambiguous: a Windows drive path, a POSIX
+ * absolute path that ends in an extension, and an explicit `./`-style relative
+ * path. Anything looser (`a/b`, `1/2`, `http://…`) would turn prose into false
+ * accusations.
+ */
+const PATH_PATTERNS = [
+  /(?<!\w)[A-Za-z]:[\\/][^\s"'`<>|，。；、）】()（）]+/g,
+  /(?<![\w:/.])\/(?:[^\s"'`<>|，。；、）】()（）]+\/)+[^\s"'`<>|，。；、）】()（）]+\.[A-Za-z0-9]{1,8}/g,
+  /(?<![\w:/])\.{1,2}\/[^\s"'`<>|，。；、）】()（）]+/g,
+]
+
+/** Every file path a verdict's prose points at, in reading order, deduplicated. */
+export function citedPaths(text) {
+  const raw = typeof text === 'string' ? text : ''
+  const found = []
+  for (const pattern of PATH_PATTERNS) {
+    for (const match of raw.matchAll(pattern)) found.push(match[0].replace(/[.,;:]+$/, ''))
+  }
+  return [...new Set(found)]
+}
+
+/**
+ * Check the evidence a verdict *claims* against the filesystem.
+ *
+ * Only `reason` is verified, and only for absolute paths. The ledger is the
+ * list of what is still owed, so a path that does not exist there is exactly
+ * what it should be; a relative path is resolved against the Host's working
+ * directory, which is not the workspace the agent wrote to, so checking it
+ * would accuse correct work of being missing.
+ */
+export function verifyCitedPaths(reason, exists) {
+  const raw = typeof reason === 'string' ? reason : ''
+  const absolute = citedPaths(raw).filter((path) => /^[A-Za-z]:[\\/]/.test(path) || path.startsWith('/'))
+  if (absolute.length === 0) return { missing: [], reason: raw }
+  const missing = absolute.filter((path) => {
+    try { return exists(path) !== true } catch { return true }
+  })
+  if (missing.length === 0) return { missing, reason: raw }
+  return {
+    missing,
+    reason: `${raw}${raw === '' ? '' : ' '}（引用路径不存在：${missing.join('、')}）`.trim(),
+  }
+}
+
+/** Build the verifier's user input. */
+export function buildVerifierInput({ anchor, carried, selfReport, focus, acceptance, todos, removed, history, round, maxRounds, evidence }) {
+  const lists = (value) => Array.isArray(value) ? value : []
+  const todoLines = lists(todos).length > 0
+    ? lists(todos).map(item => `- [${item.status}] ${item.content}`).join('\n')
+    : '（本轮没有 TODO 清单）'
+  const removedLines = lists(removed).length > 0
+    ? lists(removed).map(item => `- [${item.status}] ${item.content}`).join('\n')
+    : '（没有被移除的待办）'
+  // The last few rewrites, so the verifier can see whether its own previous
+  // choices moved anything. A ledger that has not changed across two verdicts
+  // is flagged here, one round before the hard stop would fire.
+  const past = lists(history).slice(-4)
+  const historyLines = past.length > 0
+    ? past.map((entry, index) => {
+      const n = past.length - index
+      const left = entry.left.length > 0 ? entry.left.join('；') : '（空）'
+      return `倒数第 ${n} 次改写：焦点「${entry.focus}」→ 账本 ${left}`
+    }).join('\n')
+    : '（还没有改写过目标）'
+  // `carried` is the ledger the previous verdict wrote. If the verdict before
+  // that already said the same, this round is the second strike: one more
+  // unchanged ledger and the goal is parked as stalled.
+  const stalled = detectStall(past.slice(0, -1), carried, 2).stalled
+  const acceptLines = lists(acceptance).length > 0
+    ? lists(acceptance).map((item, index) => `${index + 1}. ${item}`).join('\n')
+    : '（尚未建立验收判据，按锚点自行判断）'
+  const carriedLines = lists(carried).length > 0
+    ? lists(carried).map((item, index) => `${index + 1}. ${item}`).join('\n')
+    : '（第一轮，还没有遗留账本）'
+  const remaining = Number.isFinite(maxRounds) ? Math.max(0, maxRounds - round) : Infinity
+  // Budget pressure is stated, not hinted at. A verifier that only learns the
+  // ceiling on the last round will have spent every round before it widening
+  // the gap, and the goal dies with a half-built result nobody agreed to.
+  const budget = []
+  if (remaining <= 0) {
+    budget.push(
+      `【预算用尽】这是最后一轮（第 ${round} / ${maxRounds} 轮），之后不会再有轮次。`,
+      '不再产出 nextFocus。这一轮的任务是收口：把锚点里已经真实可交付的部分定稿，把没做完的每一条如实写进 left。',
+      'passed 只在"按锚点可交付"时给 true；判 false 也请让 outcome 是一个完整可用的状态，而不是半成品。',
+    )
+  } else if (remaining <= 2) {
+    budget.push(
+      `【预算告急】只剩 ${remaining} 轮（第 ${round} / ${maxRounds} 轮）。`,
+      '开始收口：不要再用一整轮去铺新的面。优先把已有成果做成完整可用、彼此一致，缺口写进 left。',
+    )
+  }
+  // A round with nothing to compare against says so by leaving the section out
+  // instead of printing three placeholder lines the verifier has to read past.
+  const firstRound = past.length === 0 && lists(carried).length === 0
+  const anyTodo = lists(todos).length > 0 || lists(removed).length > 0
+  return [
+    '锚点（用户最初的目标，逐字不可改写）：',
+    String(anchor ?? ''),
+    '',
+    '上轮遗留（上一轮结束时仍未完成的事，必须逐条结算，不许凭空销账）：',
+    carriedLines,
+    '',
+    ...(firstRound ? [] : [
+      '历次改写（验证器自己此前写下的焦点与账本，用来判断方向是否有效）：',
+      historyLines,
+      '',
+    ]),
+    ...(stalled
+      ? [
+        '【停滞警告】账本已连续两次改写毫无变化：前两轮的焦点一项都没推进。',
+        '本轮 nextFocus 必须换方向——换切入点、换方法、或把同一条拆得更细——不许再写之前用过的焦点。',
+        '如果判断任何方向都推不动（需要人决策、缺凭据、外部依赖不可用），nextFocus 返回空字符串，目标会停下等人。',
+        '',
+      ]
+      : []),
+    '执行模型自己在轮末说的话（这是它的自述，不是证据；它说"还欠什么"的每一条都要进账本核对）：',
+    String(selfReport ?? '').trim() || '（本轮没有留下自述）',
+    '',
+    ...(budget.length > 0 ? [...budget, ''] : []),
+    '本轮焦点：',
+    String(focus ?? '') || '（第一轮，尚未指定）',
+    '',
+    '验收判据：',
+    acceptLines,
+    '',
+    ...(anyTodo
+      ? [
+        'TODO 清单（结束时）：',
+        todoLines,
+        '',
+        '本轮中途被移除、且从未标完成的待办（视同未完成，必须进 left）：',
+        removedLines,
+        '',
+      ]
+      : []),
+    `已用轮次：第 ${round} / ${maxRounds} 轮。`,
+    '',
+    '本轮真实证据：',
+    String(evidence ?? '') || '（本轮没有可核验的输出或工具记录）',
+    '',
+    '请按系统提示输出严格 JSON。',
+  ].join('\n')
+}
+
+/**
+ * The last thing the round's executor said in its own words. This is where it
+ * states what it believes is still owed, and the verifier has to reconcile the
+ * ledger against it instead of starting from a blank sheet.
+ *
+ * `lastAssistantMessage` answers the event itself, so the caller can also tell
+ * the evidence collector which message to leave out.
+ */
+export function lastAssistantMessage(events, turn) {
+  const bounds = turnBounds(events, turn)
+  // No such turn, no report: answering the last thing said anywhere in the
+  // session would attribute another round's words to this one. An open turn
+  // is fine — its messages so far are its own.
+  if (bounds.start < 0) return undefined
+  let found
+  for (const event of events) {
+    if (event.type !== 'assistant/message') continue
+    if (bounds.start >= 0 && event.seq < bounds.start) continue
+    if (bounds.end >= 0 && event.seq > bounds.end) continue
+    const blocks = event.data?.message?.content
+    const body = Array.isArray(blocks)
+      ? blocks.filter((block) => block?.type === 'text' && typeof block.text === 'string')
+        .map((block) => block.text).join('\n')
+      : ''
+    if (body.trim() !== '') found = { event, text: body }
+  }
+  return found
+}
+
+/** Find the most recent real model route from `request/header` events. */
+export function findSessionRoute(events) {
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const event = events[i]
+    if (event.type !== 'request/header') continue
+    const config = event.data?.header?.config
+    if (config && typeof config.provider === 'string' && typeof config.model === 'string'
+      && config.provider !== '' && config.model !== '') {
+      return { provider: config.provider, model: config.model }
+    }
+  }
+  return undefined
+}
+
+// ---- the round projection ---------------------------------------------------
+//
+// One fold over the session log, done once by the Host and shipped to the
+// browser as a handful of numbers per round. The row on screen used to re-derive
+// all of this from the HTML of the `<goal_round>` prompt — a format that is not
+// a contract. This is the contract: the plugin's own reading of its own rounds.
+
+/** State before anything happened (also the fold's identity element). */
+export function emptyRounds() {
+  return { goalId: '', objective: '', roundsStarted: 0, turn: 0, rounds: [] }
+}
+
+/** One round record, or `undefined` when the state does not carry that turn. */
+export function roundOfTurn(state, turn) {
+  const wanted = Number(turn)
+  if (!Number.isFinite(wanted)) return undefined
+  for (const round of Array.isArray(state?.rounds) ? state.rounds : []) {
+    if (Number(round?.turn) === wanted) return round
+  }
+  return undefined
+}
+
+/** The newest goal round this session ran, or `undefined`. */
+export function newestRound(state) {
+  let found
+  for (const round of Array.isArray(state?.rounds) ? state.rounds : []) {
+    if (Number(round?.round) < 1) continue
+    if (found === undefined || Number(round.round) >= Number(found.round)) found = round
+  }
+  return found
+}
+
+/** Whether a turn-end reason is one the Host audited. */
+const audited = (ended) => ended !== '' && !isBrokenReason(ended)
+
+/** The verdict one goal mutation wrote, given the objective it left behind. */
+function verdictOf(operation, objective) {
+  const stated = parseObjective(objective).verdict
+  // A close writes no objective, so the verdict segment it carries is the
+  // previous round's: its reason and route were always read that way, but its
+  // anchor clauses would be a claim about a round nobody judged.
+  if (operation === 'complete') {
+    return { kind: 'passed', anchorHits: [], reason: stated?.reason ?? '', route: stated?.route ?? '' }
+  }
+  const parked = parkedObjective(objective)
+  const kind = parked.parked ? (parked.kind === 'error' ? 'broken' : 'stopped') : 'failed'
+  return { kind, anchorHits: stated?.anchorHits ?? [], reason: stated?.reason ?? '', route: stated?.route ?? '' }
+}
+
+/**
+ * Fold one session event into the round state. Pure, and reference-stable: an
+ * event that says nothing about this plugin's rounds returns the very object it
+ * was given, which is what tells the Host's projection cache nothing moved.
+ */
+export function foldRounds(state, event) {
+  const data = event?.data
+  if (data === null || typeof data !== 'object') return state
+
+  if (event.type === 'turn/start') {
+    // A session without a goal has no round to time. Copying here anyway made
+    // every turn of every conversation look like a change to the Host's
+    // projection cache, which then pushed a view nobody had asked for.
+    if (state.goalId === '') return state
+    const turn = Number(data.turn)
+    if (!Number.isFinite(turn) || turn === state.turn) return state
+    return { ...state, turn }
+  }
+
+  if (event.type === 'goal/change') {
+    if (data.kind !== 'goal/change') return state
+    if (data.operation === 'clear') {
+      // A cleared goal has no rows: its rounds belong to a goal that no longer
+      // exists, and the next goal starts its own numbering from round 1.
+      return state.goalId === '' ? state : { ...emptyRounds(), turn: state.turn }
+    }
+    const goal = data.goal
+    if (goal === null || typeof goal !== 'object') return state
+    const goalId = String(goal.id ?? '')
+    if (goalId === '') return state
+    const objective = typeof goal.objective === 'string' ? goal.objective : ''
+    const roundsStarted = Number.isSafeInteger(data.roundsStarted) ? data.roundsStarted : state.roundsStarted
+    let next = state
+    if (goalId !== state.goalId) {
+      // A different goal starts its own numbering: whatever the previous goal
+      // had spent belongs to a goal that is no longer live.
+      next = { goalId, objective, roundsStarted: 0, turn: state.turn, rounds: [] }
+    } else if (objective !== state.objective || roundsStarted !== state.roundsStarted) {
+      next = { ...state, objective, roundsStarted }
+    }
+    // An audit's write-back is the goal saying what it made of a round: the
+    // objective it wrote (or the close it executed) belongs to the oldest round
+    // that ended cleanly and has not been judged yet. A round the person
+    // stopped is never judged, so it cannot inherit a later round's verdict.
+    const judged = data.operation === 'edit' || data.operation === 'complete'
+    if (!judged) return next
+    if (data.operation === 'edit' && objective === state.objective) return next
+    const index = next.rounds.findIndex((round) => audited(round.ended) && round.verdict === undefined)
+    if (index < 0) return next
+    const verdict = verdictOf(data.operation, objective)
+    return { ...next, rounds: next.rounds.with(index, { ...next.rounds[index], verdict }) }
+  }
+
+  if (event.type === 'user/message' && isGoalRoundSource(data.source)) {
+    const source = data.source
+    const round = Number(source.round)
+    if (!Number.isFinite(round) || round < 1) return state
+    const goalId = String(source.goalId ?? state.goalId)
+    const turn = Number.isSafeInteger(data.turn) ? Number(data.turn) : state.turn
+    // The driver's message is the round starting, and the Host's own goal fold
+    // counts it that way before the next `goal/change` says so.
+    const roundsStarted = Math.max(state.roundsStarted, round)
+    const record = {
+      goalId,
+      round,
+      turn,
+      ended: '',
+      objective: state.objective,
+      verdict: undefined,
+    }
+    const rounds = state.rounds.filter((item) => Number(item.round) !== round || item.goalId !== goalId)
+    return { ...state, goalId, roundsStarted, rounds: [...rounds, record] }
+  }
+
+  if (event.type === 'turn/end') {
+    const turn = Number(data.turn)
+    const ended = String(data.reason?.kind ?? '')
+    // A turn that ended without a reason says nothing about how the round went.
+    if (ended === '') return state
+    const index = state.rounds.findIndex((round) => Number(round.turn) === turn && round.ended === '')
+    if (index < 0) return state
+    return { ...state, rounds: state.rounds.with(index, { ...state.rounds[index], ended }) }
+  }
+
+  return state
+}
+
+/** The string items of a list that may be anything, from a persisted row. */
+const stringsOf = (value) => (Array.isArray(value) ? value.filter((item) => typeof item === 'string') : [])
+
+/** The view the client reads: what a row needs, and nothing that is not a number. */
+export function roundsView(state) {
+  const rounds = []
+  const goalId = typeof state?.goalId === 'string' ? state.goalId : ''
+  const roundsStarted = Number.isSafeInteger(state?.roundsStarted) ? state.roundsStarted : 0
+  const latest = typeof state?.objective === 'string' ? state.objective : ''
+  for (const round of Array.isArray(state?.rounds) ? state.rounds : []) {
+    if (round.goalId !== goalId) continue
+    const ended = typeof round.ended === 'string' ? round.ended : ''
+    const objective = typeof round.objective === 'string' ? round.objective : ''
+    rounds.push({
+      round: round.round,
+      turn: round.turn,
+      ended,
+      // The audit — and only the audit — rewrites the objective, so a round
+      // whose own objective is no longer the goal's is a round whose verdict
+      // landed. A pause, a resume and a close leave the objective untouched.
+      landed: audited(ended) && objective !== '' && latest !== objective,
+      ...(round.verdict === undefined ? {} : {
+        verdict: {
+          kind: round.verdict.kind,
+          anchorHits: stringsOf(round.verdict.anchorHits),
+          reason: round.verdict.reason,
+          route: round.verdict.route,
+        },
+      }),
+    })
+  }
+  return { goalId, roundsStarted, rounds }
+}
+
+/**
+ * `wire.view` is called on every snapshot read, but the fold only moves when it
+ * has something to say. Caching the view on the state it was built from keeps
+ * the value reference-stable for the browser, so a re-read does not look like a
+ * change and nothing re-renders for nothing.
+ */
+const viewCache = new WeakMap()
+
+/** Cached `roundsView` for one state object. */
+export function cachedRoundsView(state) {
+  if (state === null || typeof state !== 'object') return roundsView(state)
+  const hit = viewCache.get(state)
+  if (hit !== undefined) return hit
+  const built = roundsView(state)
+  viewCache.set(state, built)
+  return built
+}
+
+/** Whether a value already is exactly what `roundsView` produces. */
+function isRoundsView(value) {
+  if (value === null || typeof value !== 'object') return false
+  if (typeof value.goalId !== 'string' || !Number.isSafeInteger(value.roundsStarted)) return false
+  if (!Array.isArray(value.rounds)) return false
+  return value.rounds.every((round) => round !== null && typeof round === 'object'
+    && Number.isSafeInteger(round.round) && Number.isSafeInteger(round.turn)
+    && typeof round.ended === 'string' && typeof round.landed === 'boolean'
+    && (round.verdict === undefined || (typeof round.verdict === 'object' && round.verdict !== null
+      && typeof round.verdict.kind === 'string' && typeof round.verdict.reason === 'string'
+      && typeof round.verdict.route === 'string'
+      // Absent on a view built before 2.24; the client reads it as "none".
+      && (round.verdict.anchorHits === undefined
+        || (Array.isArray(round.verdict.anchorHits) && round.verdict.anchorHits.every((hit) => typeof hit === 'string'))))))
+}
+
+/**
+ * Host-side state schema for the `goal-iteration` unit. The Host parses a
+ * persisted checkpoint row through this before folding the tail, and it must
+ * never throw: a projection that cannot be read would fail the whole session
+ * restore. Anything unrecognisable collapses to the empty state, which re-folds
+ * from `init` and therefore only costs work, never correctness.
+ */
+export const roundsStateSchema = {
+  parse(value) {
+    if (value === null || typeof value !== 'object') return emptyRounds()
+    const goalId = typeof value.goalId === 'string' ? value.goalId : ''
+    const objective = typeof value.objective === 'string' ? value.objective : ''
+    const roundsStarted = Number.isSafeInteger(value.roundsStarted) ? value.roundsStarted : 0
+    const turn = Number.isSafeInteger(value.turn) ? value.turn : 0
+    const rounds = []
+    for (const round of Array.isArray(value.rounds) ? value.rounds : []) {
+      if (round === null || typeof round !== 'object') continue
+      if (!Number.isSafeInteger(round.round) || !Number.isSafeInteger(round.turn)) continue
+      rounds.push({
+        goalId: typeof round.goalId === 'string' ? round.goalId : '',
+        round: round.round,
+        turn: round.turn,
+        ended: typeof round.ended === 'string' ? round.ended : '',
+        objective: typeof round.objective === 'string' ? round.objective : '',
+        verdict: round.verdict !== null && typeof round.verdict === 'object'
+          && typeof round.verdict.kind === 'string'
+          ? {
+            kind: round.verdict.kind,
+            anchorHits: stringsOf(round.verdict.anchorHits),
+            reason: typeof round.verdict.reason === 'string' ? round.verdict.reason : '',
+            route: typeof round.verdict.route === 'string' ? round.verdict.route : '',
+          }
+          : undefined,
+      })
+    }
+    return { goalId, objective, roundsStarted, turn, rounds }
+  },
+}
+
+/** Wire schema for the same unit: validated, and passed through untouched. */
+export const roundsViewSchema = {
+  parse(value) {
+    return isRoundsView(value) ? value : { goalId: '', roundsStarted: 0, rounds: [] }
+  },
+}

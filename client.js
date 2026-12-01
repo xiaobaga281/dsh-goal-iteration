@@ -1,0 +1,904 @@
+/**
+ * Browser half of `dsh-goal-iteration`: one line at the end of every goal
+ * round in the conversation flow, and the plugin's configuration page.
+ *
+ *   ───────── 目标自迭代 ─────────
+ *
+ * The row is a pure rendering of two projections: the Host's `goal` (what the
+ * goal is doing now) and this plugin's own `goal-iteration` (one record per
+ * round — what it was aimed at, how its turn ended, whether the audit's rewrite
+ * landed, and what the verdict said). A `turn/end` therefore only has to name
+ * its turn; everything the row says comes from the fold, not from re-parsing a
+ * prompt. Every round keeps its own line, anchored just above the next round's
+ * header. A line says 已迭代 only when its own round was audited and the audit
+ * rewrote the objective; anything else (the goal parked, the audit still out)
+ * says so instead. While a round is live a narrow window of light travels along
+ * the rule and the label, so the two light themselves up instead of a band of
+ * light crossing a panel. A row whose round has a verdict opens on click to
+ * show what the audit said.
+ */
+window.__ModuleLoader__.load({
+  id: 'dsh-goal-iteration',
+  factory(require) {
+    const React = require('react')
+    const h = React.createElement
+    const { memo, useCallback, useEffect, useMemo, useState } = React
+
+    const NS = 'goalIteration'
+    const zh = {
+      'label.iterating': '目标自迭代',
+      'label.done': '目标已迭代',
+      'label.noop': '目标无需迭代',
+      'label.finishedRounds': '共 {rounds} 轮 · 账本已清',
+      'label.paused': '目标已暂停',
+      'label.blocked': '目标受阻',
+      'label.error': '目标发生错误',
+      'label.verdict': '判决',
+      'label.verdict.passed': '通过',
+      'label.verdict.failed': '未通过',
+      'label.verdict.stopped': '停机',
+      'label.verdict.broken': '验证器故障',
+      'label.reason': '理由',
+      'label.route': '路由',
+      'label.anchorHits': '对应锚点',
+      'label.noReason': '（验证器没有留下理由）',
+      'label.expand': '展开本轮判决',
+      'label.collapse': '收起本轮判决',
+      'cfg.title': '验证器模型',
+      'cfg.mode.follow': '跟随会话当前模型',
+      'cfg.mode.custom': '指定路由与模型',
+      'cfg.mode.followDesc': '每轮结束后由这个模型对照锚点审计本轮证据。跟随会话即与执行模型同源，最省事；换成另一家模型的判断更不容易被自己的说法带偏。',
+      'cfg.provider': '路由',
+      'cfg.providerHint': '例如 WorkBuddy / Loomy / 小浣熊 / Cooda',
+      'cfg.model': '模型',
+      'cfg.modelHint': '例如 DeepSeek-V4.1-Flash',
+      'cfg.pickProvider': '选择路由',
+      'cfg.pickModel': '先选路由',
+      'cfg.stale': '已不在目录中',
+      'cfg.catalogNote': '选项来自宿主当前的模型目录；读不到时可以手动填写 id。',
+      'cfg.rhythm': '迭代节奏',
+      'cfg.maxRounds': '最多续轮',
+      'cfg.maxRoundsDesc': '原生 goal 的硬上限是 256 轮，那一层只防死循环；这里的数字是本插件自动续轮的次数，用满即停，把目标停在最后一轮焦点上等人工决定。',
+      'cfg.save': '保存',
+      'cfg.revert': '撤销',
+      'cfg.saved': '已保存，立即生效',
+      'cfg.unsaved': '有未保存的修改',
+      'cfg.failed': '保存失败，请重试',
+      'cfg.readonly': '当前无法读写这个插件的配置。',
+      'cfg.loading': '读取中…',
+      'cfg.summary.follow': '验证器：跟随会话模型',
+      'cfg.summary.custom': '验证器：{route}',
+      'cfg.summary.broken': '验证器：配置不可用',
+    }
+    const en = {
+      'label.iterating': 'Goal iterating',
+      'label.done': 'Goal iterated',
+      'label.noop': 'No iterating needed',
+      'label.finishedRounds': '{rounds} rounds · ledger clear',
+      'label.paused': 'Goal paused',
+      'label.blocked': 'Goal blocked',
+      'label.error': 'Goal error',
+      'label.verdict': 'Verdict',
+      'label.verdict.passed': 'Passed',
+      'label.verdict.failed': 'Failed',
+      'label.verdict.stopped': 'Stopped',
+      'label.verdict.broken': 'Verifier broke',
+      'label.reason': 'Reason',
+      'label.route': 'Route',
+      'label.anchorHits': 'Anchor clauses',
+      'label.noReason': '(the verifier left no reason)',
+      'label.expand': 'show this round’s verdict',
+      'label.collapse': 'hide this round’s verdict',
+      'cfg.title': 'Verifier model',
+      'cfg.mode.follow': 'Follow the session model',
+      'cfg.mode.custom': 'Pin a route and model',
+      'cfg.mode.followDesc': 'After every round this model audits the round against the anchor. Following the session keeps it in the same family as the executor; a different model is harder to talk into a false pass.',
+      'cfg.provider': 'Route',
+      'cfg.providerHint': 'for example WorkBuddy / Loomy / Cooda',
+      'cfg.model': 'Model',
+      'cfg.modelHint': 'for example DeepSeek-V4.1-Flash',
+      'cfg.pickProvider': 'Choose a route',
+      'cfg.pickModel': 'Choose a route first',
+      'cfg.stale': 'no longer in the catalog',
+      'cfg.catalogNote': 'Options come from the Host model catalog; if it cannot be read, type the ids instead.',
+      'cfg.rhythm': 'Iteration pace',
+      'cfg.maxRounds': 'Round budget',
+      'cfg.maxRoundsDesc': 'The native goal hard cap is 256 rounds and only stops a runaway loop; this number is how many rounds this plugin may auto-continue before it parks the goal on its last focus for a person to decide.',
+      'cfg.save': 'Save',
+      'cfg.revert': 'Revert',
+      'cfg.saved': 'Saved; applies on the next round',
+      'cfg.unsaved': 'Unsaved changes',
+      'cfg.failed': 'Saving failed; try again',
+      'cfg.readonly': 'This plugin configuration cannot be read or written right now.',
+      'cfg.loading': 'Reading…',
+      'cfg.summary.follow': 'Verifier: follows the session model',
+      'cfg.summary.custom': 'Verifier: {route}',
+      'cfg.summary.broken': 'Verifier: configuration unavailable',
+    }
+
+    const P = 'dsh-gi-'
+    /** Keyed slot id of this plugin's configuration page: `<package>#<row id>`. */
+    const ROW_KEY = 'dsh-goal-iteration#goal-iteration'
+
+    /**
+     * Every colour is a Host theme alias with the dark-theme value as its
+     * fallback, so the row follows a light theme the way the Host's own chrome
+     * does. The only literals left are artwork: the mask that carves the
+     * highlight window (`#000`) and the lit words themselves, which are white
+     * over their own glow in every theme.
+     *
+     * The highlight pass is not a drawn light source: a narrow mask window
+     * travels across a duplicate of the row, so only the rule and the label
+     * themselves light up and nothing leaves a visible band behind.
+     */
+    const CSS = [
+      // The row and its verdict panel share one wrapper, so the colours live on
+      // the wrapper: a panel sits beside the row, not inside it, and a custom
+      // property declared on `.row` would not reach it. The three state colours
+      // also serve the configuration page (its "saved"/"failed" line), so the
+      // rule both carry is the wrapper's.
+      `.${P}box,.${P}cfg{--gi-done:var(--dsw-alias-state-success-primary,#63D9A6);`,
+      `--gi-warn:var(--dsw-alias-state-warn-primary,#E3A648);`,
+      `--gi-block:var(--dsw-alias-state-error-primary,#F2765B)}`,
+      `.${P}box{display:block;margin:22px 0;`,
+      `--gi-label:var(--dsw-alias-label-tertiary,rgba(127,127,127,.9));`,
+      `--gi-rule:var(--dsw-alias-border-l3,rgba(127,127,127,.28));`,
+      `--gi-lit:var(--dsw-alias-state-business-primary,#6FD7FF)}`,
+      `.${P}row{position:relative;display:flex;align-items:center;gap:16px;`,
+      `height:38px;font-size:11.5px;line-height:1;user-select:none}`,
+      // A row with a verdict behind it is a control: it opens on click, on
+      // Enter and on Space, and says so. Only the ring is drawn — the row's own
+      // geometry and colours are the same as a row with nothing to show.
+      `.${P}row[role=button]{cursor:pointer;border-radius:6px;outline:none}`,
+      `.${P}row[role=button]:focus-visible{box-shadow:0 0 0 2px var(--gi-rule)}`,
+      `.${P}ln{flex:1 1 0;height:1px;min-width:16px}`,
+      `.${P}ln.${P}l{background:linear-gradient(90deg,transparent,var(--gi-rule))}`,
+      `.${P}ln.${P}r{background:linear-gradient(270deg,transparent,var(--gi-rule))}`,
+      `.${P}lab{position:relative;flex:0 0 auto;display:inline-grid;place-items:center;`,
+      `white-space:nowrap;color:var(--gi-label);`,
+      `transition:color .7s cubic-bezier(.22,.8,.24,1)}`,
+      // Tracking lives on the text layer and cancels its own trailing gap, so the
+      // box is exactly as wide as the words look — the rules on either side end
+      // up the same distance from them.
+      `.${P}t{grid-area:1/1;display:block;letter-spacing:.34em;margin-right:-.34em;`,
+      `transition:opacity .4s cubic-bezier(.22,.8,.24,1),`,
+      `transform .4s cubic-bezier(.22,.8,.24,1),filter .4s cubic-bezier(.22,.8,.24,1)}`,
+      `.${P}t.${P}nxt{opacity:0;transform:translateY(4px);filter:blur(2px);`,
+      `transition:opacity .34s cubic-bezier(.22,1,.36,1) .1s,`,
+      `transform .4s cubic-bezier(.22,1,.36,1) .1s,filter .34s cubic-bezier(.22,1,.36,1) .1s}`,
+      `[data-done]>.${P}lab{color:var(--gi-done)}`,
+      // The rewrite is already in the past when this row mounts: the sweep is
+      // the only thing still "running", so the words settle into 已迭代 as it
+      // passes instead of waiting for the whole goal to finish.
+      `[data-done]>.${P}lab .${P}cur{opacity:0;transform:translateY(-4px);filter:blur(2px)}`,
+      `[data-done]>.${P}lab .${P}nxt{opacity:1;transform:none;filter:none}`,
+      // An older iteration would have kept the same words at rest — but there is
+      // no older row: every round before the newest one draws nothing at all.
+      // Landing is a hand-over, not a cut. The sweep does not get chopped off
+      // mid-stroke: it runs one last full pass and leaves off the right edge,
+      // so the eye reads it as the row being delivered rather than dropped.
+      `[data-done] .${P}hl{animation:${P}last 1.45s cubic-bezier(.45,0,.55,1) 1 both}`,
+      // Any other way out of the live state — parked, blocked — fades the sweep
+      // where it is instead of snapping it off.
+      `[data-halt] .${P}hl,[data-blocked] .${P}hl{animation:${P}fade .4s ease-out 1 both}`,
+      `@keyframes ${P}fade{0%{opacity:1}100%{opacity:0}}`,
+      `@keyframes ${P}last{0%{-webkit-mask-position:-30% 0;mask-position:-30% 0;opacity:0}`,
+      `10%{opacity:1}72%{opacity:1}`,
+      `100%{-webkit-mask-position:130% 0;mask-position:130% 0;opacity:0}}`,
+      // The words settle under it: the old label lifts and blurs out, the new
+      // one rises into place, and the colour arrives with it.
+      `[data-done]>.${P}lab{animation:${P}bloom 1s cubic-bezier(.22,.8,.24,1) both}`,
+      `@keyframes ${P}bloom{0%,18%{filter:none}`,
+      `45%{filter:drop-shadow(0 0 7px rgba(99,217,166,.45))}`,
+      `100%{filter:drop-shadow(0 0 0 rgba(99,217,166,0))}}`,
+      `[data-halt]>.${P}lab{color:var(--gi-done);opacity:.55}`,
+      `[data-halt]>.${P}lab .${P}cur{opacity:0}`,
+      `[data-halt]>.${P}lab .${P}nxt{opacity:1;transform:none;filter:none}`,
+      // A parked goal is waiting, not finished: it wears the warning colour so
+      // it can never be mistaken for the green of a landed verdict. Declared
+      // after [data-halt] on purpose — a paused row carries both.
+      `[data-paused]>.${P}lab{color:var(--gi-warn);opacity:.92}`,
+      `[data-paused] .${P}hl{animation:${P}fade .4s ease-out 1 both}`,
+      // A blocked goal is the executor saying "I cannot go on": the person has
+      // to read why. It is not a pause the person chose, and not a verdict.
+      `[data-blocked]>.${P}lab{color:var(--gi-block);opacity:.92}`,
+      `[data-blocked] .${P}hl{animation:${P}fade .4s ease-out 1 both}`,
+      // A single-round goal never iterates: say so plainly, no sweep.
+      `[data-noop]>.${P}lab{color:var(--gi-done)}`,
+      `[data-noop]>.${P}lab .${P}cur{opacity:0;transform:none;filter:none}`,
+      `[data-noop]>.${P}lab .${P}nxt{opacity:1;transform:none;filter:none}`,
+      `[data-noop] .${P}hl{animation:none;opacity:0}`,
+      `.${P}sub{flex:0 0 auto;color:var(--gi-label);font-size:10.5px;`,
+      `letter-spacing:.06em;margin-left:-6px}`,
+      // The round count closes the goal with the words, not beside them: same
+      // green, a shade quieter. Only a `noop` row has it; a parked row's `why`
+      // is a different class and keeps the warning colour.
+      `[data-noop] .${P}sub{color:var(--gi-done);opacity:.72}`,
+      // A parked goal says why it parked. Warning colour, dimmer than the words,
+      // and never wider than it needs to be.
+      `.${P}why{max-width:38ch;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;`,
+      `color:var(--gi-warn);opacity:.8}`,
+      // What the audit actually said, opened by the row itself: a key column and
+      // a value column, no panel border and no background of its own — it reads
+      // as the row continuing to speak, not as a card dropped under it.
+      `.${P}verdict{display:grid;grid-template-columns:auto 1fr;gap:3px 14px;`,
+      `margin:-6px 2px 0;font-size:11px;line-height:1.6;letter-spacing:.02em;`,
+      `color:var(--gi-label)}`,
+      `.${P}vkey{color:var(--dsw-alias-label-caption,rgba(127,127,127,.62));white-space:nowrap}`,
+      `.${P}vval{white-space:pre-wrap;word-break:break-word;min-width:0}`,
+      `.${P}vval.${P}vok{color:var(--gi-done);opacity:.9}`,
+      `.${P}vval.${P}vbad{color:var(--gi-warn);opacity:.9}`,
+      // duplicate layer: same geometry, clipped by a travelling window
+      `.${P}hl{position:absolute;inset:0;display:flex;align-items:center;gap:16px;`,
+      `pointer-events:none;opacity:0;`,
+      `-webkit-mask-image:linear-gradient(90deg,transparent 0%,#000 40%,#000 60%,transparent 100%);`,
+      `mask-image:linear-gradient(90deg,transparent 0%,#000 40%,#000 60%,transparent 100%);`,
+      `-webkit-mask-repeat:no-repeat;mask-repeat:no-repeat;`,
+      `-webkit-mask-size:22% 100%;mask-size:22% 100%;`,
+      `-webkit-mask-position:-30% 0;mask-position:-30% 0;`,
+      `animation:${P}scan 1.5s cubic-bezier(.45,0,.55,1) infinite}`,
+      `@keyframes ${P}scan{0%{-webkit-mask-position:-30% 0;mask-position:-30% 0;opacity:0}`,
+      `10%{opacity:1}82%{opacity:1}`,
+      `100%{-webkit-mask-position:130% 0;mask-position:130% 0;opacity:0}}`,
+      `.${P}hl .${P}ln.${P}l{background:linear-gradient(90deg,transparent,var(--gi-lit));`,
+      `filter:drop-shadow(0 0 4px var(--gi-lit))}`,
+      `.${P}hl .${P}ln.${P}r{background:linear-gradient(270deg,transparent,var(--gi-lit));`,
+      `filter:drop-shadow(0 0 4px var(--gi-lit))}`,
+      `.${P}hl .${P}lab{color:var(--dsw-alias-label-on-color,#fff);`,
+      `text-shadow:0 0 12px var(--gi-lit),0 0 3px rgba(255,255,255,.7);transition:none}`,
+      `.${P}hl .${P}t{transition:none}`,
+      `@media(prefers-reduced-motion:reduce){.${P}row .${P}hl{animation:none;opacity:0}}`,
+    ].join('')
+
+    /**
+     * The configuration page: the same three-part rhythm as the official
+     * plugin pages — a group label, a full-width control, one line of plain
+     * explanation underneath — so it reads as a setting, not as a card stack.
+     */
+    const CARD = [
+      `.${P}cfg{display:flex;flex-direction:column;gap:26px;max-width:640px;`,
+      `--gi-fg:var(--dsw-alias-label-primary,rgba(255,255,255,.92));`,
+      `--gi-fg2:var(--dsw-alias-label-secondary,rgba(255,255,255,.62));`,
+      `--gi-fg3:var(--dsw-alias-label-tertiary,rgba(255,255,255,.42));`,
+      `--gi-field:var(--dsw-alias-bg-layer-2,rgba(255,255,255,.05));`,
+      `--gi-line:var(--dsw-alias-border-l2,rgba(255,255,255,.12));`,
+      `--gi-accent:var(--dsw-alias-state-business-primary,#6FD7FF);`,
+      `color:var(--gi-fg);font-size:13px;line-height:1.5}`,
+      `.${P}grp{display:flex;flex-direction:column;gap:10px}`,
+      `.${P}h{font-size:13px;font-weight:600;color:var(--gi-fg)}`,
+      `.${P}field{display:flex;flex-direction:column;gap:8px}`,
+      `.${P}flab{font-size:12px;color:var(--gi-fg2)}`,
+      `.${P}in,.${P}sel{appearance:none;-webkit-appearance:none;box-sizing:border-box;`,
+      `width:100%;height:38px;padding:0 34px 0 12px;border-radius:8px;`,
+      `border:1px solid var(--gi-line);background:var(--gi-field);color:var(--gi-fg);`,
+      `font:inherit;font-size:13px;outline:none;transition:border-color .18s,box-shadow .18s}`,
+      `.${P}in{padding-right:12px;cursor:text}`,
+      `.${P}in::placeholder{color:var(--gi-fg3)}`,
+      `.${P}in:focus,.${P}sel:focus{border-color:var(--gi-accent);`,
+      `box-shadow:0 0 0 3px color-mix(in srgb,var(--gi-accent) 18%,transparent)}`,
+      `.${P}sel{cursor:pointer;background-image:none}`,
+      `.${P}wrap{position:relative}`,
+      `.${P}wrap::after{content:'';position:absolute;right:13px;top:50%;width:7px;`,
+      `height:7px;margin-top:-5px;border-right:1.5px solid var(--gi-fg3);`,
+      `border-bottom:1.5px solid var(--gi-fg3);transform:rotate(45deg);pointer-events:none}`,
+      `.${P}sel option{background:var(--dsw-alias-bg-layer-2,#1b1b1f);color:var(--dsw-alias-label-primary,#f2f2f4)}`,
+      `.${P}note{font-size:12px;line-height:1.6;color:var(--gi-fg3)}`,
+      `.${P}grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}`,
+      `.${P}acts{display:flex;align-items:center;gap:12px;margin-top:-6px}`,
+      `.${P}btn{height:32px;padding:0 16px;border-radius:8px;border:1px solid var(--gi-line);`,
+      `background:transparent;color:var(--gi-fg2);font:inherit;font-size:12.5px;`,
+      `cursor:pointer;transition:border-color .18s,color .18s,background .18s}`,
+      `.${P}btn:hover:not(:disabled){color:var(--gi-fg);border-color:var(--gi-fg3)}`,
+      `.${P}btn.${P}pri{background:var(--gi-accent);border-color:transparent;color:var(--dsw-alias-label-on-color,#08131a);font-weight:600}`,
+      `.${P}btn.${P}pri:hover:not(:disabled){filter:brightness(1.08);color:var(--dsw-alias-label-on-color,#08131a)}`,
+      `.${P}btn:disabled{opacity:.4;cursor:default}`,
+      `.${P}stat{font-size:12px;color:var(--gi-fg3)}`,
+      `.${P}stat.${P}ok{color:var(--gi-done)}`,
+      `.${P}stat.${P}err{color:var(--gi-block)}`,
+      `@media(max-width:520px){.${P}grid{grid-template-columns:1fr}}`,
+    ].join('')
+
+    /** Install the stylesheet once for the whole web module, not per row. */
+    const installStyle = () => {
+      if (typeof document === 'undefined') return () => {}
+      const owner = document.head.querySelector('style[data-dsh-goal-iteration]')
+      if (owner !== null) return () => {}
+      const element = document.createElement('style')
+      element.dataset.dshGoalIteration = ''
+      element.textContent = CSS + CARD
+      document.head.append(element)
+      return () => element.remove()
+    }
+
+    /**
+     * The Host model catalog sits behind `ctx.remote.session`. Read it
+     * defensively: a bundle that cannot reach it degrades to typed ids rather
+     * than hiding the page, and the row in the conversation flow never depends
+     * on it.
+     */
+    let remoteApi = null
+
+    /**
+     * The chat view sorts the whole transcript by `anchorSeq`, a float. The
+     * host reserves the seq neighbourhood of a `turn/end` (seq N) for the
+     * turn's own furniture: header strip at `turn/start.seq - 0.1`, max-tokens
+     * notice at `N + 0.05`, the 已完成 footer at `N + 0.1`. The row goes at
+     * `N + 0.2` — after the round has fully closed, before the next round's
+     * header strip — which is where the person reads it: as the sentence that
+     * introduces the round below. Must stay strictly below 1 so it never
+     * crosses into the next turn's events.
+     */
+    const ROW_SEQ_OFFSET = 0.2
+
+    /**
+     * How one verdict kind is spoken, and whether it is good news. The kind is
+     * a word the Host writes into the objective, so this table is a dictionary,
+     * not a decision: everything it can say was decided on the Host.
+     */
+    const VERDICT_LOOK = {
+      passed: { label: 'label.verdict.passed', tone: 'ok' },
+      failed: { label: 'label.verdict.failed', tone: 'bad' },
+      stopped: { label: 'label.verdict.stopped', tone: 'bad' },
+      broken: { label: 'label.verdict.broken', tone: 'bad' },
+    }
+
+    /** The session remote, or undefined when this bundle cannot reach one. */
+    const catalogApi = () => {
+      try {
+        if (remoteApi === null || remoteApi === undefined) return undefined
+        return remoteApi.session
+      } catch {
+        return undefined
+      }
+    }
+
+    /** Load the live provider/model directory once per mount. */
+    const useCatalog = () => {
+      const [catalog, setCatalog] = useState(null)
+      useEffect(() => {
+        let alive = true
+        const api = catalogApi()
+        if (api === undefined || api === null || typeof api.modelCatalog !== 'function') return () => {}
+        Promise.resolve()
+          .then(() => api.modelCatalog())
+          .then((response) => {
+            if (!alive) return
+            if (response !== null && typeof response === 'object' && response.ok === true) {
+              setCatalog(response.value ?? null)
+            }
+          })
+          .catch(() => {})
+        return () => { alive = false }
+      }, [])
+      return catalog
+    }
+
+    /**
+     * The words of a row. A row that is still being audited says 自迭代 and
+     * sweeps; when the verdict lands the words hand over to 已迭代 under the
+     * sweep's last pass. Every other state has one word set and nothing to
+     * cross-fade, so it is drawn once — no hidden layer that a failed style
+     * rule could let slip through.
+     */
+    const label = (t, kind) => {
+      const look = LOOK[kind]
+      if (kind !== 'done') return h('span', { className: `${P}lab` }, h('span', { className: `${P}t` }, t(look.label)))
+      return h('span', { className: `${P}lab` },
+        h('span', { className: `${P}t ${P}cur` }, t('label.iterating')),
+        h('span', { className: `${P}t ${P}nxt` }, t(look.label)),
+      )
+    }
+
+    const rule = (side) => h('span', { className: `${P}ln ${P}${side}`, 'aria-hidden': 'true' })
+
+    // How a round is spoken for. One table, one function, consulted once — every
+    // state the row can show is a row here, and nothing is decided inline.
+    //
+    // Two inputs, both folded on the Host and read as values here:
+    //
+    //   landed  the round's verdict was written back: its turn was audited (it
+    //           did not end stopped, capped or errored) and the goal's objective
+    //           is no longer the one this round was opened on. Only the audit
+    //           rewrites the objective; a pause, a manual resume and a close
+    //           all leave it as it was, so none of them can be read as a verdict.
+    //   phase   the goal's phase now — what happened *after* this round's audit:
+    //           a passed one closes the goal, a broken one parks it, a verdict
+    //           that re-aims it edits the objective (and that is `landed`).
+    //
+    //   landed  phase     what the line says
+    //   yes     any       目标已迭代    — written back; what the goal did
+    //                               afterwards happened to a later round
+    //   no      paused    目标已暂停    — *the newest* round: this is where it stopped
+    //   no      blocked   目标受阻      — likewise, the newest round only
+    //   no      complete  目标无需迭代  — the last round closed the goal
+    //   no      active    目标自迭代    — the audit of this round is still out
+    //
+    // The first round is a round like any other here. Its audit is the one that
+    // decides whether there is a second round at all, so the line above the
+    // second round's 「继续执行目标」 is the first round's: 自迭代 while the audit
+    // is out, 已迭代 once it has re-aimed the goal. Without it the first
+    // 「继续执行目标」 stood bare and every later row read as if it belonged to
+    // the round after the one it describes.
+    //
+    // "Landed" outranks the phase because it is the stronger fact: a round whose
+    // verdict was written back did land, and whatever the goal did afterwards —
+    // parked, closed, carried on — happened to a later round, not to this one.
+    //
+    // A park, a block or a close is said **once**, on the round it happened to.
+    // That is the newest round — the one with nothing after it. An earlier round
+    // that did not land and was followed by another round has no words of its
+    // own: it neither iterated nor is where the goal stopped, and painting it
+    // with the newest round's state would put the same sentence on every row.
+    const LOOK = {
+      iterating: { 'data-live': '', label: 'label.iterating' },
+      done: { 'data-done': '', label: 'label.done' },
+      noop: { 'data-noop': '', label: 'label.noop' },
+      paused: { 'data-halt': '', 'data-paused': '', label: 'label.paused' },
+      blocked: { 'data-halt': '', 'data-blocked': '', label: 'label.blocked' },
+    }
+
+    /**
+     * How one round is spoken for, from two facts the Host folded: whether its
+     * verdict landed, and where the goal stands now. `none` means the row draws
+     * nothing.
+     */
+    const resolveRow = (phase, landed, newest) => {
+      if (landed) return 'done'
+      if (!newest) return 'none'
+      if (phase === 'paused') return 'paused'
+      if (phase === 'blocked') return 'blocked'
+      if (phase === 'complete') return 'noop'
+      return 'iterating'
+    }
+
+    const Divider = memo(function GoalIterationDivider(props) {
+      const t = props.t
+      const data = props.node?.data ?? props.data ?? {}
+      const turn = Number(data.turn)
+      // Two projections, both read as values: the session's goal — what the goal
+      // is doing now — and this plugin's own rounds, folded once on the Host.
+      // The row no longer re-derives any of it from the prompt text it used to
+      // parse out of the opening message.
+      const useProjection = typeof props.useProjection === 'function' ? props.useProjection : null
+      const goalFace = useProjection === null ? null : useProjection('goal')
+      const roundsFace = useProjection === null ? null : useProjection('goal-iteration')
+      const [open, setOpen] = useState(false)
+      const toggle = useCallback(() => setOpen((value) => !value), [])
+
+      // `conversation.chat.node` is session-scoped, so the live goal projection
+      // tells this row whether it speaks for the goal on screen — not merely for
+      // some goal that happened earlier.
+      const goal = goalFace?.goal ?? null
+      if (goal === null) return null
+      const goalId = String(goal.id ?? '')
+      if (goalId === '' || String(roundsFace?.goalId ?? '') !== goalId) return null
+
+      // Which round this turn ran, or nothing at all: a turn the person typed
+      // themselves has no round record, and grows no goal line.
+      const rounds = Array.isArray(roundsFace?.rounds) ? roundsFace.rounds : []
+      const round = rounds.find((item) => Number(item?.turn) === turn && Number(item?.round) > 0)
+      if (round === undefined) return null
+
+      // Each row is judged on the round it belongs to, not on "now": a later
+      // pause must not repaint what an earlier round did, and an earlier round
+      // that did land must not lose its words because the goal later stopped.
+      const phase = goal?.phase
+      const roundsStarted = Number(roundsFace?.roundsStarted)
+      const newest = Number.isFinite(roundsStarted) && roundsStarted === Number(round.round)
+      const kind = resolveRow(phase, round.landed === true, newest)
+      if (kind === 'none') return null
+
+      const look = LOOK[kind]
+      const verdict = round.verdict ?? null
+      const view = verdict === null ? null : (VERDICT_LOOK[verdict.kind] ?? VERDICT_LOOK.failed)
+      // Which of the user's words the audit checked this round against. Nothing
+      // to show before 2.24, or on a row the verifier never judged.
+      const hits = verdict === null || !Array.isArray(verdict.anchorHits) ? [] : verdict.anchorHits.filter((hit) => typeof hit === 'string' && hit !== '')
+      const attrs = {
+        className: `${P}row`,
+        'data-goal-iteration': '',
+      }
+      for (const key of Object.keys(look)) {
+        if (key !== 'label') attrs[key] = look[key]
+      }
+      // A row with a verdict behind it is a control; a row without one is not,
+      // and must stay one — an affordance that opens nothing is a lie.
+      if (view !== null) {
+        attrs.role = 'button'
+        attrs.tabIndex = 0
+        attrs['aria-expanded'] = open ? 'true' : 'false'
+        attrs['aria-label'] = `${t(look.label)} · ${t(open ? 'label.collapse' : 'label.expand')}`
+        attrs.onClick = toggle
+        attrs.onKeyDown = (event) => {
+          if (event === null || typeof event !== 'object') return
+          if (event.key !== 'Enter' && event.key !== ' ' && event.key !== 'Spacebar') return
+          if (typeof event.preventDefault === 'function') event.preventDefault()
+          toggle()
+        }
+      } else {
+        attrs.role = 'separator'
+        attrs['aria-label'] = t(look.label)
+      }
+
+      // Only two states carry a second sentence: a closing line says how many
+      // rounds it took, and a parked row explains itself when the audit — not the
+      // person — is what stopped it.
+      const why = kind === 'paused' && verdict?.kind === 'broken' ? t('label.error') : ''
+      const sub = kind === 'noop' && Number.isFinite(roundsStarted) && roundsStarted >= 2
+        ? t('label.finishedRounds').replace('{rounds}', String(roundsStarted))
+        : why
+
+      // What the audit said, in the order a person reads it. No panel and no
+      // border: the same label colour, one size down, level with the rule.
+      const panel = view === null ? [] : [
+        [t('label.verdict'), t(view.label), view.tone],
+        ...(hits.length === 0 ? [] : [[t('label.anchorHits'), hits.join('｜'), '']]),
+        [t('label.reason'), verdict.reason === '' ? t('label.noReason') : verdict.reason, ''],
+        ...(verdict.route === '' ? [] : [[t('label.route'), verdict.route, '']]),
+      ]
+
+      return h('div', { className: `${P}box` },
+        h('div', attrs,
+          rule('l'),
+          label(t, kind),
+          sub ? h('span', { className: `${P}sub${why === sub ? ` ${P}why` : ''}`, title: sub }, sub) : null,
+          rule('r'),
+          h('span', { className: `${P}hl`, 'aria-hidden': 'true' },
+            rule('l'),
+            label(t, kind),
+            rule('r'),
+          ),
+        ),
+        open && panel.length > 0
+          ? h('div', { className: `${P}verdict`, role: 'group', 'aria-label': t('label.verdict') },
+            ...panel.flatMap(([key, value, tone]) => [
+              h('span', { className: `${P}vkey` }, key),
+              h('span', { className: `${P}vval${tone === '' ? '' : ` ${P}v${tone}`}` }, value),
+            ]),
+          )
+          : null,
+      )
+    })
+
+    /**
+     * Read the editable fields out of the Host-accepted configuration. The mode
+     * is stored, not inferred: a route being empty while the person has just
+     * switched to "pin a route" must still show the two inputs.
+     */
+    const readConfig = (value) => {
+      const provider = typeof value?.provider === 'string' ? value.provider : ''
+      const model = typeof value?.model === 'string' ? value.model : ''
+      return {
+        provider,
+        model,
+        maxRounds: typeof value?.maxRounds === 'number' && Number.isFinite(value.maxRounds)
+          ? value.maxRounds
+          : 8,
+        mode: provider !== '' || model !== '' ? 'custom' : 'follow',
+      }
+    }
+
+    /** Display name of one route, falling back to the stored ids. */
+    const routeLabel = (catalog, route) => {
+      const groups = catalog?.groups ?? []
+      const group = groups.find((item) => item.id === route.provider) ?? null
+      const models = group?.models ?? []
+      const model = models.find((item) => item.id === route.model) ?? null
+      return `${group?.name ?? route.provider} / ${model?.name ?? route.model}`
+    }
+
+    /**
+     * The plugin's own configuration page, opened from its row in Plugins. It
+     * owns the verifier route — the one choice that changes how strict the
+     * audit is — and the round budget that bounds a runaway goal, and writes
+     * through the page's `form` so the profile layer stays the Host's.
+     */
+    const SettingsCard = memo(function GoalIterationSettings(props) {
+      const t = props.t
+      const form = props.form
+      const snapshot = form?.state
+      const saved = useMemo(() => readConfig(snapshot?.value), [snapshot?.value])
+      /** Edit buffer; null means "showing what the Host accepted". */
+      const [draft, setDraft] = useState(null)
+      const [busy, setBusy] = useState(false)
+      const [flash, setFlash] = useState(null)
+      const catalog = useCatalog()
+
+      // A settled Host write (or an outside change) is the new baseline.
+      useEffect(() => { setDraft(null); setFlash(null) }, [saved.mode, saved.provider, saved.model, saved.maxRounds])
+
+      const current = draft ?? saved
+      const custom = current.mode === 'custom'
+      const incomplete = custom && (current.provider.trim() === '' || current.model.trim() === '')
+      const dirty = current.mode !== saved.mode
+        || current.provider !== saved.provider
+        || current.model !== saved.model
+        || current.maxRounds !== saved.maxRounds
+      const ready = snapshot?.status === 'ready' && form !== undefined && snapshot.writable !== false
+
+      const edit = useCallback((patch) => { setDraft({ ...current, ...patch }) }, [current])
+      const revert = useCallback(() => { setDraft(null); setFlash(null) }, [])
+
+      const save = useCallback(async () => {
+        if (form === undefined || !dirty) return
+        setBusy(true)
+        setFlash(null)
+        try {
+          const ops = []
+          if (custom) {
+            ops.push(
+              { op: 'set', path: ['provider'], value: current.provider.trim() },
+              { op: 'set', path: ['model'], value: current.model.trim() },
+            )
+          } else if (saved.provider !== '' || saved.model !== '') {
+            // Clearing the route un-sets both fields, so the verifier inherits
+            // the session route again instead of pinning an empty pair.
+            ops.push({ op: 'unset', path: ['provider'] }, { op: 'unset', path: ['model'] })
+          }
+          if (current.maxRounds !== saved.maxRounds) {
+            ops.push({ op: 'set', path: ['maxRounds'], value: current.maxRounds })
+          }
+          const accepted = ops.length === 0 ? true : await form.mutate(ops, snapshot?.revision)
+          setFlash(accepted ? 'ok' : 'err')
+        } catch {
+          setFlash('err')
+        } finally {
+          setBusy(false)
+        }
+      }, [form, dirty, custom, current, saved, snapshot?.revision])
+
+      if (props.view === 'summary') {
+        if (!ready) return h('span', null, t('cfg.summary.broken'))
+        if (saved.provider !== '' && saved.model !== '') {
+          return h('span', null, t('cfg.summary.custom').replace('{route}', routeLabel(catalog, saved)))
+        }
+        return h('span', null, t('cfg.summary.follow'))
+      }
+
+      if (snapshot?.status === 'loading') {
+        return h('div', { className: `${P}cfg` }, h('div', { className: `${P}note` }, t('cfg.loading')))
+      }
+      if (!ready) {
+        return h('div', { className: `${P}cfg` }, h('div', { className: `${P}note` }, t('cfg.readonly')))
+      }
+
+      const groups = catalog?.groups ?? []
+      // No catalog (offline, or an older Host) is not an error: fall back to the
+      // typed ids this page started with.
+      const manual = groups.length === 0
+      const chosen = groups.find((item) => item.id === current.provider) ?? null
+      const modelOptions = chosen?.models ?? []
+      // A route the live catalog no longer lists must stay visible, otherwise
+      // the select would silently render some other route as selected.
+      const providerStale = !manual && current.provider !== '' && chosen === null
+      const modelStale = !manual && current.mode === 'custom' && current.model !== ''
+        && !modelOptions.some((item) => item.id === current.model)
+
+      const providerField = h('div', { className: `${P}field` },
+        h('div', { className: `${P}flab` }, t('cfg.provider')),
+        manual
+          ? h('input', {
+            className: `${P}in`,
+            value: current.provider,
+            placeholder: t('cfg.providerHint'),
+            spellCheck: false,
+            onChange: (event) => { edit({ provider: event.target.value }) },
+          })
+          : h('div', { className: `${P}wrap` },
+            h('select', {
+              className: `${P}sel`,
+              value: current.provider,
+              'aria-label': t('cfg.provider'),
+              // Models belong to a provider, so switching one clears the other.
+              onChange: (event) => { edit({ provider: event.target.value, model: '' }) },
+            },
+              h('option', { value: '' }, t('cfg.pickProvider')),
+              ...groups.map((item) => h('option', { key: item.id, value: item.id }, item.name)),
+              ...(providerStale
+                ? [h('option', { key: '__stale', value: current.provider }, `${current.provider} · ${t('cfg.stale')}`)]
+                : []),
+            ),
+          ),
+      )
+
+      const modelField = h('div', { className: `${P}field` },
+        h('div', { className: `${P}flab` }, t('cfg.model')),
+        manual
+          ? h('input', {
+            className: `${P}in`,
+            value: current.model,
+            placeholder: t('cfg.modelHint'),
+            spellCheck: false,
+            onChange: (event) => { edit({ model: event.target.value }) },
+          })
+          : h('div', { className: `${P}wrap` },
+            h('select', {
+              className: `${P}sel`,
+              value: current.model,
+              disabled: chosen === null && !modelStale,
+              'aria-label': t('cfg.model'),
+              onChange: (event) => { edit({ model: event.target.value }) },
+            },
+              h('option', { value: '' }, t('cfg.pickModel')),
+              ...modelOptions.map((item) => h('option', { key: item.id, value: item.id }, item.name)),
+              ...(modelStale
+                ? [h('option', { key: '__stale', value: current.model }, `${current.model} · ${t('cfg.stale')}`)]
+                : []),
+            ),
+          ),
+      )
+
+      const status = flash === 'ok'
+        ? h('span', { className: `${P}stat ${P}ok` }, t('cfg.saved'))
+        : flash === 'err'
+          ? h('span', { className: `${P}stat ${P}err` }, t('cfg.failed'))
+          : dirty
+            ? h('span', { className: `${P}stat` }, t('cfg.unsaved'))
+            : null
+
+      return h('div', { className: `${P}cfg` },
+        h('section', { className: `${P}grp` },
+          h('div', { className: `${P}h` }, t('cfg.title')),
+          h('div', { className: `${P}field` },
+            h('div', { className: `${P}wrap` },
+              h('select', {
+                className: `${P}sel`,
+                value: current.mode,
+                onChange: (event) => {
+                  edit(event.target.value === 'follow'
+                    ? { mode: 'follow', provider: '', model: '' }
+                    : { mode: 'custom' })
+                },
+                'aria-label': t('cfg.title'),
+              },
+                h('option', { value: 'follow' }, t('cfg.mode.follow')),
+                h('option', { value: 'custom' }, t('cfg.mode.custom')),
+              ),
+            ),
+          ),
+          h('div', { className: `${P}note` }, t('cfg.mode.followDesc')),
+          custom
+            ? h('div', { className: `${P}grid` }, providerField, modelField)
+            : null,
+          custom && !manual ? h('div', { className: `${P}note` }, t('cfg.catalogNote')) : null,
+        ),
+        h('section', { className: `${P}grp` },
+          h('div', { className: `${P}h` }, t('cfg.rhythm')),
+          h('div', { className: `${P}field` },
+            h('div', { className: `${P}flab` }, t('cfg.maxRounds')),
+            h('input', {
+              className: `${P}in`,
+              type: 'number',
+              min: 1,
+              max: 256,
+              value: String(current.maxRounds),
+              onChange: (event) => {
+                const next = Number(event.target.value)
+                edit({
+                  maxRounds: Number.isFinite(next)
+                    ? Math.max(1, Math.min(256, Math.round(next)))
+                    : current.maxRounds,
+                })
+              },
+            }),
+          ),
+          h('div', { className: `${P}note` }, t('cfg.maxRoundsDesc')),
+        ),
+        h('div', { className: `${P}acts` },
+          h('button', {
+            className: `${P}btn ${P}pri`,
+            type: 'button',
+            disabled: busy || !dirty || incomplete,
+            onClick: save,
+          }, t('cfg.save')),
+          h('button', {
+            className: `${P}btn`,
+            type: 'button',
+            disabled: busy || !dirty,
+            onClick: revert,
+          }, t('cfg.revert')),
+          status,
+        ),
+      )
+    })
+
+    return {
+      // `remote.session` is what answers the Host model catalog. It is a real
+      // cordis service, so it must be named here or `ctx.remote` stays undefined
+      // and the page silently falls back to typed ids.
+      inject: ['uiConversation', 'slots', 'locale', 'remote', 'remote.session'],
+      apply(ctx) {
+        // Read defensively: the row in the conversation flow must survive a
+        // browser bundle where the session remote is not mounted.
+        try { remoteApi = ctx.remote ?? null } catch { remoteApi = null }
+        ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'goal-iteration: dictionaries')
+        ctx.effect(installStyle, 'goal-iteration: stylesheet')
+
+        // No Definition watches the message that opens a round: the round is
+        // folded on the Host into the `goal-iteration` projection, so the row
+        // below only has to name the turn.
+
+        // The row itself: one round, one line, drawn on the round's `turn/end`.
+        // It therefore sits above the next round's header instead of under it —
+        // the words read as the sentence that introduces the round below.
+        ctx.uiConversation.events.register({
+          kind: 'goal-iteration-end',
+          target: 'chat',
+          match: {
+            'turn/end'(event) {
+              const turn = Number(event.data?.turn)
+              if (!Number.isFinite(turn)) return null
+              return { id: `round-end#${turn}`, role: 'start' }
+            },
+          },
+          // A `turn/end` that no round opened still has to return state here:
+          // `undefined` is not "no row", it is a thrown assembly error. The
+          // component decides: it looks its turn up in the projection and draws
+          // nothing when no round ran. `silent` is kept for the one case the
+          // node itself can settle — a turn number the event does not carry.
+          start(_context, match) {
+            const turn = Number(match.event.data?.turn)
+            if (!Number.isFinite(turn)) return { silent: true }
+            return { turn }
+          },
+          update(context) {
+            return context.state
+          },
+          // Where the row lands is decided here, by two fields the chat view
+          // reads and nothing else — not by which event started the Context.
+          //
+          // `anchorSeq` is the sort key of the whole transcript. The host
+          // lays a turn out in the seq neighbourhood of its `turn/end` (seq N):
+          //   header strip   turn/start.seq - 0.1   (groupTree 'turn')
+          //   max-tokens     N + 0.05
+          //   footer 已完成  N + 0.1                 (groupTree 'turn')
+          //   this row       N + 0.2                 (groupTree 'turn')
+          // so the row reads after the round's own footer and before the next
+          // round's header. A node without it sorts on `undefined` — NaN — and
+          // lands wherever the comparator happens to leave it.
+          //
+          // `groupTree: 'turn'` keeps the row *in* its turn but *outside* the
+          // turn's process disclosure. Without it the node joins the step run
+          // around it: it is folded with the tools when the turn collapses and
+          // sits under the header strip next to the process rows.
+          buildViewNode(context) {
+            const state = context.state
+            if (state === undefined || state.silent === true) return null
+            if (!Number.isFinite(Number(state.turn))) return null
+            return {
+              key: context.key,
+              kind: 'goal-iteration-divider',
+              id: context.id,
+              target: 'chat',
+              anchorSeq: Number(context.start?.event?.seq ?? 0) + ROW_SEQ_OFFSET,
+              location: context.start?.location ?? { kind: 'unresolved' },
+              groupTree: 'turn',
+              // The view layer treats a node without `visible` as hidden without
+              // ever complaining; every row of this plugin carries it.
+              visibility: 'visible',
+              // The turn is all the node says. Which goal it belongs to, what it
+              // was aimed at, how it ended and what the audit decided are read
+              // from the `goal-iteration` projection by the component, so a node
+              // never carries a stale copy of a fact the Host already folds.
+              data: { turn: Number(state.turn) },
+            }
+          },
+        })
+
+        ctx.slots.inject('conversation.chat.node', () => ctx.slots.register({
+          name: 'conversation.chat.node',
+          key: 'goal-iteration-divider',
+          locale: NS,
+        }, Divider))
+
+        // The row in Plugins gains a configure control that opens this page,
+        // headed by the plugin's own title and description.
+        ctx.slots.inject('plugins.row.config', () => ctx.slots.register({
+          name: 'plugins.row.config',
+          key: ROW_KEY,
+          locale: NS,
+        }, SettingsCard))
+      },
+    }
+  },
+})

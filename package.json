@@ -1,0 +1,78 @@
+{
+  "name": "dsh-goal-iteration",
+  "version": "2.24.3",
+  "description": "目标自迭代：以用户最初的锚点为不可改写基准，每轮把「这一轮的焦点」锐化到位，轮末由独立验证器对照锚点审计；通过才收工，未通过自动续轮。 · Goal self-iteration: the user's anchor stays verbatim, every round sharpens the focus, an independent verifier audits the round and either completes the goal or writes the next focus and continues.",
+  "type": "module",
+  "main": "./index.js",
+  "scripts": {
+    "test": "node --test tests/logic.test.mjs tests/host.test.mjs tests/verdict.test.mjs tests/projection.test.mjs tests/client.test.mjs",
+    "replay": "node tools/replay.mjs tests/fixtures/stream-park-resume.jsonl"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./logic": "./logic.js",
+    "./client": "./client.js",
+    "./package.json": "./package.json",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "logic.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "icon.svg",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE",
+    "tests",
+    "tools"
+  ],
+  "engines": {
+    "dsh": ">=0.2.2-rc.5 <0.3.0"
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "goal",
+    "iteration",
+    "self-iteration"
+  ],
+  "license": "MIT",
+  "author": "xiaobaga281",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/xiaobaga281/dsh-goal-iteration.git"
+  },
+  "homepage": "https://github.com/xiaobaga281/dsh-goal-iteration#readme",
+  "bugs": {
+    "url": "https://github.com/xiaobaga281/dsh-goal-iteration/issues"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/schemastery": "^3.18.1"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-chat",
+        "@deepseek-ai/dsh-client-ui-session",
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-api-remotes"
+      ]
+    }
+  }
+}
+

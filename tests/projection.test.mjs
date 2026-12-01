@@ -1,0 +1,666 @@
+/**
+ * The round projection: the fold over the session log that the Host runs once
+ * and the browser row reads. Also the two corrections the Host makes to a goal
+ * it does not own — the round budget at creation, and a parked objective at
+ * resume — because both are decided from the same events.
+ * Run with: `node --test tests/projection.test.mjs`.
+ */
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import {
+  MARK,
+  PARK,
+  composeObjective,
+  composeVerdict,
+  parseObjective,
+  parseVerdict,
+  quoteAnchor,
+  unparkObjective,
+  emptyRounds,
+  foldRounds,
+  roundsView,
+  cachedRoundsView,
+  newestRound,
+  roundOfTurn,
+  roundsStateSchema,
+  roundsViewSchema,
+} from '../logic.js'
+
+// Tests must not append to the real decision trail in the user's ~/.dsh.
+process.env.DSH_GOAL_ITERATION_DIAG = '0'
+
+// --- fake DSH installation so createRequire resolves our stubs --------------
+const root = mkdtempSync(join(tmpdir(), 'gi-projection-'))
+writeFileSync(join(root, 'package.json'), JSON.stringify({ name: 'fake-dsh' }))
+const scope = join(root, 'node_modules', '@deepseek-ai')
+for (const [name, body] of [
+  ['schemastery', `
+const any = new Proxy(function () {}, {
+  get(_t, key) { return key === 'default' ? (v) => any : any },
+  apply() { return any },
+})
+const z = { object: () => any, boolean: () => any, string: () => any, number: () => any }
+module.exports = z
+module.exports.default = z
+`],
+  ['dsh-llm', 'module.exports = { createUserMessage: (input) => ({ id: "m1", ...input }) }\n'],
+  ['cosmokit', `
+module.exports = {
+  isVolatile: (value) => value !== null && typeof value === 'object' && typeof value.get === 'function',
+}
+`],
+]) {
+  mkdirSync(join(scope, name), { recursive: true })
+  writeFileSync(join(scope, name, 'package.json'), JSON.stringify({ name: `@deepseek-ai/${name}`, main: 'index.js' }))
+  writeFileSync(join(scope, name, 'index.js'), body)
+}
+process.env.DSH_INSTALL_DIR = root
+const mod = await import(pathToFileURL(join(process.cwd(), 'index.js')).href)
+
+const ANCHOR = '把 dashboard 的 12 个指标全部接上真实数据源'
+/** A clause of the anchor a well-behaved verifier quotes back. */
+const HIT = '12 个指标全部接上真实数据源'
+const GOAL = 'goal-1'
+
+/** One goal as the Host hands it to a `goal/changed` listener. */
+const goalOf = (patch = {}) => ({
+  id: GOAL,
+  revision: 3,
+  objective: ANCHOR,
+  phase: 'active',
+  activation: 'armed',
+  maxGoalRounds: 8,
+  roundsStarted: 0,
+  ...patch,
+})
+
+/** A goal round opening message, the way the driver writes it. */
+const goalMessage = (round, revision, turn, objective) => ({
+  seq: 10 + turn,
+  type: 'user/message',
+  data: { turn, source: { kind: 'goal', goalId: GOAL, round, revision }, content: [{ type: 'text', text: objective }] },
+})
+
+/** A goal mutation, the way the goal service writes it. */
+const goalChange = (operation, objective, patch = {}) => ({
+  seq: 40,
+  type: 'goal/change',
+  data: { kind: 'goal/change', operation, goal: goalOf({ objective, ...patch }) },
+})
+
+const ended = (turn, kind = 'completed') => ({ seq: 50, type: 'turn/end', data: { turn, reason: { kind } } })
+
+/** Fold a list of events, the way the Host casts a projection. */
+const foldAll = (events) => events.reduce((state, event) => foldRounds(state, event), emptyRounds())
+
+// ---- the fold -------------------------------------------------------------
+
+test('a round is folded from the message that opens it, and closed by its turn', () => {
+  const state = foldAll([
+    { seq: 1, type: 'goal/change', data: { kind: 'goal/change', operation: 'create', goal: goalOf({ revision: 1 }) } },
+    { seq: 2, type: 'turn/start', data: { turn: 1 } },
+    goalMessage(1, 1, 1, ANCHOR),
+    ended(1),
+  ])
+  assert.equal(state.goalId, GOAL)
+  assert.equal(state.roundsStarted, 1)
+  assert.equal(state.turn, 1)
+  assert.deepEqual(state.rounds.map((round) => [round.round, round.turn, round.ended]), [[1, 1, 'completed']])
+  // The plugin writes the budget into a fresh goal before round one starts, so
+  // revision 2 is exactly what round one runs on. That edit is no re-aim: the
+  // round folds into the same record it would have made without it.
+  const synced = foldAll([
+    { seq: 1, type: 'goal/change', data: { kind: 'goal/change', operation: 'create', goal: goalOf({ revision: 1 }) } },
+    { seq: 1.5, type: 'goal/change', data: { kind: 'goal/change', operation: 'edit', goal: goalOf({ revision: 2 }) } },
+    goalMessage(1, 2, 1, ANCHOR),
+  ])
+  assert.deepEqual(synced.rounds, [{ goalId: GOAL, round: 1, turn: 1, ended: '', objective: ANCHOR, verdict: undefined }])
+  // Round two is folded from its own message, after round one.
+  const later = foldAll([goalMessage(1, 1, 1, ANCHOR), goalMessage(2, 1, 2, ANCHOR)])
+  assert.deepEqual(later.rounds.map((round) => [round.round, round.turn]), [[1, 1], [2, 2]])
+  // A turn that ends with no round open changes nothing — not even its identity.
+  const untouched = emptyRounds()
+  assert.equal(foldRounds(untouched, ended(9)), untouched)
+  assert.deepEqual(roundsView(untouched), { goalId: '', roundsStarted: 0, rounds: [] })
+  assert.equal(newestRound(state).round, 1)
+  assert.equal(roundOfTurn(state, 1).ended, 'completed')
+  assert.equal(roundOfTurn(state, 7), undefined)
+})
+
+test('landed belongs to the round whose own audit rewrote the objective', () => {
+  const objective = composeObjective({ anchor: ANCHOR, focus: '先接上 3 个核心指标' }, 2000)
+  const next = composeObjective({ anchor: ANCHOR, focus: '接上剩下 9 个指标' }, 2000)
+  const state = foldAll([
+    goalChange('create', ANCHOR),
+    goalMessage(1, 1, 1, ANCHOR),
+    ended(1),
+  ])
+  // The audit of round 1 rewrites the objective: round 1 landed, and the fold
+  // pairs the verdict with the round that was waiting for one.
+  const audited = foldRounds(state, goalChange('edit', next))
+  const rows = roundsView(audited)
+  assert.equal(rows.rounds[0].landed, true)
+  assert.deepEqual(rows.rounds[0].verdict, { kind: 'failed', anchorHits: [], reason: '', route: '' })
+  // A pause, a resume and a close leave the objective alone, so none of them
+  // can be read as a verdict.
+  const paused = foldRounds(foldRounds(audited, goalChange('pause', next)), goalChange('resume', next))
+  assert.equal(roundsView(paused).rounds[0].landed, true)
+  assert.equal(paused.rounds[0].verdict.kind, 'failed')
+  // A close writes no objective; the pass is still the round's verdict.
+  const passed = foldRounds(foldRounds(state, goalChange('complete', ANCHOR)), goalChange('complete', ANCHOR))
+  assert.deepEqual(roundsView(passed).rounds[0].verdict, { kind: 'passed', anchorHits: [], reason: '', route: '' })
+  // An edit that changes nothing is not a verdict either.
+  assert.equal(roundsView(foldRounds(state, goalChange('edit', ANCHOR))).rounds[0].verdict, undefined)
+  // The view never carries the objective itself: only numbers and what was said.
+  assert.deepEqual(Object.keys(rows.rounds[0]).sort(), ['ended', 'landed', 'round', 'turn', 'verdict'])
+})
+
+test('a stopped round never inherits the landing of the round after it', () => {
+  // The sequence from the real session this was written against: r2 is stopped
+  // by hand, r3 opens on the same objective, r3's audit rewrites it.
+  const B = composeObjective({ anchor: ANCHOR, focus: 'v2' }, 2000)
+  const C = composeObjective({ anchor: ANCHOR, carried: ['x'], focus: 'v3' }, 2000)
+  let state = foldAll([
+    goalChange('create', ANCHOR),
+    goalMessage(1, 1, 1, ANCHOR),
+    ended(1),
+    goalChange('edit', B),
+    goalMessage(2, 2, 2, B),
+    ended(2, 'aborted'),
+  ])
+  // The park that follows a stopped round carries the ledger, not a verdict.
+  state = foldRounds(state, goalChange('edit', composeObjective({ anchor: ANCHOR, carried: ['x'], focus: PARK.stopped + '上面这些就是要接着做的）' }, 2000)))
+  state = foldRounds(state, goalChange('pause', state.objective))
+  state = foldRounds(state, goalChange('resume', state.objective))
+  state = foldRounds(state, goalMessage(3, 3, 3, B))
+  state = foldRounds(state, ended(3))
+  state = foldRounds(state, goalChange('edit', C))
+  const rows = roundsView(state)
+  assert.deepEqual(rows.rounds.map((round) => [round.round, round.ended, round.landed]), [
+    [1, 'completed', true],
+    [2, 'aborted', false],
+    [3, 'completed', true],
+  ])
+  // Round 2 was never audited, so the raise in round 3 cannot be attributed to it.
+  assert.equal(rows.rounds[1].verdict, undefined)
+  assert.equal(rows.rounds[2].verdict.kind, 'failed')
+})
+
+test('a parked objective reads back as a stop, and as the error it was', () => {
+  const stalled = composeObjective({ anchor: ANCHOR, carried: ['x'], focus: 'v9', notice: `${PARK.stalled}账本已连续 3 轮无变化）` }, 2000)
+  let state = foldAll([goalChange('create', ANCHOR), goalMessage(1, 1, 1, ANCHOR), ended(1), goalChange('edit', stalled)])
+  assert.deepEqual(roundsView(state).rounds[0].verdict, { kind: 'stopped', anchorHits: [], reason: '', route: '' })
+  const broken = composeObjective({ anchor: ANCHOR, focus: PARK.error, notice: `${PARK.verifier}，目标发生错误）` }, 2000)
+  state = foldAll([goalChange('create', ANCHOR), goalMessage(1, 1, 1, ANCHOR), ended(1), goalChange('edit', broken)])
+  assert.deepEqual(roundsView(state).rounds[0].verdict, { kind: 'broken', anchorHits: [], reason: '', route: '' })
+  // The anchor clauses, the route and the reason travel in the objective's own
+  // verdict segment.
+  const withReason = composeObjective({
+    anchor: ANCHOR,
+    focus: 'v2',
+    verdict: { kind: 'failed', anchorHits: [HIT], reason: '证据只有自述，没有产物路径', route: 'deepseek/deepseek-chat' },
+  }, 2000)
+  state = foldAll([goalChange('create', ANCHOR), goalMessage(1, 1, 1, ANCHOR), ended(1), goalChange('edit', withReason)])
+  assert.deepEqual(roundsView(state).rounds[0].verdict, {
+    kind: 'failed',
+    anchorHits: [HIT],
+    reason: '证据只有自述，没有产物路径',
+    route: 'deepseek/deepseek-chat',
+  })
+})
+
+test('a cleared goal leaves no rows, and a new goal starts its own', () => {
+  const state = foldAll([
+    goalChange('create', ANCHOR),
+    goalMessage(1, 1, 1, ANCHOR),
+    ended(1),
+    { seq: 60, type: 'goal/change', data: { kind: 'goal/change', operation: 'clear', cleared: { id: GOAL, revision: 4 } } },
+  ])
+  assert.deepEqual(state.rounds, [])
+  assert.equal(state.goalId, '')
+  assert.equal(state.objective, '')
+  assert.equal(state.roundsStarted, 0)
+  // Only the goal that is live has rows: an old goal's rounds are not carried
+  // into the next goal's numbering.
+  const replaced = foldAll([
+    goalChange('create', ANCHOR),
+    goalMessage(1, 1, 1, ANCHOR),
+    ended(1),
+    goalChange('create', '另一个目标', { id: 'goal-2', revision: 1 }),
+  ])
+  assert.equal(replaced.goalId, 'goal-2')
+  assert.deepEqual(replaced.rounds, [])
+  assert.deepEqual(roundsView(replaced), { goalId: 'goal-2', roundsStarted: 0, rounds: [] })
+})
+
+test('an event that says nothing about a round returns the very state it was given', () => {
+  const state = foldAll([goalChange('create', ANCHOR), goalMessage(1, 1, 1, ANCHOR)])
+  // The Host's projection cache decides "nothing moved" on object identity, so
+  // an unrelated event has to hand the same object back.
+  for (const event of [
+    { seq: 1, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'hi' }] } } },
+    { seq: 2, type: 'tool/call', data: { name: 'read' } },
+    { seq: 3, type: 'todo/write', data: { todos: [] } },
+    { seq: 4, type: 'goal/change', data: { operation: 'edit' } },
+    { seq: 5, type: 'turn/end', data: { turn: 99 } },
+    { seq: 6, type: 'goal/change', data: { kind: 'goal/change', operation: 'edit', goal: { id: GOAL, objective: ANCHOR } } },
+  ]) {
+    assert.equal(foldRounds(state, event), state, `${event.type} must not copy the state`)
+  }
+  assert.equal(foldRounds(state, undefined), state)
+  // A session without a goal has no round to time: a turn starting there is not
+  // a change, and must not make the Host push a view to the browser.
+  const blank = emptyRounds()
+  assert.equal(foldRounds(blank, { seq: 7, type: 'turn/start', data: { turn: 42 } }), blank)
+  // A turn that ended without a reason says nothing about how its round went.
+  assert.equal(foldRounds(state, { seq: 8, type: 'turn/end', data: { turn: 1 } }), state)
+  // Once a goal exists, the turn is timed again.
+  assert.equal(foldRounds(state, { seq: 9, type: 'turn/start', data: { turn: 2 } }).turn, 2)
+})
+
+test('the view is one object until the fold moves, and passes through its schema', () => {
+  const state = foldAll([goalChange('create', ANCHOR), goalMessage(1, 1, 1, ANCHOR)])
+  assert.equal(cachedRoundsView(state), cachedRoundsView(state))
+  const moved = foldRounds(state, ended(1))
+  assert.notEqual(cachedRoundsView(moved), cachedRoundsView(state))
+  // `wire.viewSchema` runs on every snapshot read and must never throw, and a
+  // value it already produced must come back untouched.
+  const view = cachedRoundsView(moved)
+  assert.equal(roundsViewSchema.parse(view), view)
+  assert.deepEqual(roundsViewSchema.parse(null), { goalId: '', roundsStarted: 0, rounds: [] })
+  assert.deepEqual(roundsViewSchema.parse({ goalId: 1, rounds: 'x' }), { goalId: '', roundsStarted: 0, rounds: [] })
+  // The state schema restores a checkpoint row; it must never throw, because a
+  // throw there fails the whole session restore.
+  assert.deepEqual(roundsStateSchema.parse(null), emptyRounds())
+  assert.deepEqual(roundsStateSchema.parse({ rounds: [{ round: 'x' }] }), emptyRounds())
+  const restored = roundsStateSchema.parse({ ...moved, junk: true })
+  assert.equal(restored.rounds.length, 1)
+  assert.equal(restored.rounds[0].ended, 'completed')
+  assert.equal('junk' in restored, false)
+  // A checkpoint row written before 2.24 carries a verdict with no anchor
+  // clauses; restoring must add them, or the view built from it fails its own
+  // shape check and every row disappears.
+  const audited = foldRounds(foldAll([goalChange('create', ANCHOR), goalMessage(1, 1, 1, ANCHOR), ended(1)]),
+    goalChange('edit', composeObjective({ anchor: ANCHOR, focus: 'v2', verdict: { kind: 'failed', anchorHits: [HIT], reason: 'r', route: 'a/b' } }, 2000)))
+  const old = JSON.parse(JSON.stringify(audited))
+  delete old.rounds[0].verdict.anchorHits
+  const back = roundsStateSchema.parse(old)
+  assert.deepEqual(back.rounds[0].verdict.anchorHits, [])
+  const built = roundsView(back)
+  assert.equal(roundsViewSchema.parse(built), built)
+  assert.deepEqual(roundsView(audited).rounds[0].verdict.anchorHits, [HIT])
+  // A persisted list that is not a list of strings is read as none.
+  const odd = JSON.parse(JSON.stringify(audited))
+  odd.rounds[0].verdict.anchorHits = [HIT, 3, null]
+  assert.deepEqual(roundsStateSchema.parse(odd).rounds[0].verdict.anchorHits, [HIT])
+  const noList = JSON.parse(JSON.stringify(audited))
+  noList.rounds[0].verdict.anchorHits = HIT
+  assert.deepEqual(roundsStateSchema.parse(noList).rounds[0].verdict.anchorHits, [])
+  // A view a client built before 2.24 (no anchorHits on the verdict) is still
+  // a view: the client reads the missing field as "none".
+  const earlier = JSON.parse(JSON.stringify(roundsView(audited)))
+  delete earlier.rounds[0].verdict.anchorHits
+  assert.equal(roundsViewSchema.parse(earlier), earlier)
+  const bad = JSON.parse(JSON.stringify(roundsView(audited)))
+  bad.rounds[0].verdict.anchorHits = [HIT, 3]
+  assert.deepEqual(roundsViewSchema.parse(bad), { goalId: '', roundsStarted: 0, rounds: [] })
+})
+
+test('the sanitised transcript folds to the four rounds the screen showed', () => {
+  const events = readFileSync(join(process.cwd(), 'tests/fixtures/stream-park-resume.jsonl'), 'utf8')
+    .split('\n').filter(Boolean).map((line) => JSON.parse(line)).map((row) => row.event ?? row)
+  const rows = roundsView(foldAll(events))
+  assert.deepEqual(rows.rounds.map((round) => [round.round, round.turn, round.ended, round.landed]), [
+    [1, 1, 'completed', true],
+    [2, 2, 'aborted', false],
+    [3, 3, 'completed', true],
+    [4, 4, 'aborted', false],
+  ])
+  // The one round that was audited twice is the only one that ever got a verdict,
+  // and it is the first round's — a stopped round never inherits a later one.
+  assert.deepEqual(rows.rounds.map((round) => round.verdict?.kind ?? '—'), ['failed', '—', 'failed', '—'])
+})
+
+// ---- the two corrections to a goal the plugin does not own -----------------
+
+/** A fake Host: one agent, one goal, one verifier answer. */
+function harness({ goal = goalOf(), events = [], projection, reply, config = {} } = {}) {
+  const calls = []
+  const listeners = {}
+  const state = { goal, inputs: [] }
+  const session = { id: 's1', snapshotEvents: () => state.events ?? events }
+  const agent = { session, status: 'idle' }
+  let definition
+  const ctx = {
+    logger: { warn: () => {} },
+    inject(_names, cb) { cb({ agentDefaultModel: undefined, effect() {} }) },
+    effect(fn) { const dispose = fn(); return () => { if (typeof dispose === 'function') dispose() } },
+    on(type, fn) { (listeners[type] ??= []).push(fn); return () => {} },
+    systemPrompt: { section() { return () => {} } },
+    tools: { guard() { return () => {} } },
+    sessions: { flush: async () => {} },
+    agents: { get: (id) => (id === 's1' ? agent : undefined), list: () => [] },
+    goals: {
+      get: () => state.goal,
+      edit(_agent, ref, request) {
+        calls.push(['edit', request])
+        state.goal = { ...state.goal, revision: ref.revision + 1, ...request }
+      },
+      disarm() { calls.push(['disarm']) },
+      resume() { calls.push(['resume']) },
+      pause() { calls.push(['pause']); state.goal = { ...state.goal, phase: 'paused' } },
+      complete() { calls.push(['complete']); state.goal = { ...state.goal, phase: 'complete' } },
+      block() { calls.push(['block']) },
+    },
+    llm: {
+      async prepareCall() {
+        return {
+          config: {},
+          stream: async function* (request) {
+            state.inputs.push(request?.messages?.[0]?.content?.[0]?.text ?? '')
+            yield { type: 'text-delta', text: reply ?? `{"passed":true,"reason":"ok","anchorHits":["${HIT}"],"left":[],"nextFocus":"","acceptance":[],"missing":[]}` }
+          },
+        }
+      },
+    },
+  }
+  if (projection !== undefined) {
+    ctx.sessionProjections = {
+      register(def) {
+        definition = def
+        const handle = { stateOf: () => projection }
+        return Object.assign(() => {}, { then: (ok) => { ok(handle); return Promise.resolve() } })
+      },
+    }
+  }
+  mod.apply(ctx, { provider: 'fake', model: 'fake', ...config })
+  return { calls, listeners, state, session, definition: () => definition }
+}
+
+/** Emit one event at the plugin, then let the async tail run. */
+async function emitAll(h, type, payload) {
+  for (const fn of h.listeners[type] ?? []) {
+    if (type === 'session/event') fn(h.session, payload)
+    else fn(payload)
+  }
+  await new Promise((resolve) => setTimeout(resolve, 30))
+}
+
+test('a resumed goal is normalized to the focus it still had, and the anchor survives', async () => {
+  const parked = composeObjective({
+    anchor: ANCHOR,
+    carried: ['把 churn 的口径定下来', '补上导出按钮'],
+    focus: PARK.error,
+    acceptance: ['12 个指标都有真实数据'],
+    notice: `${PARK.verifier}，目标发生错误；恢复后重审这一轮）`,
+    verdict: { kind: 'broken', reason: '路由不可达', route: 'dead/x' },
+  }, 2000)
+  const h = harness({ goal: goalOf({ objective: parked }) })
+  await emitAll(h, 'goal/changed', { agent: { session: h.session }, change: { operation: 'resume', goal: { ...h.state.goal, revision: 4 } } })
+  const edit = h.calls.find(([name]) => name === 'edit')
+  assert.ok(edit, 'the resume is rewritten before the next round can run on the notice')
+  const written = edit[1].objective
+  // The notice is gone, the anchor and the ledger are not, and the ledger is
+  // now the focus — closing it is exactly the work that remains.
+  assert.ok(!written.includes(PARK.verifier), written)
+  assert.ok(written.includes(ANCHOR))
+  assert.ok(written.includes('把 churn 的口径定下来'))
+  assert.ok(written.includes('补上导出按钮'))
+  assert.ok(written.includes('12 个指标都有真实数据'))
+  assert.ok(written.includes('逐条销账'), written)
+  // The verdict of the round that already showed it is not carried forward.
+  assert.ok(!written.includes(MARK.verdict), written)
+  assert.equal(parseObjective(written).focus.startsWith('逐条销账'), true)
+})
+
+test('a stall keeps its real focus, and a goal the person re-aimed is left alone', async () => {
+  const stalled = composeObjective({
+    anchor: ANCHOR,
+    carried: ['a'],
+    focus: '接上剩下的指标',
+    notice: `${PARK.stalled}账本已连续 3 轮无变化，需人决定方向）`,
+  }, 2000)
+  const stalledRun = harness({ goal: goalOf({ objective: stalled }) })
+  await emitAll(stalledRun, 'goal/changed', { agent: { session: stalledRun.session }, change: { operation: 'resume', goal: stalledRun.state.goal } })
+  const written = stalledRun.calls.find(([name]) => name === 'edit')[1].objective
+  assert.equal(parseObjective(written).focus, '接上剩下的指标')
+  assert.ok(!written.includes(PARK.stalled))
+
+  // Their own words: no marker, so nothing to correct.
+  const byHand = harness({ goal: goalOf({ objective: '把首页改成深色，别动其它页面' }) })
+  await emitAll(byHand, 'goal/changed', { agent: { session: byHand.session }, change: { operation: 'resume', goal: byHand.state.goal } })
+  assert.deepEqual(byHand.calls.filter(([name]) => name === 'edit'), [])
+  // An edit is not a resume: a verdict's own write-back is never re-written.
+  const editing = harness({ goal: goalOf({ objective: parkedText() }) })
+  await emitAll(editing, 'goal/changed', { agent: { session: editing.session }, change: { operation: 'edit', goal: editing.state.goal } })
+  assert.deepEqual(editing.calls.filter(([name]) => name === 'edit'), [])
+})
+
+/** A parked objective, for the "an edit is not a resume" case above. */
+function parkedText() {
+  return composeObjective({ anchor: ANCHOR, focus: PARK.error, notice: `${PARK.verifier}，目标发生错误）` }, 2000)
+}
+
+test('a new goal carries the configured round budget, so Round: n/M and the objective agree', async () => {
+  const h = harness({ goal: goalOf({ maxGoalRounds: 256, revision: 1 }) })
+  await emitAll(h, 'goal/changed', { agent: { session: h.session }, change: { operation: 'create', goal: h.state.goal } })
+  assert.deepEqual(h.calls.filter(([name]) => name === 'edit'), [['edit', { maxGoalRounds: 8 }]])
+  // Already the configured budget: nothing to write, nothing to bump.
+  const same = harness({ goal: goalOf({ maxGoalRounds: 8, revision: 1 }) })
+  await emitAll(same, 'goal/changed', { agent: { session: same.session }, change: { operation: 'create', goal: same.state.goal } })
+  assert.deepEqual(same.calls.filter(([name]) => name === 'edit'), [])
+  // A clear says nothing about a budget.
+  const cleared = harness({ goal: { ...goalOf(), phase: 'complete' } })
+  await emitAll(cleared, 'goal/changed', { agent: { session: cleared.session }, change: { operation: 'clear', cleared: { id: GOAL, revision: 9 } } })
+  assert.deepEqual(cleared.calls.filter(([name]) => name === 'edit'), [])
+})
+
+/** A projection that says `turn` closed `round` cleanly, nothing else known. */
+function projectionOf(round, turn, objective) {
+  return {
+    goalId: GOAL,
+    objective,
+    roundsStarted: round,
+    turn,
+    rounds: [{ goalId: GOAL, round, turn, ended: 'completed', objective, verdict: undefined }],
+  }
+}
+
+const FAILING = '{"passed":false,"reason":"还有指标没接","anchorHits":["12 个指标全部接上真实数据源"],"left":["补上导出按钮"],"nextFocus":"接上导出按钮","acceptance":[],"missing":[]}'
+const NO_FOCUS = '{"passed":false,"reason":"没有值得再做的","anchorHits":["12 个指标全部接上真实数据源"],"left":[],"nextFocus":"","acceptance":[],"missing":[]}'
+const parkedBudget = () => composeObjective({
+  anchor: ANCHOR,
+  carried: ['补上导出按钮'],
+  focus: '接上导出按钮',
+  notice: `${PARK.budget}已用满 8 轮，停在这里等人接手）`,
+}, 2000)
+
+test('a goal parked at its ceiling keeps one round of room, so play is never refused', async () => {
+  // The Host refuses `resume` while roundsStarted >= maxGoalRounds — live and
+  // again in replay — and has no control to raise the ceiling. A goal parked
+  // at 8 of 8 without room could never be played again.
+  const objective = composeObjective({ anchor: ANCHOR, focus: '先接上 3 个核心指标' }, 2000)
+  const spent = harness({
+    goal: goalOf({ objective, revision: 2, roundsStarted: 8, maxGoalRounds: 8 }),
+    events: [],
+    projection: projectionOf(8, 1, objective),
+    reply: FAILING,
+  })
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  await emitAll(spent, 'session/event', { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+  assert.deepEqual(spent.calls.map(([name]) => name), ['disarm', 'edit', 'pause'])
+  const patch = spent.calls[1][1]
+  assert.equal(patch.maxGoalRounds, 9)
+  assert.ok(patch.objective.includes(PARK.budget), patch.objective)
+  // The room itself is not a budget: the next audit still judges against the
+  // goal's ceiling, so a play without a raise runs round 9 of 9 and parks again.
+  assert.equal(spent.state.goal.maxGoalRounds, 9)
+  // Parked before the ceiling — nothing left worth doing — no room is added.
+  const early = harness({
+    goal: goalOf({ objective, revision: 2, roundsStarted: 3 }),
+    events: [],
+    projection: projectionOf(3, 1, objective),
+    reply: NO_FOCUS,
+  })
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  await emitAll(early, 'session/event', { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+  assert.equal(early.calls[1][1].maxGoalRounds, undefined)
+  assert.equal(Object.keys(early.calls[1][1]).join(), 'objective')
+})
+
+test('a budget raised while parked is written on resume, in the same edit as the normalization', async () => {
+  const parked = parkedBudget()
+  // Ceiling 9 is the room the park left; 12 is what the person raised it to.
+  const raised = harness({ goal: goalOf({ objective: parked, maxGoalRounds: 9, roundsStarted: 8, revision: 4 }), config: { maxRounds: 12 } })
+  await emitAll(raised, 'goal/changed', { agent: { session: raised.session }, change: { operation: 'resume', goal: raised.state.goal } })
+  const edits = raised.calls.filter(([name]) => name === 'edit')
+  assert.equal(edits.length, 1, 'one correction, one revision')
+  assert.equal(edits[0][1].maxGoalRounds, 12)
+  assert.equal(parseObjective(edits[0][1].objective).focus, '接上导出按钮')
+  assert.ok(!edits[0][1].objective.includes(PARK.budget))
+  // Nothing raised: the room stays, so play is admitted and runs one more round.
+  const asIs = harness({ goal: goalOf({ objective: parked, maxGoalRounds: 9, roundsStarted: 8, revision: 4 }) })
+  await emitAll(asIs, 'goal/changed', { agent: { session: asIs.session }, change: { operation: 'resume', goal: asIs.state.goal } })
+  const edit = asIs.calls.find(([name]) => name === 'edit')
+  assert.equal(edit[1].maxGoalRounds, undefined)
+  assert.equal(parseObjective(edit[1].objective).focus, '接上导出按钮')
+  // Lowered below the spend: the ceiling cannot follow without refusing the
+  // resume, so nothing is written for it. Their own words need no normalising.
+  const lowered = harness({ goal: goalOf({ objective: '随手写的目标', maxGoalRounds: 9, roundsStarted: 8, revision: 4 }), config: { maxRounds: 6 } })
+  await emitAll(lowered, 'goal/changed', { agent: { session: lowered.session }, change: { operation: 'resume', goal: lowered.state.goal } })
+  assert.deepEqual(lowered.calls.filter(([name]) => name === 'edit'), [])
+})
+
+test('a budget raised while the goal runs takes effect at the next audit, before the verifier is told', async () => {
+  const objective = composeObjective({ anchor: ANCHOR, focus: '先接上 3 个核心指标' }, 2000)
+  // Round 8 of 8 would park on budget; the person raised it to 10 in between.
+  const h = harness({
+    goal: goalOf({ objective, revision: 2, roundsStarted: 8, maxGoalRounds: 8 }),
+    events: [],
+    projection: projectionOf(8, 9, objective),
+    config: { maxRounds: 10 },
+    reply: FAILING,
+  })
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  await emitAll(h, 'session/event', { type: 'turn/end', data: { turn: 9, reason: { kind: 'completed' } } })
+  const edits = h.calls.filter(([name]) => name === 'edit')
+  assert.deepEqual(edits[0], ['edit', { maxGoalRounds: 10 }], 'the ceiling follows the budget before anything else is written')
+  assert.ok(h.state.inputs[0].includes('第 8 / 10 轮'), h.state.inputs[0])
+  // The round iterates instead of parking, and its own budget note is the new one.
+  assert.equal(h.calls.some(([name]) => name === 'pause'), false)
+  assert.ok(edits[1][1].objective.includes('第 9 / 10 轮'), edits[1][1].objective)
+  assert.equal(h.state.goal.maxGoalRounds, 10)
+})
+
+test('the round projection is registered with the Host, and a broken one does not stop the plugin', () => {
+  const h = harness({ projection: emptyRounds() })
+  const definition = h.definition()
+  assert.equal(definition.key, 'goal-iteration')
+  assert.equal(definition.stateVersion, 1)
+  assert.equal(definition.wire.summary, false, 'a session row must not pay for the conversation row')
+  assert.equal(typeof definition.apply, 'function')
+  assert.equal(typeof definition.wire.view, 'function')
+  assert.deepEqual(definition.init(), emptyRounds())
+  assert.equal(definition.stateSchema, roundsStateSchema)
+  // A Host without the service still loads: the row falls back to the log.
+  assert.doesNotThrow(() => harness({}))
+})
+
+test('an audit reads the round it is judging from the projection', async () => {
+  const objective = composeObjective({ anchor: ANCHOR, focus: '先接上 3 个核心指标' }, 2000)
+  const projection = {
+    goalId: GOAL,
+    objective,
+    roundsStarted: 1,
+    turn: 9,
+    rounds: [{ goalId: GOAL, round: 1, turn: 9, ended: 'completed', objective, verdict: undefined }],
+  }
+  // No session log at all: only the fold knows turn 9 was a goal round.
+  const h = harness({ goal: goalOf({ objective, revision: 2 }), events: [], projection })
+  // `register` hands its handle back in a microtask, exactly as the Host does;
+  // an audit that fires before that answers from the log instead.
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  await emitAll(h, 'session/event', { type: 'turn/end', data: { turn: 9, reason: { kind: 'completed' } } })
+  assert.equal(h.state.inputs.length, 1, 'the round was audited')
+  assert.ok(h.state.inputs[0].includes('先接上 3 个核心指标'))
+  assert.deepEqual(h.calls.filter(([name]) => name === 'complete'), [['complete']])
+  // Without the projection the same turn is not a goal round at all, and the
+  // plugin says nothing rather than auditing a turn it cannot place.
+  const blind = harness({ goal: goalOf({ objective, revision: 2 }), events: [] })
+  await emitAll(blind, 'session/event', { type: 'turn/end', data: { turn: 9, reason: { kind: 'completed' } } })
+  assert.deepEqual(blind.state.inputs, [])
+})
+
+test('a written verdict is read back as the same verdict', () => {
+  const cases = [
+    { kind: 'passed', anchorHits: [], reason: '锚点三项都有产物', route: 'p/m' },
+    { kind: 'failed', anchorHits: [], reason: '', route: '' },
+    { kind: 'stopped', anchorHits: [HIT, '真实数据源'], reason: '需要人决定方向', route: 'x/y' },
+    { kind: 'broken', anchorHits: [], reason: '路由不可达: ECONNRESET', route: '' },
+  ]
+  for (const verdict of cases) {
+    assert.deepEqual(parseObjective(composeObjective({ anchor: ANCHOR, focus: 'f', verdict }, 2000)).verdict, verdict)
+  }
+  // A verdict is four lines at most, anchor clauses between the kind and the
+  // reason, and the cap still holds with all four present.
+  const four = composeVerdict({ kind: 'failed', anchorHits: [HIT], reason: '证据只有自述', route: 'a/b' })
+  assert.deepEqual(four.split('\n'), ['未通过', `对应锚点：${HIT}`, '证据只有自述', '[路由] a/b'])
+  const long = composeVerdict({ kind: 'failed', anchorHits: [HIT], reason: '证'.repeat(400), route: 'a/b' })
+  assert.ok(long.length <= 200, long.length)
+  assert.ok(long.endsWith('[路由] a/b'), 'the route survives the shortening')
+  assert.ok(long.includes(`对应锚点：${HIT}`), 'and so do the anchor clauses')
+  assert.equal(parseVerdict(long).reason.endsWith('…'), true, 'the reason is what gives way')
+  // Many clauses are joined on one line and the line is capped.
+  const many = composeVerdict({ kind: 'failed', anchorHits: ['把 dashboard'.repeat(12), HIT], reason: 'r', route: '' })
+  assert.ok(many.split('\n')[1].length <= 80 + 6, many.split('\n')[1])
+  assert.ok(many.split('\n')[1].endsWith('…'))
+  // Empty and repeated quotes are not written.
+  assert.equal(composeVerdict({ kind: 'failed', anchorHits: ['', '  ', 3], reason: 'r', route: '' }).includes('对应锚点'), false)
+  // A section that is not a verdict is not guessed at.
+  assert.equal(parseObjective(`${MARK.anchor} a\n${MARK.verdict}\n随便写的`).verdict, undefined)
+})
+
+test('an anchor quote counts only when it is the anchor\'s own words', () => {
+  const anchor = '把 dashboard 的 12 个指标全部接上\n真实数据源，并 写出处注释'
+  // Whitespace differences on either side do not make it a paraphrase.
+  assert.deepEqual(quoteAnchor(['12 个指标全部接上真实数据源'], anchor), ['12 个指标全部接上真实数据源'])
+  assert.deepEqual(quoteAnchor(['12 个指标全部接上 真实数据源'], anchor), ['12 个指标全部接上 真实数据源'])
+  // Anything else is dropped, silently: a number that is not there, a claim
+  // about a clause nobody wrote, a non-string, an empty string, a repeat.
+  assert.deepEqual(
+    quoteAnchor(['11 个指标', '接上真实数据源', 7, '', '  ', '真实数据源', '真实数据源'], anchor),
+    ['接上真实数据源', '真实数据源'],
+  )
+  // A short quote that happens to be inside a longer one is still a quote.
+  assert.deepEqual(quoteAnchor(['数据源'], anchor), ['数据源'])
+  // No anchor, no quotes; no hits, no quotes.
+  assert.deepEqual(quoteAnchor(['真实数据源'], ''), [])
+  assert.deepEqual(quoteAnchor(['真实数据源'], undefined), [])
+  assert.deepEqual(quoteAnchor('真实数据源', anchor), [])
+  assert.deepEqual(quoteAnchor(undefined, anchor), [])
+})
+
+test('a resume keeps a five-part objective five-part', () => {
+  const objective = composeObjective({
+    anchor: ANCHOR,
+    carried: ['a', 'b'],
+    focus: PARK.error,
+    acceptance: ['ok'],
+    notice: `${PARK.verifier}，目标发生错误）`,
+    verdict: { kind: 'broken', reason: 'x', route: 'y/z' },
+  }, 2000)
+  const unparks = unparkObjective(objective, 2000)
+  assert.equal(unparks.changed, true)
+  assert.equal(unparks.kind, 'error')
+  const parsed = parseObjective(unparks.text)
+  assert.equal(parsed.anchor, ANCHOR)
+  assert.deepEqual(parsed.carried, ['a', 'b'])
+  assert.deepEqual(parsed.acceptance, ['ok'])
+  assert.equal(parsed.verdict, undefined)
+  // A live objective is returned untouched: nothing to normalize.
+  assert.deepEqual(unparkObjective('随手写的目标', 2000), { changed: false, kind: '', text: '随手写的目标' })
+})

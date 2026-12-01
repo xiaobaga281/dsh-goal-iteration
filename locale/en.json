@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Goal self-iteration",
+    "description": "The user's anchor stays verbatim while every round sharpens one focus. An independent verifier audits the round's real evidence and either completes the goal or writes the next focus and continues.",
+    "detail": "docs/PLUGIN.md"
+  }
+}

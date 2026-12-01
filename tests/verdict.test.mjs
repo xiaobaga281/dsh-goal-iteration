@@ -1,0 +1,663 @@
+/**
+ * Behaviour test of the round verifier: drives `apply()` with a fake cordis
+ * context, emits `session/event` turn/end, and asserts what the plugin did to
+ * the goal. Covers every branch of `applyVerdict` plus the failure paths.
+ * Run with: `node --test tests/verdict.test.mjs`.
+ */
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+
+// Tests must not append to the real decision trail in the user's ~/.dsh.
+process.env.DSH_GOAL_ITERATION_DIAG = '0'
+
+// --- fake DSH installation so createRequire resolves our stubs --------------
+const root = mkdtempSync(join(tmpdir(), 'gi-verdict-'))
+writeFileSync(join(root, 'package.json'), JSON.stringify({ name: 'fake-dsh' }))
+const scope = join(root, 'node_modules', '@deepseek-ai')
+mkdirSync(join(scope, 'schemastery'), { recursive: true })
+mkdirSync(join(scope, 'dsh-llm'), { recursive: true })
+mkdirSync(join(scope, 'cosmokit'), { recursive: true })
+writeFileSync(join(scope, 'schemastery', 'package.json'), JSON.stringify({ name: '@deepseek-ai/schemastery', main: 'index.js' }))
+writeFileSync(join(scope, 'schemastery', 'index.js'), `
+const any = new Proxy(function () {}, {
+  get(_t, key) { return key === 'default' ? (v) => any : any },
+  apply() { return any },
+})
+const z = { object: () => any, boolean: () => any, string: () => any, number: () => any }
+module.exports = z
+module.exports.default = z
+`)
+writeFileSync(join(scope, 'dsh-llm', 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh-llm', main: 'index.js' }))
+writeFileSync(join(scope, 'dsh-llm', 'index.js'), `
+module.exports = { createUserMessage: (input) => ({ id: 'm1', ...input }) }
+`)
+writeFileSync(join(scope, 'cosmokit', 'package.json'), JSON.stringify({ name: '@deepseek-ai/cosmokit', main: 'index.js' }))
+// Volatile fields parse into a reference holding `get()`; that is all the
+// plugin reads from them.
+writeFileSync(join(scope, 'cosmokit', 'index.js'), `
+module.exports = {
+  isVolatile: (value) => value !== null && typeof value === 'object' && typeof value.get === 'function',
+}
+`)
+
+process.env.DSH_INSTALL_DIR = root
+const mod = await import(pathToFileURL(join(process.cwd(), 'index.js')).href)
+const { composeObjective } = await import(pathToFileURL(join(process.cwd(), 'logic.js')).href)
+
+const ANCHOR = '把 dashboard 的 12 个指标全部接上真实数据源'
+/** A clause of the anchor a well-behaved verifier quotes back. */
+const HIT = '12 个指标全部接上真实数据源'
+
+/** A goal whose objective is the three-part document the plugin writes. */
+function makeGoal(overrides = {}) {
+  return {
+    id: 'goal-1',
+    revision: 2,
+    objective: composeObjective({ anchor: ANCHOR, focus: '先接上 3 个核心指标', acceptance: [] }, 2000),
+    phase: 'active',
+    activation: 'armed',
+    maxGoalRounds: 8,
+    ...overrides,
+  }
+}
+
+/** Session events for one goal round. */
+function makeEvents(turn = 1, round = 1) {
+  return [
+    {
+      seq: 0.5,
+      type: 'goal/change',
+      data: { kind: 'goal/change', operation: 'create', goal: { id: 'goal-1', revision: 1, objective: ANCHOR } },
+    },
+    { seq: 1, type: 'turn/start', data: { turn } },
+    {
+      seq: 2,
+      type: 'user/message',
+      data: { turn, source: { kind: 'goal', round }, message: { content: [{ type: 'text', text: 'go' }] } },
+    },
+    {
+      seq: 3,
+      type: 'assistant/message',
+      data: { message: { content: [{ type: 'text', text: '接上了 revenue / users / churn 三个指标' }] } },
+    },
+    { seq: 4, type: 'turn/end', data: { turn, reason: { kind: 'stop' } } },
+  ]
+}
+
+/**
+ * A fake cordis context plus a fake goal/session/agent triple.
+ * @param reply - verifier text; a function receives the request input.
+ */
+function harness({ reply, goal = makeGoal(), events = makeEvents(), config = {} } = {}) {
+  const calls = []
+  const presented = []
+  const session = { id: 's1', snapshotEvents: () => events }
+  const agent = { session, status: 'idle' }
+  const state = { goal, input: '', routes: [] }
+
+  const ctx = {
+    logger: { warn: (message) => calls.push(['warn', message]) },
+    inject(_names, cb) { cb({ agentDefaultModel: undefined, effect(fn) { fn(); return () => {} } }) },
+    effect(fn) {
+      const dispose = fn()
+      return () => { if (typeof dispose === 'function') dispose() }
+    },
+    on(type, fn) {
+      const list = presented[type] ?? (presented[type] = [])
+      list.push(fn)
+      return () => {}
+    },
+    systemPrompt: { section() { return () => {} } },
+    tools: { guard() { return () => {} } },
+    sessions: { flush: async () => {} },
+    agents: { get: (id) => (id === 's1' ? agent : undefined) },
+    goals: {
+      get() { return state.goal },
+      disarm() {
+        calls.push(['disarm'])
+        state.goal = { ...state.goal, activation: 'disarmed' }
+      },
+      edit(_agent, _ref, request) {
+        calls.push(['edit', request.objective])
+        state.goal = {
+          ...state.goal,
+          revision: state.goal.revision + 1,
+          objective: request.objective ?? state.goal.objective,
+        }
+      },
+      resume() { calls.push(['resume']) },
+      pause() {
+        calls.push(['pause'])
+        state.goal = { ...state.goal, phase: 'paused' }
+      },
+      complete() {
+        calls.push(['complete'])
+        state.goal = { ...state.goal, phase: 'complete' }
+      },
+      block(_agent, _ref, reason) {
+        calls.push(['block', reason?.code])
+        state.goal = { ...state.goal, phase: 'blocked' }
+      },
+    },
+    llm: {
+      async prepareCall(request) {
+        state.routes.push(request?.provider)
+        if (request?.provider === 'dead') throw new Error('route is gone')
+        return {
+          config: {},
+          stream: async function* (req) {
+            // A route that never answers: it only returns once its signal is
+            // aborted, which is what a real timeout looks like from here.
+            if (request?.provider === 'hang') {
+              await new Promise((resolve) => {
+                const timer = setTimeout(resolve, 5000)
+                req?.signal?.addEventListener('abort', () => { clearTimeout(timer); resolve() }, { once: true })
+              })
+              return
+            }
+            state.input = req?.messages?.[0]?.content?.[0]?.text ?? ''
+            const text = typeof reply === 'function' ? reply(state.input) : reply
+            yield { type: 'text-delta', text }
+          },
+        }
+      },
+    },
+  }
+
+  mod.apply(ctx, { provider: 'fake', model: 'fake', ...config })
+
+  return { ctx, calls, presented, state, agent, session }
+}
+
+/** Emit the turn/end that triggers verification, then let the async tail run. */
+async function runTurn(h, event = { type: 'turn/end', data: { turn: 1, reason: { kind: 'stop' } } }) {
+  for (const fn of h.presented['session/event'] ?? []) fn(h.session, event)
+  await new Promise(resolve => setTimeout(resolve, 30))
+}
+
+const verbs = calls => calls.filter(([name]) => name !== 'warn').map(([name]) => name)
+
+test('a passing verdict completes the goal and never asks for another round', async () => {
+  const h = harness({ reply: '{"anchorHits":["12 个指标全部接上真实数据源"],"passed":true,"reason":"三个指标都指到了具体产物","nextFocus":""}' })
+  await runTurn(h)
+  assert.deepEqual(verbs(h.calls), ['disarm', 'complete'])
+})
+
+test('a failing verdict with a focus rewrites the objective, keeps the anchor verbatim, and resumes', async () => {
+  const h = harness({
+    reply: JSON.stringify({
+      anchorHits: [HIT],
+      passed: false,
+      reason: '只接了 3 个，锚点要 12 个',
+      nextFocus: '把剩余 9 个指标的 SQL 落到同一个视图里',
+      acceptance: ['12 个指标都能在 dashboard 上取到数', '每个指标都有出处注释'],
+    }),
+  })
+  await runTurn(h)
+  assert.deepEqual(verbs(h.calls), ['disarm', 'edit', 'resume'])
+  const written = h.calls.find(([name]) => name === 'edit')[1]
+  assert.ok(written.includes(ANCHOR), 'anchor must survive verbatim')
+  assert.ok(written.includes('把剩余 9 个指标的 SQL 落到同一个视图里'), 'focus must be written')
+  assert.ok(written.includes('【锚点·逐字不改】') && written.includes('【本轮焦点】'))
+  assert.ok(written.includes('12 个指标都能在 dashboard 上取到数'), 'acceptance list must be written back')
+})
+
+test('a dead configured route falls back to the model this session runs on', async () => {
+  const events = [
+    ...makeEvents(),
+    { seq: 9, type: 'request/header', data: { header: { config: { provider: 'session-live', model: 'session-model' } } } },
+  ]
+  const h = harness({
+    events,
+    config: { provider: 'dead', model: 'dead' },
+    reply: '{"anchorHits":["12 个指标全部接上真实数据源"],"passed":true,"reason":"ok","nextFocus":""}',
+  })
+
+  await runTurn(h)
+
+  // One try on the broken route, then the session's own model answers. The
+  // goal finishes; a stale setting must not turn into a parked goal.
+  assert.deepEqual(h.state.routes, ['dead', 'session-live'])
+  assert.deepEqual(verbs(h.calls), ['disarm', 'complete'])
+  assert.equal(h.calls.some(([verb, text]) => verb === 'warn' && /fell back/.test(text)), true)
+  assert.equal(h.state.goal.phase, 'complete')
+})
+
+test('a route that hangs is abandoned on time, and the fallback gets its own full window', async () => {
+  const events = [
+    ...makeEvents(),
+    { seq: 9, type: 'request/header', data: { header: { config: { provider: 'session-live', model: 'session-model' } } } },
+  ]
+  const h = harness({
+    events,
+    config: { provider: 'hang', model: 'hang', verifierTimeoutMs: 1000 },
+    reply: '{"anchorHits":["12 个指标全部接上真实数据源"],"passed":true,"reason":"ok","nextFocus":""}',
+  })
+
+  await runTurn(h, { type: 'turn/end', data: { turn: 1, reason: { kind: 'stop' } } })
+  await new Promise(resolve => setTimeout(resolve, 1500))
+
+  // One attempt on the hanging route, then the session's model — which must
+  // not inherit the second already burned by the first.
+  assert.deepEqual(h.state.routes, ['hang', 'session-live'])
+  assert.deepEqual(verbs(h.calls), ['disarm', 'complete'])
+})
+
+test('an unreadable verifier reply is asked again before anything is parked', async () => {
+  let attempts = 0
+  const h = harness({
+    reply: () => {
+      attempts += 1
+      return attempts === 1 ? '抱歉，我无法判断。' : '{"anchorHits":["12 个指标全部接上真实数据源"],"passed":true,"reason":"ok","nextFocus":""}'
+    },
+  })
+  await runTurn(h)
+  // A reply with no verdict in it is not an audit that failed — the same route
+  // is asked once more before the goal is parked over it.
+  assert.equal(attempts, 2, 'the unreadable reply must be retried')
+  assert.deepEqual(verbs(h.calls), ['disarm', 'complete'])
+})
+
+test('a verifier that stays unreadable parks the goal, and the round is audited again once the person resumes', async () => {
+  let attempts = 0
+  const h = harness({
+    reply: () => {
+      attempts += 1
+      return attempts <= 2 ? '抱歉，我无法判断。' : '{"anchorHits":["12 个指标全部接上真实数据源"],"passed":true,"reason":"ok","nextFocus":""}'
+    },
+  })
+  await runTurn(h)
+  assert.deepEqual(verbs(h.calls), ['disarm', 'edit', 'pause'])
+
+  // The person presses play: the goal is active and armed again.
+  h.state.goal = { ...h.state.goal, phase: 'active', activation: 'armed' }
+  h.calls.length = 0
+  await runTurn(h)
+  assert.equal(attempts, 3, 'the same turn must be audited again, not skipped as already seen')
+  assert.deepEqual(verbs(h.calls), ['disarm', 'complete'])
+})
+
+test('a verdict that quotes no clause of the anchor is asked again, told what is missing, and only then parks', async () => {
+  let attempts = 0
+  const inputs = []
+  const h = harness({
+    reply: (input) => {
+      attempts += 1
+      inputs.push(input)
+      // Readable JSON, a sensible verdict — and an anchor clause nobody wrote.
+      return attempts === 1
+        ? JSON.stringify({ passed: false, reason: '还差几个', anchorHits: ['把所有指标都接上'], left: ['欠 A'], nextFocus: '继续接' })
+        : JSON.stringify({ passed: false, reason: '还差几个', anchorHits: [HIT], left: ['欠 A'], nextFocus: '继续接' })
+    },
+  })
+  await runTurn(h)
+  assert.equal(attempts, 2, 'a verdict that names none of the anchor is not an audit yet')
+  assert.deepEqual(verbs(h.calls), ['disarm', 'edit', 'resume'])
+  // The re-ask carries the same evidence plus what was wrong with the answer.
+  assert.equal(inputs[0].includes('【补充要求】'), false)
+  assert.ok(inputs[1].startsWith(inputs[0]), 'the second ask is the first one, plus the note')
+  assert.ok(inputs[1].endsWith('至少一条。'), 'and it ends with the note')
+  // Only the quote that is the anchor's own words reaches the objective.
+  const written = h.calls.find(([name]) => name === 'edit')[1]
+  assert.ok(written.includes(`对应锚点：${HIT}`), 'the anchor clause is written under the verdict')
+  assert.equal(written.includes('把所有指标都接上'), false)
+})
+
+test('a verifier that keeps paraphrasing the anchor parks the goal, saying that it named none of it', async () => {
+  let attempts = 0
+  const h = harness({
+    reply: () => {
+      attempts += 1
+      return JSON.stringify({ passed: false, reason: '还差几个', anchorHits: ['把所有指标都接上'], left: ['欠 A'], nextFocus: '继续接' })
+    },
+  })
+  await runTurn(h)
+  assert.equal(attempts, 2, 'one re-ask, no more')
+  assert.deepEqual(verbs(h.calls), ['disarm', 'edit', 'pause'])
+  assert.equal(h.state.goal.phase, 'paused')
+  assert.ok(h.state.goal.objective.includes('quoted no clause of the anchor'), 'the person is told why it parked')
+  assert.ok(h.calls.some(([name, message]) => name === 'warn' && String(message).includes('verifier failed')))
+})
+
+test('a verdict quoting the anchor with different spacing still counts as a quote', async () => {
+  const h = harness({
+    reply: JSON.stringify({ passed: false, reason: '还差几个', anchorHits: ['12 个指标全部接上 真实数据源', '接上真实数据源'], left: ['欠 A'], nextFocus: '继续接' }),
+  })
+  await runTurn(h)
+  assert.deepEqual(verbs(h.calls), ['disarm', 'edit', 'resume'])
+  const written = h.calls.find(([name]) => name === 'edit')[1]
+  assert.ok(written.includes('对应锚点：12 个指标全部接上 真实数据源｜接上真实数据源'), 'quotes are kept as the verifier wrote them')
+})
+
+test('a stranded round that was aborted is not repaired', async () => {
+  // Round 1 was opened by the driver and aborted; turn 2 is a plain human turn.
+  const events = [
+    { seq: 0.5, type: 'goal/change', data: { kind: 'goal/change', operation: 'create', goal: { id: 'goal-1', revision: 1, objective: ANCHOR } } },
+    { seq: 1, type: 'turn/start', data: { turn: 1 } },
+    { seq: 2, type: 'user/message', data: { turn: 1, source: { kind: 'goal', round: 1 }, message: { content: [{ type: 'text', text: 'go' }] } } },
+    { seq: 3, type: 'turn/end', data: { turn: 1, reason: { kind: 'aborted' } } },
+    { seq: 4, type: 'turn/start', data: { turn: 2 } },
+    { seq: 5, type: 'user/message', data: { turn: 2, source: { kind: 'user' }, message: { content: [{ type: 'text', text: '继续' }] } } },
+    { seq: 6, type: 'turn/end', data: { turn: 2, reason: { kind: 'stop' } } },
+  ]
+  const h = harness({ events })
+  await runTurn(h, { type: 'turn/end', data: { turn: 2, reason: { kind: 'stop' } } })
+  assert.deepEqual(h.state.routes, [], 'no verifier call for a round with no evidence')
+  assert.deepEqual(verbs(h.calls), [], 'and the goal is left exactly as it was')
+})
+
+test('a blocked goal is never audited', async () => {
+  const h = harness({ goal: makeGoal({ phase: 'blocked', activation: 'disarmed' }) })
+  await runTurn(h)
+  assert.deepEqual(h.state.routes, [])
+  assert.deepEqual(verbs(h.calls), [])
+})
+
+/** Events of one goal round followed by `n` durable rewrites with the given ledger. */
+function withEdits(n, carried, { turn = 1, round = 1 } = {}) {
+  const base = makeEvents(turn, round)
+  const last = base[base.length - 1].seq
+  const edits = Array.from({ length: n }, (_, i) => ({
+    seq: last + 1 + i,
+    type: 'goal/change',
+    data: {
+      kind: 'goal/change', operation: 'edit',
+      goal: { id: 'goal-1', revision: 2 + i, objective: composeObjective({ anchor: ANCHOR, carried, focus: `焦点 ${i + 1}` }, 2000) },
+    },
+  }))
+  return [...base, ...edits]
+}
+
+test('a ledger flat for three verdicts parks the goal as stalled instead of iterating again', async () => {
+  const flat = ['欠 A', '欠 B']
+  const goal = makeGoal({ objective: composeObjective({ anchor: ANCHOR, carried: flat, focus: '焦点 2' }, 2000) })
+  const h = harness({
+    goal,
+    events: withEdits(2, flat),
+    reply: JSON.stringify({ anchorHits: [HIT], passed: false, reason: '还是这两项', left: flat, nextFocus: '焦点 3' }),
+  })
+  await runTurn(h)
+
+  assert.deepEqual(verbs(h.calls), ['disarm', 'edit', 'pause'])
+  assert.equal(h.state.goal.phase, 'paused')
+  const written = h.calls.find(([name]) => name === 'edit')[1]
+  assert.match(written, /停滞/)
+  assert.match(written, /焦点 3/, 'what the verifier wanted next is kept for the person to read')
+  assert.ok(h.calls.some(([name, text]) => name === 'warn' && /stalled/.test(text)))
+})
+
+test('a ledger that moved last round is not a stall', async () => {
+  const flat = ['欠 A', '欠 B']
+  const goal = makeGoal({ objective: composeObjective({ anchor: ANCHOR, carried: flat, focus: '焦点 2' }, 2000) })
+  const h = harness({
+    goal,
+    events: withEdits(2, flat),
+    reply: JSON.stringify({ anchorHits: [HIT], passed: false, reason: '推进了一项', left: ['欠 B'], nextFocus: '焦点 3' }),
+  })
+  await runTurn(h)
+  assert.deepEqual(verbs(h.calls), ['disarm', 'edit', 'resume'])
+})
+
+test('the budget is the goal\'s own ceiling, not the configured default', async () => {
+  // A goal made by `create_goal` carries the runtime's 256-round ceiling while the
+  // plugin's configured budget is 8. Judging "budget reached" from the configured
+  // number keeps `round >= 8` true forever, so every single verdict parks the goal
+  // and the person has to resume by hand after each round.
+  const h = harness({
+    goal: makeGoal({ maxGoalRounds: 256 }),
+    events: makeEvents(11, 11),
+    reply: JSON.stringify({ anchorHits: [HIT], passed: false, reason: '还差一点', left: ['欠 A'], nextFocus: '接着做' }),
+  })
+  await runTurn(h, { type: 'turn/end', data: { turn: 11, reason: { kind: 'stop' } } })
+  assert.deepEqual(verbs(h.calls), ['disarm', 'edit', 'resume'], 'round eleven still runs')
+  assert.doesNotMatch(h.calls.find(([name]) => name === 'edit')[1], /预算用尽/)
+})
+
+test('the next round learns the budget from the objective itself', async () => {
+  const h = harness({
+    events: makeEvents(7, 7),
+    reply: JSON.stringify({ anchorHits: [HIT], passed: false, reason: '还差一点', left: ['欠 A'], nextFocus: '收口' }),
+  })
+  await runTurn(h, { type: 'turn/end', data: { turn: 7, reason: { kind: 'stop' } } })
+  const written = h.calls.find(([name]) => name === 'edit')[1]
+  assert.match(written, /下一轮是最后一轮（第 8 \/ 8 轮）/)
+  assert.deepEqual(verbs(h.calls), ['disarm', 'edit', 'resume'])
+})
+
+test('with two rounds left the objective says so, and earlier it says nothing', async () => {
+  const h = harness({
+    events: makeEvents(6, 6),
+    reply: JSON.stringify({ anchorHits: [HIT], passed: false, reason: '还差一点', left: ['欠 A'], nextFocus: '收口' }),
+  })
+  await runTurn(h, { type: 'turn/end', data: { turn: 6, reason: { kind: 'stop' } } })
+  assert.match(h.calls.find(([name]) => name === 'edit')[1], /还剩 2 轮/)
+
+  const early = harness({
+    events: makeEvents(2, 2),
+    reply: JSON.stringify({ anchorHits: [HIT], passed: false, reason: '还差一点', left: ['欠 A'], nextFocus: '继续' }),
+  })
+  await runTurn(early, { type: 'turn/end', data: { turn: 2, reason: { kind: 'stop' } } })
+  assert.doesNotMatch(early.calls.find(([name]) => name === 'edit')[1], /预算/)
+})
+
+test('a pass with open ledger items is re-read as a fail and keeps closing them out', async () => {
+  const h = harness({ reply: JSON.stringify({ anchorHits: [HIT], passed: true, reason: '我觉得行', left: ['还欠一项'], nextFocus: '' }) })
+  await runTurn(h)
+  assert.ok(!verbs(h.calls).includes('complete'), 'open items can never pass')
+  // It does not stop here either: the ledger is exactly what is left to do, so
+  // the goal keeps running with closing it out as the next focus. Parking on a
+  // forgotten `nextFocus` is what made every round need a manual resume.
+  assert.deepEqual(verbs(h.calls), ['disarm', 'edit', 'resume'])
+  const written = h.calls.find(([name]) => name === 'edit')[1]
+  assert.ok(written.includes('还欠一项'))
+  assert.ok(written.includes('逐条销账'), 'the outstanding ledger becomes the next focus')
+})
+
+test('the verifier ledger is written back, and an omitted ledger keeps the old one', async () => {
+  const carried = ['还差 9 个指标没接', '每个指标没有出处注释']
+  const goal = makeGoal({
+    objective: composeObjective(
+      { anchor: ANCHOR, carried, focus: '先接上 3 个核心指标', acceptance: [] },
+      2000,
+    ),
+  })
+
+  // The verifier settles one item and reports a smaller ledger.
+  const settled = harness({
+    goal,
+    reply: JSON.stringify({
+      anchorHits: [HIT],
+      passed: false,
+      reason: '只接了 3 个',
+      left: ['还差 6 个指标没接'],
+      nextFocus: '把剩下的 6 个接上',
+      acceptance: [],
+    }),
+  })
+  await runTurn(settled)
+  const written = settled.calls.find(([name]) => name === 'edit')[1]
+  assert.ok(written.includes('【上轮遗留】'), 'the ledger must be part of the written objective')
+  assert.ok(written.includes('还差 6 个指标没接'))
+  assert.ok(!written.includes('还差 9 个指标没接'), 'a settled item leaves the ledger')
+  assert.ok(!written.includes('没有出处注释'), 'whatever the verifier drops is settled')
+
+  // A verifier that forgets to restate the ledger cannot write it off.
+  const forgetful = harness({
+    goal,
+    reply: JSON.stringify({ anchorHits: [HIT], passed: false, reason: '只接了 3 个', nextFocus: '把剩下的接上', acceptance: [] }),
+  })
+  await runTurn(forgetful)
+  const kept = forgetful.calls.find(([name]) => name === 'edit')[1]
+  assert.ok(kept.includes('还差 9 个指标没接'), 'an omitted ledger keeps what the goal already owed')
+  assert.ok(kept.includes('每个指标没有出处注释'))
+})
+
+test('a failing verdict with no focus parks the goal instead of spinning', async () => {
+  const h = harness({ reply: '{"anchorHits":["12 个指标全部接上真实数据源"],"passed":false,"reason":"需要人来定口径","nextFocus":""}' })
+  await runTurn(h)
+  assert.deepEqual(verbs(h.calls), ['disarm', 'edit', 'pause'])
+  assert.equal(h.state.goal.phase, 'paused', 'a row must not sweep forever with no verdict coming')
+})
+
+test('running out of rounds parks the goal with its ledger, never as a half-built block', async () => {
+  const goal = makeGoal({
+    maxGoalRounds: 1,
+    objective: composeObjective(
+      { anchor: ANCHOR, carried: ['还剩 6 个指标没接'], focus: '先接上 3 个核心指标', acceptance: [] },
+      2000,
+    ),
+  })
+  const h = harness({
+    goal,
+    reply: JSON.stringify({
+      anchorHits: [HIT],
+      passed: false,
+      reason: '还差 6 个指标',
+      left: ['还剩 6 个指标没接', '出处注释没写'],
+      nextFocus: '继续接剩下的指标',
+    }),
+    config: { maxRounds: 1 },
+  })
+  await runTurn(h)
+
+  // Not `block`: it did not fail, it ran out of rounds with work left. Parking it
+  // keeps the person able to pick it back up instead of reading a red dead end.
+  assert.deepEqual(verbs(h.calls), ['disarm', 'edit', 'pause'])
+  assert.equal(h.state.goal.phase, 'paused')
+  const written = h.calls.find(([name]) => name === 'edit')[1]
+  assert.ok(written.includes('还剩 6 个指标没接'), 'the open items survive the stop')
+  assert.ok(written.includes('出处注释没写'), 'including the ones this round found')
+  assert.ok(written.includes('继续接剩下的指标'), 'and where it stopped is still readable')
+})
+
+test('a broken verifier parks the goal as paused instead of leaving a silent zombie', async () => {
+  const h = harness({ reply: '抱歉，我无法判断。' })
+  await runTurn(h)
+  // A goal that parks with nothing on it reads as "it gave up by itself": the
+  // reason travels inside the objective so the person can see it.
+  assert.deepEqual(verbs(h.calls), ['disarm', 'edit', 'pause'])
+  assert.equal(h.state.goal.phase, 'paused')
+  assert.ok(h.state.goal.objective.includes('验证器本轮没能给出可读判决'))
+  assert.ok(h.calls.some(([name, message]) => name === 'warn' && String(message).includes('verifier failed')))
+})
+
+test('an aborted, token-capped or errored turn is never verified', async () => {
+  for (const kind of ['aborted', 'max-tokens', 'error']) {
+    const h = harness({ reply: '{"anchorHits":["12 个指标全部接上真实数据源"],"passed":true}' })
+    await runTurn(h, { type: 'turn/end', data: { turn: 1, reason: { kind } } })
+    assert.deepEqual(verbs(h.calls), [], `reason ${kind} must not be verified`)
+  }
+})
+
+test('a plain turn is ignored once the goal round behind it was audited', async () => {
+  // Round 1 opens with a goal message and gets audited; the following plain
+  // user turn must not spend a second verifier call on a settled round.
+  const events = [
+    {
+      seq: 0.5,
+      type: 'goal/change',
+      data: { kind: 'goal/change', operation: 'create', goal: { id: 'goal-1', revision: 1, objective: ANCHOR } },
+    },
+    { seq: 1, type: 'turn/start', data: { turn: 1 } },
+    { seq: 1.5, type: 'user/message', data: { turn: 1, source: { kind: 'goal', round: 1 } } },
+    { seq: 1.9, type: 'turn/end', data: { turn: 1, reason: { kind: 'stop' } } },
+  ]
+  const h = harness({ reply: '{"anchorHits":["12 个指标全部接上真实数据源"],"passed":true}', events })
+  for (const fn of h.presented['session/event'] ?? []) {
+    fn(h.session, { type: 'turn/end', data: { turn: 1, reason: { kind: 'stop' } } })
+  }
+  await new Promise(resolve => setTimeout(resolve, 30))
+  assert.deepEqual(verbs(h.calls), ['disarm', 'complete'], 'round 1 is audited')
+
+  // Only now does a plain turn open: the gap the verifier is supposed to land in.
+  events.push({ seq: 2, type: 'turn/start', data: { turn: 2 } })
+  events.push({ seq: 3, type: 'user/message', data: { turn: 2, source: { kind: 'user' } } })
+  events.push({ seq: 4, type: 'turn/end', data: { turn: 2, reason: { kind: 'stop' } } })
+  h.calls.length = 0
+  for (const fn of h.presented['session/event'] ?? []) {
+    fn(h.session, { type: 'turn/end', data: { turn: 2, reason: { kind: 'stop' } } })
+  }
+  await new Promise(resolve => setTimeout(resolve, 30))
+  assert.deepEqual(verbs(h.calls), [], 'the plain turn never triggers a second verdict')
+})
+
+test('the first round is audited even though the message that created the goal is a user message', async () => {
+  const events = [
+    {
+      seq: 0.5,
+      type: 'goal/change',
+      data: { kind: 'goal/change', operation: 'create', goal: { id: 'goal-1', revision: 1, objective: ANCHOR } },
+    },
+    { seq: 1, type: 'turn/start', data: { turn: 1 } },
+    {
+      seq: 2,
+      type: 'user/message',
+      data: { turn: 1, source: { kind: 'user' }, message: { content: [{ type: 'text', text: '/目标 接上指标' }] } },
+    },
+    {
+      seq: 3,
+      type: 'assistant/message',
+      data: { message: { content: [{ type: 'text', text: '接上了三个指标' }] } },
+    },
+    { seq: 4, type: 'turn/end', data: { turn: 1, reason: { kind: 'stop' } } },
+  ]
+  const h = harness({ reply: '{"anchorHits":["12 个指标全部接上真实数据源"],"passed":true,"reason":"三个指标都在"}', events })
+  await runTurn(h, { type: 'turn/end', data: { turn: 1, reason: { kind: 'stop' } } })
+  assert.deepEqual(verbs(h.calls), ['disarm', 'complete'])
+})
+
+test('the same turn is verified once even when turn/end repeats', async () => {
+  const h = harness({ reply: '{"anchorHits":["12 个指标全部接上真实数据源"],"passed":true,"reason":"done"}' })
+  await runTurn(h)
+  await runTurn(h)
+  assert.deepEqual(verbs(h.calls), ['disarm', 'complete'])
+})
+
+test('a goal replaced mid-verification is left alone', async () => {
+  const h = harness({ reply: '{"anchorHits":["12 个指标全部接上真实数据源"],"passed":true,"reason":"done"}' })
+  // The verifier is async: swap the live goal right after turn/end, before the
+  // verdict comes back. The CAS check must refuse to complete the new goal.
+  for (const fn of h.presented['session/event'] ?? []) {
+    fn(h.session, { type: 'turn/end', data: { turn: 1, reason: { kind: 'stop' } } })
+  }
+  h.state.goal = makeGoal({ id: 'goal-other' })
+  await new Promise(resolve => setTimeout(resolve, 30))
+  assert.deepEqual(verbs(h.calls), ['disarm'])
+})
+
+test('a paused goal is never audited', async () => {
+  // The person parked it: no verifier call, no rewrite, nothing re-armed.
+  const h = harness({
+    reply: '{"anchorHits":["12 个指标全部接上真实数据源"],"passed":false,"reason":"还差","nextFocus":"继续"}',
+    goal: { ...makeGoal(), phase: 'paused', activation: 'disarmed' },
+  })
+  await runTurn(h)
+  assert.deepEqual(verbs(h.calls), [])
+})
+
+test('a goal paused while the verifier runs is neither rewritten nor resumed', async () => {
+  const h = harness({ reply: '{"anchorHits":["12 个指标全部接上真实数据源"],"passed":false,"reason":"还差","nextFocus":"继续接"}' })
+  for (const fn of h.presented['session/event'] ?? []) {
+    fn(h.session, { type: 'turn/end', data: { turn: 1, reason: { kind: 'stop' } } })
+  }
+  // Pause lands while the verifier is still thinking.
+  h.state.goal = { ...h.state.goal, phase: 'paused', activation: 'disarmed' }
+  await new Promise(resolve => setTimeout(resolve, 30))
+  assert.deepEqual(verbs(h.calls), ['disarm'])
+})
+
+test('the verifier input carries the anchor, the focus, the round and the evidence', async () => {
+  let seen = ''
+  const h = harness({
+    reply: (input) => { seen = input; return '{"anchorHits":["12 个指标全部接上真实数据源"],"passed":true}' },
+  })
+  await runTurn(h)
+  assert.ok(seen.includes(ANCHOR))
+  assert.ok(seen.includes('先接上 3 个核心指标'))
+  assert.ok(seen.includes('第 1 / 8 轮'))
+  assert.ok(seen.includes('接上了 revenue / users / churn 三个指标'))
+})

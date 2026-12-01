@@ -1,0 +1,246 @@
+# 实现细节
+
+面向维护者。README 讲机制，这里讲代码落点、时序和踩过的坑。宿主那套「目标 / 轮次 / 完成权」的完整流程另有专文：[FLOW.md](FLOW.md)——改任何跟轮次、位置、完成权有关的代码之前先读它。
+
+## 文件
+
+| 文件 | 职责 |
+| --- | --- |
+| `index.js` | Host 半：完成权守卫、按 agent 注册的系统提示段、轮末验证、路由回退、判决落地、诊断轮转；注册 `goal-iteration` 投影；轮数上限与配置的跟进（`budgetPatch`：建目标必对齐、`resume` 与审计开头向上跟进、永不低于已用轮数）、停机时留一轮余量（`parkPatch`）、`resume` 时归一化被恢复的停机目标 |
+| `logic.js` | 纯函数：objective 五段解析/合成、判决段的写与读（含 `anchorHits`）、`quoteAnchor` 锚点条款核对、`PARK` 停机标记、`unparkObjective`、锚点查找、证据与待办收集、引用路径核验、历史与停滞、提示词、JSON 解析、轮投影的折叠（`emptyRounds` / `foldRounds` / `roundsView` / 两个 schema） |
+| `client.js` | Client 半：对话流里的那一行（六种状态 + 可展开的判决），以及插件页里本行的配置页 |
+| `tests/logic.test.mjs` | `logic.js` 的单元测试，`node --test` 直接跑 |
+| `tests/host.test.mjs` | Host 装配冒烟测试：用假 DSH 包加载 `index.js`，验证守卫、按 agent 注册的提示段及其生命周期、schema↔配置页对照 |
+| `tests/verdict.test.mjs` | 驱动 `apply()` 跑 `turn/end`，覆盖全部判决分支、路由回退与跳过条件 |
+| `tests/projection.test.mjs` | 投影与 `goal/changed` 的两处纠正：折叠（预算 edit 不是改写、无目标会话 `turn/start` 不换对象）、落地归属、被停的轮不抢下一轮、判决挂哪一轮、引用稳定、两个 schema 永不抛、真实四轮流、恢复归一化、预算对齐（建目标 / 恢复 / 审计三处跟进、停机留余量）、审计读投影 |
+| `tests/client.test.mjs` | 在假 `__ModuleLoader__` 里加载 `client.js`，验证驱动源、视图节点、按投影画行、六种渲染态、展开与键盘、主题别名、词典键、配置页写入、脱敏 transcript 回放 |
+| `tests/fixtures/stream-park-resume.jsonl` | 脱敏的四轮会话流（完成 → 中止 → 暂停 → 恢复 → 落地 → 暂停），`tools/replay.mjs` 的样例输入 |
+| `tools/replay.mjs` | `node tools/replay.mjs <stream.jsonl>`：按真实日志逐事件打印每行说什么，规则从 `client.js` 里现取 |
+
+## 时序
+
+一轮目标轮次的完整链路：
+
+```
+turn/start
+  └─ user/message   source.kind = 'goal', round = N
+     └─ ... assistant/tool/todo ...
+turn/end             ← 本插件在这里介入
+  ├─ reason ∈ {aborted,max-tokens,error} → 不审
+  ├─ roundFacts(...)：投影可用就查折叠（这一轮是不是目标轮、最新一轮是哪一轮、怎么结束的），
+  │  投影缺失/不可用则逐项退回事件扫描（isGoalRoundTurn / lastGoalRound / turnEndReason）
+  ├─ 补审路径：那一轮必须拿得出证据（非 aborted/max-tokens/error），否则不审
+  ├─ seen(session, `${goal.id}:${auditedTurn}`)   同一 turn 只审一次
+  ├─ ctx.goals.disarm(agent)         同步执行，先于驱动器看到 idle
+  └─ 异步:
+       ├─ sessions.flush → snapshotEvents
+       ├─ 解析锚点 / 账本 / 焦点 / 验收 / 判决 / TODO / 被移除待办 / 历史 / 证据
+       ├─ 路由列表：[配置路由（若未记为坏）, 会话路由]   各自独立超时
+       ├─ 独立 LLM 调用（无工具），坏 JSON / 没点名锚点 → 同路由带补充要求再问一次；打不通则试下一条
+       ├─ normalizeVerdict → quoteAnchor（只留逐字命中的锚点条款）→ verifyCitedPaths（点名的绝对路径不存在就强制未通过）
+       └─ applyVerdict
+            ├─ passed && 账本非空  → 改读为 failed
+            ├─ passed              → goals.complete
+            ├─ 无 focus / 预算尽 / 停滞 → 写回账本 + notice + 判决段 → goals.pause
+            └─ 其余                → 写回账本 + 焦点（+ 预算 notice）+ 判决段 → goals.edit → goals.resume
+       └─ 任一步抛错 → unsee + goals.pause（人能看到，恢复后重审）
+```
+
+**读判决必须容忍截断。** 验证器写到 `verifierMaxTokens` 上限时会停在半句，`reason` 的字符串没有闭合；如果按"没有 JSON"处理，一次真实审计就被当成失败，插件立刻 `pause` 掉一个还在干活的——表现就是"目标自己暂停了"。所以 `extractJson` 会按字符串状态与括号栈把截断的尾巴补完（补引号、按栈倒序补 `]`/`}`、丢掉 `"key":` 这种半截），只要还能解出 `passed` 就照常判；默认上限也抬到 2400 让正常长度的判决根本碰不到天花板。
+
+`disarm` 必须同步执行。轮次驱动器在 `agent/status === 'idle'` 时调用 `drive()`，只要 goal 仍是 `active + armed` 它就会立刻 `followup` 下一轮；一旦它先跑，验证器就只能追着一个已经带旧目标起跑的轮次跑。
+
+`resume` 会写 `goal/change`，驱动器监听 `goal/changed` 并 `requestDrive`，所以续轮不需要插件自己 `followup`。
+
+## 为什么不用 appendPluginRecord
+
+会话提交时的广播链路会把正在发布的 entry 标记为 `appending`，此时再 append 会抛：
+
+```
+session append cannot reenter while another append is being published
+```
+
+旧的实现想在 `turn/end` 里写一条 `plugin:goal-iteration/judging` 记录给客户端画分隔线，结果 100% 被拒、只留下日志里的 warn。
+
+现在的做法：分隔线完全由 durable 事件算出，不新增事件类型、不写插件记录。2.21 起这份计算放在 Host 的投影单元里（`foldRounds`），浏览器只读结果。
+
+## 目标文档
+
+`MARK` 五段：`【锚点·逐字不改】` / `【上轮遗留】` / `【本轮焦点】` / `【上轮判决】` / `【验收】`。
+
+- `parseObjective` 按标记切分，找不到 `【锚点·逐字不改】` 就整段当锚点、其余为空（兼容裸目标和旧三段、四段）。`verdict` 段用 `parseVerdict` 反向读：首行查 `VERDICT` 表（通过 / 未通过 / 停机 / 验证器故障）得 kind，`[路由] ` 前缀行得 route，其余是 reason；读不出 kind 就当没有判决，不猜。
+- `composeObjective` **只有账本让位**：锚点、焦点（含 notice 行）、判决段、验收全文写入，账本按剩余空间逐条填，放不下的压成 `（另有 N 条未逐条列出：…）` 或空间不够时 `（另有 N 条未逐条列出，见会话日志）`。预留了短尾行的空间，所以合成结果不会超 cap；只有锚点本身超 cap 时才会触发最后的 `slice`。`composeVerdict` 把判决压成四行以内（`kind` / `对应锚点：a｜b`（超 `ANCHOR_LINE_MAX_CHARS = 80` 截 `…`）/ 理由（超 `VERDICT_MAX_CHARS = 200` 截断加 `…`，是先让位的那个）/ `[路由]`），它的长度计入 `fixed`，跟 notice 一样优先于账本。
+- `notice` 是焦点段上方的一行：预算（剩 2 轮 / 最后一轮）或停滞 / 预算用尽。执行模型每轮通过宿主的 `<goal_round>` 读到它。
+- `findAnchor` 只认该 goal 首个 `create`，`edit` 事件里的锚点永远不读。
+- `unparkObjective(text, cap)` 是恢复时的归一化：认出焦点段开头的四种停机标记，`stalled` / `budget` 保留焦点（下一步本来就在），`stopped` / `error` 用账本当焦点（`逐条销账：…`），并且丢掉判决段——那一轮已经在对话流里显示过了。没有标记就原样返回（`changed: false`）。
+
+## 验证器输入与判决
+
+`buildVerifierInput` 按这个顺序给：锚点 → 上轮遗留 → 历次改写（最近 4 次）→ 【停滞警告】（若有）→ 执行模型自述 → 【预算告急/用尽】（若有）→ 本轮焦点 → 验收 → TODO → 被移除待办 → 轮次 → 证据。2.23 起按轮裁剪：第一轮（无历次改写、无账本）整段省略「历次改写」；没有 TODO 也没有被移除的待办时整段省略，不再用三行占位。
+
+`normalizeVerdict`：`left` / `missing` cap 24，`acceptance` cap 6。cap 是防跑飞，不是预算——溢出由 `composeObjective` 计数处理。
+
+`verifyCitedPaths(reason, exists)` 接在 `normalizeVerdict` 之后：`citedPaths` 只读盘符路径、以扩展名结尾的 POSIX 绝对路径、显式 `./`/`../` 相对路径三种形态（`http://`、`a/b`、`1/2` 都不算），只核对**绝对**的那部分是否 `existsSync`，缺一个就返回 `missing`，调用方强制 `passed: false` 并把「引用路径不存在：…」追加进 reason。账本里的路径不查（那是「还欠」的清单），相对路径也不查（按宿主 cwd 解析会冤判）。
+
+**判决必须点名锚点（2.24）。** 验证器输出多一个 `anchorHits`：逐字引用锚点原文中本轮证据对照过的条款片段，1–6 条。它在验证器循环里就核：回复可用 = `extractJson` 解得开 **且** `quoteAnchor(normalizeVerdict(parsed).anchorHits, anchor).length > 0`。`quoteAnchor` 两侧去掉所有空白后 `includes`（锚点在目标里可能被折行、引用没有），丢非字符串 / 空 / 重复 / 非逐字的项，锚点为空返回 `[]`。一条都对不上与坏 JSON 走同一条路：`retried` 单标志，同一路由 `attempts.splice(index + 1, 0, attempt)` 再问一次，仍不行就抛 → 验证器故障停机（不走回退路由——是模型答得不对，不是路由坏）。再问时 prompt = 原 input + `ANCHOR_RETRY_NOTE`（只对「没点名锚点」附注；坏 JSON 不附，因为它缺的不是提醒），超时按 prompt 长度算。诊断 `verify-retry` 带 `why`。循环结束后写入的 `anchorHits` 只保留逐字命中的项，所以目标里与展开面板里的「对应锚点」只会有用户自己的话。为什么要这条：锚点逐字不改、每轮注入、验证器 schema 碰不到，这些都是硬保证，但没有东西要求验证器**说自己对照了锚点的哪一句**——判决理由可以写得很像样却与锚点一字不沾。`anchorHits` 把「对照过」变成可核对的声明；提示词同时要求：焦点对不上锚点任何一条 = 方向漂了 → `passed:false`、`nextFocus:''` 停机交人。**自定义 `system` 提示必须要求输出 `anchorHits`**，否则每次判决都被当不可读判决停机。
+
+`maybeVerify` 在确认目标 active 之后、读任何轮次事实之前先做一件事：`budgetPatch(goal, cfg)`——配置的 `maxRounds` 比目标自己的 `maxGoalRounds` 大，就一笔 `edit({maxGoalRounds})` 抬上去再重读目标（诊断 `budget-synced`，`operation: 'audit'`）。放在这里是因为接下来验证器输入的 `maxRounds` 和 `applyVerdict` 写进目标的预算提示都从目标读：晚一步就是「宿主 `Round: 4/12`、目标里写第 4 / 8 轮」两个 M 同框。配置比上限小的时候只有 `roundsStarted < maxRounds` 才跟进——宿主的 `resume` 在用满时直接拒绝，UI 又没有改上限的出口，压下去就是死路。
+
+`applyVerdict` 的顺序不能乱：
+
+1. 更新的 `turn/start` 已出现 → 跳过（`agent.status` 不可用，收尾期恒为 running）。
+2. goal id / revision 不匹配 → 跳过（CAS）。
+3. phase 非 active → 跳过（人已暂停/阻塞）。
+4. `passed && nextCarried.length > 0` → 改读为 failed，reason 追加「账本仍有 N 项未结，不允许通过」。
+5. `passed` → complete。
+6. `stopped` 三选一：无 focus / `round >= maxRounds` / `detectStall`。写回账本 + notice + pause。这笔 `edit` 走 `parkPatch`：若 `roundsStarted + 1 > maxGoalRounds`，同一笔里把上限留一轮余量——否则预算用尽一停，播放键永远按不下去。验证器崩溃的停机路径（`verify-failed`）也走它。
+7. 否则 iterate：`remaining = maxRounds - round`，`remaining <= 2` 时加预算 notice；edit → resume。
+
+`detectStall(history, nextCarried, threshold)`：取 `history` 末尾 `threshold - 1` 条，账本集合全部等于即将写入的账本 → 停滞。空账本不算停滞。`history` 来自 `goalHistory(events, goalId)`，每条是一个 `edit` 事件里的 `{focus, left}`；插件自己停下目标时写的 `edit`（`parkedObjective` 认出焦点段以 `PARK.stopped / PARK.error / PARK.stalled / PARK.budget / PARK.verifier` 之一开头）不算判决、跳过，否则一次预算停机就能替下一轮凑满停滞窗口。
+
+## 对话流那一行
+
+一个 keyed 视图，形状与原生 `/goal` 回显一致，渲染成对话流里的分隔线：左线 + 标签 + 右线，窄 mask 窗口沿线和字扫过时线和字自己亮起。折叠态可点开，展开出这一轮的判决、理由与路由。
+
+```js
+// 绘制：认 turn/end。节点只带一个 turn，行说什么由组件读投影决定。
+ctx.uiConversation.events.register({
+  kind: 'goal-iteration-end',
+  target: 'chat',
+  match: {
+    'turn/end'(event) { /* 合法 turn 才铸 id `goal-iteration-end#${turn}` */ },
+  },
+  start(_context, match) { /* 返回 { turn }；不是合法轮次返回 { silent: true } */ },
+  update(context) { return context.state },
+  buildViewNode(context) { /* anchorSeq = start.event.seq + 0.2，groupTree: 'turn'：落在页脚之后、下一轮条之上 */ },
+})
+ctx.slots.inject('conversation.chat.node', () => ctx.slots.register({
+  name: 'conversation.chat.node', key: 'goal-iteration-end', locale: NS,
+}, Divider))
+```
+
+**2.21 起只有一个 Definition，行也不再自带数据。** 此前用一个只记录不画的 `goal-iteration-round`（认开轮那条 `user/message`）铸 id 并解析 `<goal_round>` 里的 `Objective: "..."`，再由 `goal-iteration-end` 用 `reader.previous(...)` 继承。现在这些全删了：Definition 在浏览器侧跑，`start(context, match, reader)` 拿到的 context 是 `contextSnapshot()`，**只有 `{key, kind, id, matches, start, state, current}`，没有 projections**——它读不到 Host 的折叠结果，也没有别的可靠来源。于是 `goal-iteration-end` 只负责**位置**（在哪一轮的 `turn/end` 后面），**内容**由 `Divider` 用 `props.useProjection('goal')` + `useProjection('goal-iteration')` 自己取。
+
+Host 侧的投影单元（`index.js` 顶部 `ROUND_PROJECTION`）：
+
+```js
+ctx.effect(() => ctx.sessionProjections.register({
+  key: 'goal-iteration',
+  stateVersion: 1,
+  stateSchema: roundsStateSchema,   // parse 永不抛：会话恢复时跑，抛了整个恢复就失败
+  init: () => emptyRounds(),
+  apply: foldRounds,                // 无关事件返回原对象（宿主靠 Object.is 判「没动」）
+  wire: {
+    viewSchema: roundsViewSchema,   // 每次读视图都跑，同样永不抛；合法 view 原样返回（保引用）
+    view: cachedRoundsView,         // WeakMap<state, view>：同一份 state 永远同一个 view 对象
+    summary: false,                 // 会话列表不付这份钱
+  },
+}))
+```
+
+`register` 是**同步安装**、返回的 thenable 同时是 disposer，`handle = await` 得到 `{ stateOf(session) }`；放进 `ctx.effect` 是官方用法。
+
+Host 侧读同一份折叠：`roundFacts(session, events)` 返回 `{ last, turn, isRound(turn), endedOf(turn) }`——投影可用就查 `newestRound` / `roundOfTurn`，不可用则逐项退回 `lastGoalRound` / `isGoalRoundTurn` / `turnEndReason` / `latestTurn(events)`。`maybeVerify` 的「该审哪一轮」与 `applyVerdict` 的「是不是已经有更新的轮了」都走它。`goalHistory` 仍扫事件——它要的是**每一次** `edit`，投影每轮只留一条。
+
+**每结束一轮留一行，历史全部保留；暂停 / 受阻 / 收尾只在最新一轮上说一次。**
+
+| 属性 | 判据（`resolveRow(phase, landed, newest)`） |
+| --- | --- |
+| `data-live`（自迭代，扫光循环） | `!landed && newest && active` |
+| `data-done`（已迭代，薄荷绿，双层字交叉淡入） | `landed`（任意 phase） |
+| `data-paused`（琥珀黄） | `!landed && newest && paused` |
+| `data-blocked`（红） | `!landed && newest && blocked` |
+| `data-noop`（无需迭代） | `!landed && newest && complete`；`roundsStarted ≥ 2` 副标题「共 N 轮 · 账本已清」 |
+| 不画 | `!landed && !newest` |
+
+首轮不特判（2.24.1 撤回了 2.23.1 的 `first` 分支）：第 1 轮结束后同样先「自迭代」、落地后「已迭代」，这一行就落在第 2 轮「继续执行目标」条的正上方。
+
+`landed` 现在由折叠算好、随视图下发：这一轮 `ended` 非空且不在 `{aborted, max-tokens, error}` 里（与 `logic.js` 的 `isBrokenReason` 同一组；`interrupted` / `forked` 宿主照审）**且**目标现在的 `objective` 与本轮开轮时那一句话不同。开轮时的 objective 由折叠从 goal 源消息里存进该轮记录，最新的是折叠里那一个 `objective`——**浏览器不再解析 `<goal_round>`**。组件额外做两件事：按 `round.turn === turn` 找记录，并核对 `roundsFace.goalId === goal.id`（归档的旧目标不画）。
+
+判决同理：折叠在 `edit` / `complete` 时把结果挂到「**最旧的一条已审计结束、还没有判决**」的轮上（跳过 aborted / max-tokens / error），kind 由操作和停机标记推出，reason 与 route 从目标第五段读回。这段挂在折叠里而不是渲染里，是因为它必须回答「这个判决是哪一轮的」，而只有按事件顺序扫过的折叠知道。
+
+- **`revision` 不能当落地证据。** 它在每一次持久变更上都 +1，包括这一轮自己结束后的 pause 和 complete——拿它算会把「本轮验证失败被暂停」读成「已迭代」。
+- **`roundsStarted > round` 也不能。** 手动中止 + 手动恢复开的下一轮同样满足，被中止的轮会被判落地。
+- **最新行只按轮次号认**（`round === roundsStarted`）。`roundsStarted` 只随每条 goal 源的 `user/message` 自增，开轮不动 revision；视图里的 `roundsStarted` 就是它。
+- **扫光只属于审计窗口。** 一轮在跑时这一行是稳定的：一轮能开始，就证明它的目标早就迭代完了；喊"正在迭代"是撒谎。
+- **`roundsStarted` 未知时 fail-open**（照画，只是无法排除历史行）。
+- **中断类的轮照样建这一行**：如果它是最新轮，那正是目标停下的地方；不是最新轮且判决没落地，就不画。
+- 判决落地后 `landed` 变真，`data-live` 自然消失、`data-done` 接管，没有任何「等 1.45 秒再切」的编码定时。
+- 暂停/受阻时扫光**原地淡出**（`gi-fade .4s`），不是 `animation:none` 瞬切。
+- **停下是一次关于「现在」的陈述**：它只改写最新那一轮。更早的行是已经结束的轮次，保持「目标已迭代」——人后来按了暂停，不会让前面跑完的轮次变回没跑完。
+- **落地只属于产生它的那一轮审计。** r2 被手动中止、r3 在同一 objective 上手动恢复，r3 的审计改写 objective 后，只比 objective 会把 r2 也判成「已迭代」。折叠把 `ended` 与开轮时的 objective 一起存在那条记录上，判决也只挂给「已审计结束且还没有判决」的最旧一轮——没被审计的轮 `landed` 恒为假。
+
+**展开是可选交互，不是第二种行。** 有判决的行整行 `role="button"` + `tabIndex=0` + `aria-expanded`，点击或 `Enter` / 空格展开出「判决 / 对应锚点 / 理由 / 路由」（对应锚点为空则整行不画；理由为空时写「（验证器没有留下理由）」）；没有判决的行保持 `role="separator"`，`tabIndex` 不给，键盘跳格跳过它。展开只往下长，折叠态几何不变。CSS 变量 `--gi-*` 与 `margin: 22px 0` 挂在 `.box` 包裹层（面板是 `.row` 的兄弟节点，自定义属性传不下去），`.row` 只管线与字。
+
+四个容易踩的点：
+
+1. **`match` 的返回值会被框架重建成 `{ id, role }`**，自定义字段在 `start` 里拿不到；`start` 必须自己从 `match.event.data` 读载荷。
+2. **视图组件的 props 是 `node`，不是 `data`**（`keyProps: { node }`），行数据在 `node.data`。
+3. **`useProjection` 是 session 标准 props**，可以直接读原生 `goal` 投影和本插件的 `goal-iteration`——`dsh-goal` 自己的 `goal` 投影就是用同一个 `ctx.sessionProjections.register` 注册的，而官方 client 代码 `useProjection('goal')` 正常工作，这是插件私有 key 可达的先例；`todos` 用 `wire.summary: false` 也照读，我们照抄。
+4. **投影里的 `goal` 可能已经换成下一个目标**，必须先比对 `goal.id` 与视图里的 `goalId`。
+5. **不能靠"组装期的节点表"判断谁是最后一行**（`context.current` 在构建时并不完整）：那样每一行都会认为自己没被超越，暂停一次就整段历史变黄。位置的权威来源是投影里的 `roundsStarted`。
+
+CSS 一次性注入 `document.head`（`style[data-dsh-goal-iteration]`），不随每个行重复。
+
+## 完成权守卫
+
+```js
+ctx.tools.guard((execution) => {
+  if (execution.name !== 'update_goal') return undefined
+  const goal = ctx.goals.get(execution.agent)   // 非活跃 agent 会抛，已 try/catch
+  if (goal?.phase !== 'active' || goal.activation !== 'armed') return undefined
+  if (action !== 'complete' && action !== 'pause') return undefined
+  return { reason: '...', info: { name: 'GoalIterationAuthority', code: 'GOAL_COMPLETION_RESERVED' } }
+})
+```
+
+- 守卫是单调的：只能拒绝，不能把拒绝翻回允许。
+- 放行 `blocked`：模型诚实上报受阻是有用信息，伪造不了完成。blocked 的轮不审计（审了只会把它改写成 paused，反而丢掉「模型自己说卡住了」）；原生 `update_goal resume` 允许从 blocked 出来，用户点播放即可。
+
+**规则声明段按 agent 注册，拼提示词时才决定文字。** `agent.ctx.systemPrompt.section({ name, order: 550, text: () => 有 active 目标 ? AUTHORITY_TEXT : '' })`：`text` 可以是函数，宿主拼装时调用，返回空串的段自动省略；作用域取调用方 context（`agent.ctx`），只影响这个 agent。`apply` 时给 `ctx.agents.list()` 里已存活的 agent 补注册，之后靠 `agent/created` 增、`agent/disposed` 删；`section()` 返回的 disposer 两头都留（agent 卸载时宿主自己收，插件卸载时我们也收）。`goals.get(agent)` 对非活跃 agent 会抛，`text()` 里 try/catch 成空串。全局注册一段常量是老做法——每个会话都为它付出 token。
+
+## 路由与回退
+
+- 候选列表：`[配置路由（canonicalProvider 规范化后）, 会话路由]`，会话路由 = `defaultModel.currentSelection()`，为空则 `findSessionRoute(events)` 取最后一条 `request/header`。两者相同则去重。
+- 每条候选**各自一个 `AbortController`**，超时 = `attemptTimeoutMs(cfg, prompt.length)` = `min(2×base, base + len/150)`，`prompt` 是 input 加上可能的重试附注。回退路由不继承前一条烧掉的时间。
+- 只有 `prepareCall` 抛错（`error.routeUnreachable`）或超时才把配置路由记为坏：`brokenRoutes.set(key, { at, reason })`，TTL 10 分钟（`routeStillBroken`）。坏 JSON、没点名锚点都不算坏路由。
+- 回退成功会 warn 一句 `fell back to`，diag 里 `verify-route` 带 `fallback: true`。
+
+## 插件页里的配置页
+
+验证器用哪个模型是运行期的判断，不该逼人去手写 profile。插件页的每行都留了一个配置槽：
+
+```js
+ctx.slots.inject('plugins.row.config', () => ctx.slots.register({
+  name: 'plugins.row.config',
+  key: 'dsh-goal-iteration#goal-iteration',   // = `${包名}#${patch 里的行 id}`
+  locale: NS,
+}, SettingsCard))
+```
+
+- **key 必须是 `<包名>#<行 id>`**（`rowConfigKey()` 的拼法）。注册成功后，该行卡片上自动多出一个配置入口；`key` 拼错不会报错，只会静默不显示。
+- 页面把 `form.state`（`ConfigFormSnapshot`）和 `form.mutate(ops, revision)` 传进来。配置的 namespace 就是 **Loader 行 id**，所以 `state.value` 直接是 schema 解析后的 Config 对象。
+- **路由是成对的**。「指定」模式在两个输入都非空之前禁用保存；切回「跟随」时两个字段一起 `unset`。
+- **模式是状态，不是推导**（draft 里单独存 `mode`，否则刚切到「指定」时 select 会跳回「跟随」）。
+- **volatile 字段必须标 `.volatile()`**，否则 `dsh-settings` 的 `describe()` 里 `volatileForm(schema) === undefined → return []`，页面只剩一句「当前无法读写这个插件的配置」。`provider` / `model` / `maxRounds` 是 volatile，保存后不重启插件，`plainConfig(config)` 每次调用重新解包。
+- **模型目录来自宿主**：`ctx.remote.session.modelCatalog()` 回 `{ ok, value: { groups: [{ id, name, models: [{ id, name }] }] } }`。写回去的是 `id`；手写 profile 可能只写了显示名，Host 侧 `canonicalProvider()` 会按 id 找、找不到按名字反查。
+- 目录里消失的路由/模型在下拉里**额外插一条** `xxx · 已不在目录中`，不静默替换。
+
+## 状态与重启
+
+- `verified` 是 `WeakMap<Session, Set<turnKey>>`，只用于同进程内去重。**验证器失败时 `unsee` 把该 key 删掉**，用户恢复后同一轮会重审。
+- `brokenRoutes` 是进程内 Map，重启即清。
+- `goal-iteration` 投影的 state 跟会话一起 checkpoint，重启由 `roundsStateSchema.parse` 还原（所以它**永不抛**：`restore()` 里没有 try/catch，一抛整个会话恢复就失败）。`turn` 与每一轮的 `objective` 都在 state 里，所以重启后的落地判据与重启前一致——不依赖进程内任何缓存。视图缓存 `WeakMap` 重启即丢，重建一份即可。
+- 所有 durable 事实（锚点、账本、焦点、验收、判决、phase、历次改写）都在会话日志里，重启后从 `goal/change` 与 `goal` 投影重建。插件的内存只是缓存，不是真相。
+- 重启后第一个 `turn/end` 会补审最后一个从未审过的目标轮（`repair`），但那一轮必须是拿得出证据的：`aborted` / `max-tokens` / `error` 不审，`interrupted` / `forked` 照审。
+- 诊断文件 `~\.dsh\goal-iteration-diag.jsonl` 每行带 `session`，超过 `diagMaxBytes`（默认 5 MB）丢掉旧的一半再写；`makeDiag` 在进程内记住文件大小，只在第一次和轮转后 `stat`。
+- 验证器输入里的证据与自述不再双写：`tool/call` 事件是每次调用唯一来源（assistant 消息里的 tool-call 块不渲染；真实会话里 44 个块对 44 个事件，零孤儿，被 guard 拦下的调用也有 `tool/call`，拒绝只出现在 `tool/result`），轮末自述单独成段、从证据里剔除（`collectRoundEvidence(…, report.event.seq)`）。
+- **改完 `client.js` 必须完全退出宿主再启动**：点窗口关闭只会最小化到托盘。用 `Stop-Process -Force` 停掉再启动；启动时 cwd 不要放在插件目录，否则 crashpad 会把 `debug.log` 落在这里。
+
+## 边界
+
+- 需要 `agents` / `goals` / `llm` / `tools` / `systemPrompt` / `sessions` 六个服务，外加 `sessionProjections`。未启用目标模式时，守卫和验证都不会触发。
+- `sessionProjections` 缺失（旧宿主 / 测试 harness）时插件照常加载：不注册投影，`roundFacts` 退回事件扫描，只是浏览器那一行没人给它数据。代码里的门是 `typeof ctx.sessionProjections?.register === 'function'`。测试同时覆盖两条路径——`verdict.test.mjs` 走回退，`projection.test.mjs` 走投影。
+- 配置页另外读浏览器侧的 `ctx.remote.session`，缺了只让选择器退回手填，不影响轮末验证。
+- 验证器调用会产生额外模型请求；路由打不通时每次审计最多两条请求。
+- 停下（无 focus / 预算尽 / 停滞 / 验证器坏）一律 `pause`，不 `block`：目标是停下来等人，不是失败。

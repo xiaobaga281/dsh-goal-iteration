@@ -1,0 +1,621 @@
+/**
+ * Unit tests for the dependency-free verifier logic.
+ * Run with any Node: `node --test tests/logic.test.mjs`.
+ */
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {
+  resolveConfig,
+  isGoalRoundSource,
+  parseObjective,
+  composeObjective,
+  findAnchor,
+  turnBounds,
+  isGoalRoundTurn,
+  lastGoalRound,
+  collectRoundEvidence,
+  latestTodos,
+  removedTodos,
+  lastAssistantMessage,
+  extractJson,
+  normalizeVerdict,
+  buildVerifierInput,
+  turnEndReason,
+  isBrokenReason,
+  routeStillBroken,
+  goalHistory,
+  detectStall,
+  parkedObjective,
+  PARK,
+  citedPaths,
+  verifyCitedPaths,
+  DEFAULT_VERIFIER_SYSTEM,
+  ANCHOR_RETRY_NOTE,
+} from '../logic.js'
+
+const evt = (seq, type, data) => ({ seq, type, data })
+
+test('isGoalRoundSource only accepts positive goal rounds', () => {
+  assert.equal(isGoalRoundSource({ kind: 'goal', round: 1 }), true)
+  assert.equal(isGoalRoundSource({ kind: 'goal', round: 0 }), false)
+  assert.equal(isGoalRoundSource({ kind: 'user' }), false)
+  assert.equal(isGoalRoundSource(undefined), false)
+})
+
+test('objective round-trips with the anchor kept verbatim', () => {
+  const anchor = '做一个精美精致的、自行车骑鹈鹕的 HTML 页面'
+  const text = composeObjective({
+    anchor,
+    focus: '把姿态与车架做准',
+    acceptance: ['一眼可辨', '结构完整'],
+  }, 2000)
+  const parsed = parseObjective(text)
+  assert.equal(parsed.anchor, anchor)
+  assert.equal(parsed.focus, '把姿态与车架做准')
+  assert.deepEqual(parsed.acceptance, ['一眼可辨', '结构完整'])
+  assert.deepEqual(parsed.carried, [])
+})
+
+test('the carried ledger survives a round-trip and never displaces the anchor', () => {
+  const anchor = '写一篇关于黄昏与拆迁的散文'
+  const text = composeObjective({
+    anchor,
+    carried: ['把 7 处中文引号改成直角引号', '补一段环境音'],
+    focus: '收尾并核对排版',
+    acceptance: ['正文 2000 字以上'],
+  }, 2000)
+  assert.ok(text.indexOf('【锚点·逐字不改】') < text.indexOf('【上轮遗留】'))
+  assert.ok(text.indexOf('【上轮遗留】') < text.indexOf('【本轮焦点】'))
+  const parsed = parseObjective(text)
+  assert.equal(parsed.anchor, anchor)
+  assert.deepEqual(parsed.carried, ['把 7 处中文引号改成直角引号', '补一段环境音'])
+  assert.equal(parsed.focus, '收尾并核对排版')
+  assert.deepEqual(parsed.acceptance, ['正文 2000 字以上'])
+})
+
+test('an older three-part objective still parses, with an empty ledger', () => {
+  const legacy = '【锚点·逐字不改】\n旧目标\n\n【本轮焦点】\n旧焦点\n\n【验收】\n1. 甲\n2. 乙'
+  const parsed = parseObjective(legacy)
+  assert.equal(parsed.anchor, '旧目标')
+  assert.equal(parsed.focus, '旧焦点')
+  assert.deepEqual(parsed.acceptance, ['甲', '乙'])
+  assert.deepEqual(parsed.carried, [])
+})
+
+test('parseObjective tolerates a plain objective with no sections', () => {
+  const parsed = parseObjective('随便一个目标')
+  assert.equal(parsed.anchor, '随便一个目标')
+  assert.equal(parsed.focus, '')
+  assert.deepEqual(parsed.acceptance, [])
+})
+
+test('composeObjective hard-caps the written text', () => {
+  const text = composeObjective({ anchor: 'x'.repeat(900), focus: 'y'.repeat(900) }, 300)
+  assert.ok(text.length <= 301)
+})
+
+test('findAnchor reads the first create and never a later edit', () => {
+  const events = [
+    evt(1, 'goal/change', {
+      kind: 'goal/change',
+      operation: 'create',
+      goal: { id: 'g1', objective: '原始目标' },
+    }),
+    evt(2, 'goal/change', {
+      kind: 'goal/change',
+      operation: 'edit',
+      goal: { id: 'g1', objective: composeObjective({ anchor: '篡改', focus: 'x' }, 2000) },
+    }),
+  ]
+  assert.equal(findAnchor(events, 'g1'), '原始目标')
+  assert.equal(findAnchor(events, 'g2'), undefined)
+})
+
+test('findAnchor unwraps a three-part create objective', () => {
+  const anchor = '做一个自行车骑鹈鹕的页面'
+  const events = [
+    evt(1, 'goal/change', {
+      kind: 'goal/change',
+      operation: 'create',
+      goal: { id: 'g1', objective: composeObjective({ anchor, focus: '' }, 2000) },
+    }),
+  ]
+  assert.equal(findAnchor(events, 'g1'), anchor)
+})
+
+test('turnBounds scopes a range to one turn', () => {
+  const events = [
+    evt(1, 'turn/start', { turn: 1 }),
+    evt(2, 'turn/end', { turn: 1 }),
+    evt(3, 'turn/start', { turn: 2 }),
+    evt(4, 'turn/end', { turn: 2 }),
+  ]
+  assert.deepEqual(turnBounds(events, 2), { start: 3, end: 4 })
+  assert.deepEqual(turnBounds(events, 9), { start: -1, end: -1 })
+})
+
+test('isGoalRoundTurn only admits turns opened by a goal round', () => {
+  const events = [
+    evt(1, 'turn/start', { turn: 1 }),
+    evt(2, 'user/message', { source: { kind: 'user' } }),
+    evt(3, 'turn/end', { turn: 1 }),
+    evt(4, 'turn/start', { turn: 2 }),
+    evt(5, 'user/message', { source: { kind: 'goal', round: 1 } }),
+    evt(6, 'turn/end', { turn: 2 }),
+  ]
+  assert.equal(isGoalRoundTurn(events, 1), false)
+  assert.equal(isGoalRoundTurn(events, 2), true)
+  assert.equal(isGoalRoundTurn(events, 9), false)
+})
+
+test('lastGoalRound returns the newest round and its turn', () => {
+  const events = [
+    evt(1, 'turn/start', { turn: 1 }),
+    evt(2, 'user/message', { source: { kind: 'goal', round: 1 } }),
+    evt(3, 'turn/end', { turn: 1 }),
+    evt(4, 'turn/start', { turn: 2 }),
+    evt(5, 'user/message', { source: { kind: 'goal', round: 2 } }),
+  ]
+  assert.deepEqual(lastGoalRound(events), { round: 2, turn: 2 })
+  assert.equal(lastGoalRound([]), undefined)
+})
+
+test('collectRoundEvidence only reads events inside the turn', () => {
+  const events = [
+    evt(1, 'turn/start', { turn: 1 }),
+    evt(2, 'user/message', { source: { kind: 'goal', round: 1 } }),
+    evt(3, 'assistant/message', { message: { content: [{ type: 'text', text: '旧轮输出' }] } }),
+    evt(4, 'turn/end', { turn: 1 }),
+    evt(5, 'turn/start', { turn: 2 }),
+    evt(6, 'user/message', { source: { kind: 'goal', round: 2 } }),
+    evt(7, 'assistant/message', { message: { content: [{ type: 'text', text: '本轮输出' }] } }),
+    evt(8, 'tool/result', { message: { name: 'bash', content: [{ type: 'text', text: '结果 abc' }] } }),
+    evt(9, 'turn/end', { turn: 2 }),
+  ]
+  const text = collectRoundEvidence(events, 2, 16000)
+  assert.match(text, /本轮输出/)
+  assert.match(text, /结果 abc/)
+  assert.doesNotMatch(text, /旧轮输出/)
+})
+
+test('collectRoundEvidence is empty for a turn that never happened', () => {
+  const events = [
+    evt(1, 'turn/start', { turn: 3 }),
+    evt(2, 'user/message', { source: { kind: 'user' } }),
+    evt(3, 'assistant/message', { message: { content: [{ type: 'text', text: '普通回答' }] } }),
+    evt(4, 'turn/end', { turn: 3 }),
+  ]
+  assert.equal(collectRoundEvidence(events, 9, 16000), '')
+  // A human turn is never verified: the gate is isGoalRoundTurn, not the collector.
+  assert.equal(isGoalRoundTurn(events, 3), false)
+})
+
+test('collectRoundEvidence truncates long evidence', () => {
+  const events = [
+    evt(1, 'turn/start', { turn: 1 }),
+    evt(2, 'user/message', { source: { kind: 'goal', round: 1 } }),
+    evt(3, 'assistant/message', { message: { content: [{ type: 'text', text: 'x'.repeat(1500) }] } }),
+    evt(4, 'turn/end', { turn: 1 }),
+  ]
+  assert.match(collectRoundEvidence(events, 1, 1000), /evidence truncated/)
+})
+
+test('latestTodos takes the last whole write before a seq', () => {
+  const events = [
+    evt(1, 'todo/write', { todos: [{ content: 'a', status: 'pending' }] }),
+    evt(2, 'todo/write', { todos: [{ content: 'b', status: 'completed' }] }),
+    evt(3, 'todo/write', { todos: [{ content: 'c', status: 'pending' }] }),
+  ]
+  assert.deepEqual(latestTodos(events).map(t => t.content), ['c'])
+  assert.deepEqual(latestTodos(events, 2).map(t => t.content), ['b'])
+  assert.deepEqual(latestTodos([]), [])
+})
+
+test('extractJson parses plain, fenced and embedded JSON', () => {
+  assert.equal(extractJson('{"passed":true}').passed, true)
+  assert.equal(extractJson('```json\n{"passed":false}\n```').passed, false)
+  assert.equal(extractJson('理由：\n{"passed":true,"reason":"ok"}').reason, 'ok')
+  assert.equal(extractJson('no json here'), undefined)
+})
+
+test('a verdict cut off by the token ceiling is still read, not thrown away', () => {
+  // Long reasons routinely overflow max tokens; the reply then stops mid-string.
+  // Treating that as "no verdict" parks a goal whose audit actually arrived.
+  const cut = '{"passed":false,"reason":"本轮确有实质进展：article.md 全文 123 行已在证据中完整可见（七章齐备、无截断'
+  const verdict = extractJson(cut)
+  assert.ok(verdict, 'the truncated object is closed instead of discarded')
+  assert.equal(verdict.passed, false)
+  assert.ok(verdict.reason.startsWith('本轮确有实质进展'))
+
+  // Cut inside a list: the open array and object are both closed.
+  const listCut = '{"passed":false,"reason":"还差","left":["欠 A","欠 B'
+  const listed = extractJson(listCut)
+  assert.ok(listed)
+  assert.deepEqual(listed.left, ['欠 A', '欠 B'])
+
+  // Cut right after a key separator: the dangling tail is dropped, the rest kept.
+  const dangling = '{"passed":true,"reason":"完成","left":'
+  const kept = extractJson(dangling)
+  assert.ok(kept)
+  assert.equal(kept.passed, true)
+
+  // Something that is not a verdict object at all still normalizes to "not
+  // passed": repairing must never invent a pass.
+  assert.equal(normalizeVerdict(extractJson('{"totally":"different"')).passed, false)
+  assert.equal(extractJson('no json here'), undefined)
+})
+
+test('raw newlines and single-backslash paths do not throw the verdict away', () => {
+  // Models put literal line breaks inside JSON strings; JSON.parse refuses them.
+  const broken = '{"passed":false,"reason":"第一段\n第二段","left":["a"]}'
+  assert.equal(extractJson(broken).reason, '第一段\n第二段')
+
+  // A single backslash is not a legal escape, yet it is how Windows paths get
+  // written. `\新` would otherwise sink the whole object.
+  const win = '{"passed":true,"reason":"已写入 D:\\新建文件夹\\灯.docx 并复核","left":[]}'
+  const verdict = extractJson(win)
+  assert.equal(verdict.passed, true)
+  assert.ok(verdict.reason.includes('D:\\新建文件夹\\灯.docx'))
+
+  // Both faults at once, and cut off mid-string: still a usable verdict.
+  const both = '{"passed":false,"reason":"已写入 D:\\新建文件夹\\灯.docx\n但仍缺结尾'
+  const repaired = extractJson(both)
+  assert.ok(repaired)
+  assert.equal(repaired.passed, false)
+})
+
+test('normalizeVerdict defaults safely and bounds lists', () => {
+  const out = normalizeVerdict({
+    passed: 'true',
+    reason: '  证据不足  ',
+    anchorHits: [' 条款一 ', '', 5, '条款二', ...Array.from({ length: 6 }, (_, i) => `条款${i + 3}`)],
+    nextFocus: '  补结构  ',
+    acceptance: [' a ', '', 5, 'b'],
+    missing: [' c '],
+  })
+  assert.equal(out.passed, false)
+  assert.equal(out.reason, '证据不足')
+  assert.equal(out.nextFocus, '补结构')
+  // At most six anchor clauses, and only strings — the cap keeps the verdict
+  // segment a line a person can read.
+  assert.deepEqual(out.anchorHits, ['条款一', '条款二', '条款3', '条款4', '条款5', '条款6'])
+  assert.deepEqual(normalizeVerdict({ anchorHits: '条款一' }).anchorHits, [], 'a bare string is not a list')
+  assert.deepEqual(normalizeVerdict({}).anchorHits, [], 'no anchor clauses is an empty list, not undefined')
+  assert.deepEqual(out.acceptance, ['a', 'b'])
+  assert.deepEqual(out.missing, ['c'])
+  assert.deepEqual(out.left, [], 'a verdict with no ledger leaves the list empty')
+})
+
+test('the verifier prompt asks for the anchor clauses it checked, and says what a drift looks like', () => {
+  assert.match(DEFAULT_VERIFIER_SYSTEM, /anchorHits 是本轮证据对照过的锚点条款：逐字引用锚点原文的片段，至少一条、至多六条/)
+  assert.match(DEFAULT_VERIFIER_SYSTEM, /一条都对不上，这次判决就当作没有发生/)
+  assert.match(DEFAULT_VERIFIER_SYSTEM, /本轮焦点若对不上锚点里的任何一条，说明方向已经漂了：passed 给 false，nextFocus 返回空字符串让人定方向/)
+  assert.match(DEFAULT_VERIFIER_SYSTEM, /"anchorHits":\["逐字引用的锚点片段"\]/)
+  assert.match(ANCHOR_RETRY_NOTE, /anchorHits 必须逐字引用锚点原文/)
+})
+
+test('lastAssistantMessage returns the newest prose of its own round, not a later turn', () => {
+  const events = [
+    evt(1, 'turn/start', { turn: 1 }),
+    evt(2, 'assistant/message', { turn: 1, step: 1, message: { content: [{ type: 'tool-call', name: 'pwsh', arguments: '{}' }] } }),
+    evt(3, 'assistant/message', { turn: 1, step: 2, message: { content: [{ type: 'text', text: '文章已写完，还欠排版核对。' }] } }),
+    evt(4, 'turn/end', { turn: 1, reason: { kind: 'stop' } }),
+    evt(5, 'turn/start', { turn: 2 }),
+    evt(6, 'assistant/message', { turn: 2, message: { content: [{ type: 'text', text: '这是第二轮的。' }] } }),
+  ]
+  assert.equal(lastAssistantMessage(events, 1)?.text, '文章已写完，还欠排版核对。')
+  assert.equal(lastAssistantMessage(events, 2)?.text, '这是第二轮的。')
+})
+
+test('buildVerifierInput carries the ledger and the executor own account of what is owed', () => {
+  const text = buildVerifierInput({
+    anchor: '原始目标',
+    carried: ['欠第一项', '欠第二项'],
+    selfReport: '正文写完了，还欠排版核对。',
+    focus: '本轮焦点',
+    acceptance: ['判据一'],
+    todos: [{ content: '任务', status: 'pending' }],
+    round: 2,
+    maxRounds: 5,
+    evidence: '证据',
+  })
+  assert.match(text, /原始目标/)
+  assert.match(text, /上轮遗留/)
+  assert.match(text, /1\. 欠第一项/)
+  assert.match(text, /2\. 欠第二项/)
+  assert.match(text, /执行模型自己在轮末说的话/)
+  assert.match(text, /正文写完了，还欠排版核对。/)
+  assert.match(text, /本轮焦点/)
+  assert.match(text, /判据一/)
+  assert.match(text, /\[pending\] 任务/)
+  assert.match(text, /第 2 \/ 5 轮/)
+  assert.match(text, /证据/)
+  // The ledger must be read before the focus it constrains.
+  assert.ok(text.indexOf('上轮遗留') < text.indexOf('本轮焦点'))
+})
+
+test('buildVerifierInput shows removed todos as still open', () => {
+  const text = buildVerifierInput({
+    anchor: 'a', carried: [], selfReport: '', focus: 'f', acceptance: [], todos: [],
+    removed: [{ content: '补测试', status: 'pending' }],
+    round: 1, maxRounds: 3, evidence: '',
+  })
+  assert.match(text, /本轮中途被移除、且从未标完成的待办/)
+  assert.match(text, /\[pending\] 补测试/)
+  assert.match(DEFAULT_VERIFIER_SYSTEM, /被移除的待办为空/)
+})
+
+test('resolveConfig applies defaults and clamps', () => {
+  const d = resolveConfig({})
+  assert.equal(d.enabled, true)
+  assert.equal(d.system, DEFAULT_VERIFIER_SYSTEM)
+  assert.equal(d.maxObjectiveChars, 4000)
+  assert.equal(d.maxRounds, 8)
+  const c = resolveConfig({ enabled: false, maxObjectiveChars: 50, maxRounds: -2, verifierTimeoutMs: 999999 })
+  assert.equal(c.enabled, false)
+  assert.equal(c.maxObjectiveChars, 200)
+  assert.equal(c.maxRounds, 1)
+  assert.equal(c.verifierTimeoutMs, 300000)
+})
+
+test('the anchor is never truncated, and an oversized ledger is counted, not dropped', () => {
+  // The anchor alone is nearly the whole cap; it still comes out whole, and
+  // the ledger gives way instead of the anchor.
+  const anchor = '甲'.repeat(1900)
+  const carried = Array.from({ length: 30 }, (_, i) => `欠账第 ${i + 1} 项`)
+  const text = composeObjective({ anchor, carried, focus: '收口', acceptance: ['判据'] }, 2000)
+  assert.ok(text.length <= 2001, `composed text must respect the cap (${text.length})`)
+  const parsed = parseObjective(text)
+  assert.equal(parsed.anchor, anchor)
+  assert.equal(parsed.focus, '收口')
+  assert.deepEqual(parsed.acceptance, ['判据'])
+  // Ledger entries that did not fit are named as a count, so nothing is lost
+  // by silence.
+  const tail = parsed.carried[parsed.carried.length - 1]
+  assert.match(tail, /另有 \d+ 条未逐条列出/)
+  assert.ok(parsed.carried.length < 31, 'the overflow line replaces the entries it summarises')
+})
+
+test('a ledger that fits is written in full with no summary line', () => {
+  const text = composeObjective({ anchor: '锚', carried: ['a', 'b'], focus: 'f' }, 2000)
+  const parsed = parseObjective(text)
+  assert.deepEqual(parsed.carried, ['a', 'b'])
+})
+
+test('normalizeVerdict keeps a long ledger intact', () => {
+  const left = Array.from({ length: 30 }, (_, i) => `欠 ${i + 1}`)
+  const out = normalizeVerdict({ passed: false, left })
+  assert.equal(out.left.length, 24)
+  assert.equal(out.left[23], '欠 24')
+})
+
+test('removedTodos surfaces entries that vanished without being completed', () => {
+  const events = [
+    evt(1, 'turn/start', { turn: 1 }),
+    evt(2, 'todo/write', { todos: [{ content: 'a', status: 'pending' }, { content: 'b', status: 'pending' }] }),
+    evt(3, 'todo/write', { todos: [{ content: 'b', status: 'completed' }] }),
+    evt(4, 'todo/write', { todos: [] }),
+    evt(5, 'turn/end', { turn: 1 }),
+  ]
+  // `a` was dropped while pending; `b` was completed before it went away.
+  assert.deepEqual(removedTodos(events, 1), [{ content: 'a', status: 'pending' }])
+  assert.deepEqual(removedTodos(events, 9), [])
+})
+
+test('turnEndReason and isBrokenReason identify a round that never finished', () => {
+  const events = [
+    evt(1, 'turn/start', { turn: 1 }),
+    evt(2, 'turn/end', { turn: 1, reason: { kind: 'aborted' } }),
+    evt(3, 'turn/start', { turn: 2 }),
+    evt(4, 'turn/end', { turn: 2, reason: { kind: 'stop' } }),
+    evt(5, 'turn/start', { turn: 3 }),
+  ]
+  assert.equal(turnEndReason(events, 1), 'aborted')
+  assert.equal(turnEndReason(events, 2), 'stop')
+  assert.equal(turnEndReason(events, 3), null)
+  assert.equal(isBrokenReason('aborted'), true)
+  assert.equal(isBrokenReason('stop'), false)
+  assert.equal(isBrokenReason(null), false)
+})
+
+test('routeStillBroken expires a remembered outage', () => {
+  const entry = { at: 1000, reason: 'gone' }
+  assert.equal(routeStillBroken(entry, 1000 + 60_000, 600_000), true)
+  assert.equal(routeStillBroken(entry, 1000 + 601_000, 600_000), false)
+  assert.equal(routeStillBroken(undefined, 5000, 600_000), false)
+})
+
+test('goalHistory reads every edit of one goal and nothing else', () => {
+  const edit = (seq, id, carried, focus) => evt(seq, 'goal/change', {
+    kind: 'goal/change', operation: 'edit',
+    goal: { id, objective: composeObjective({ anchor: 'A', carried, focus }, 2000) },
+  })
+  const events = [
+    evt(1, 'goal/change', { kind: 'goal/change', operation: 'create', goal: { id: 'g1', objective: 'A' } }),
+    edit(2, 'g1', ['欠一'], '焦点一'),
+    edit(3, 'g2', ['别的'], '别目标'),
+    edit(4, 'g1', ['欠一'], '焦点二'),
+  ]
+  assert.deepEqual(goalHistory(events, 'g1'), [
+    { focus: '焦点一', left: ['欠一'] },
+    { focus: '焦点二', left: ['欠一'] },
+  ])
+  assert.deepEqual(goalHistory(events, 'g3'), [])
+})
+
+test('detectStall fires only when the ledger has been flat for the whole window', () => {
+  const flat = ['欠一', '欠二']
+  const h = (lefts) => lefts.map((left, i) => ({ focus: `f${i}`, left }))
+  // Two previous rewrites say the same as the verdict being written.
+  assert.deepEqual(detectStall(h([flat, flat]), flat, 3), { stalled: true, kind: 'ledger', rounds: 3 })
+  // One of them moved: not a stall.
+  assert.equal(detectStall(h([['x'], flat]), flat, 3).stalled, false)
+  // The verdict itself moved: not a stall.
+  assert.equal(detectStall(h([flat, flat]), ['欠一'], 3).stalled, false)
+  // Not enough history yet.
+  assert.equal(detectStall(h([flat]), flat, 3).stalled, false)
+  // An empty ledger is "done", not "stuck".
+  assert.equal(detectStall(h([[], []]), [], 3).stalled, false)
+})
+
+test('composeObjective places a notice line above the focus', () => {
+  const text = composeObjective({ anchor: 'A', focus: 'F', notice: '（预算：剩 1 轮）' }, 2000)
+  const parsed = parseObjective(text)
+  assert.ok(parsed.focus.startsWith('（预算：剩 1 轮）\nF'), parsed.focus)
+  assert.equal(composeObjective({ anchor: 'A', focus: 'F', notice: '  ' }, 2000).includes('（预算'), false)
+})
+
+test('buildVerifierInput shows past rewrites and warns one round before the hard stop', () => {
+  const flat = ['欠一']
+  const history = [{ focus: 'f1', left: flat }, { focus: 'f2', left: flat }]
+  const text = buildVerifierInput({
+    anchor: 'a', carried: flat, selfReport: '', focus: 'f', acceptance: [], todos: [], history,
+    round: 3, maxRounds: 8, evidence: '',
+  })
+  assert.match(text, /历次改写/)
+  assert.match(text, /倒数第 1 次改写：焦点「f2」/)
+  assert.match(text, /【停滞警告】/)
+  // A ledger that moved last round gets no warning.
+  const calm = buildVerifierInput({
+    anchor: 'a', carried: ['欠一'], selfReport: '', focus: 'f', acceptance: [], todos: [],
+    history: [{ focus: 'f1', left: ['欠一', '欠二'] }, { focus: 'f2', left: ['欠一'] }],
+    round: 3, maxRounds: 8, evidence: '',
+  })
+  assert.doesNotMatch(calm, /【停滞警告】/)
+})
+
+test('every line the plugin parks a goal with is recognised, and nothing else is', () => {
+  const anchor = '做一个鹈鹕骑车页'
+  const base = { anchor, carried: ['补一段环境音'], acceptance: ['一眼可辨'] }
+  // The four rewrites applyVerdict writes, composed exactly as it composes them.
+  const budget = composeObjective({ ...base, focus: '收尾', notice: `${PARK.budget}已用满 8 轮，停在这里等人接手）` }, 2000)
+  const stalled = composeObjective({ ...base, focus: '换方向', notice: `${PARK.stalled}账本已连续 3 轮无变化）` }, 2000)
+  const stopped = composeObjective({ ...base, focus: `${PARK.stopped}上面这些就是要接着做的）` }, 2000)
+  const broken = composeObjective({ ...base, focus: PARK.error, notice: `${PARK.verifier}，目标发生错误；恢复后重审这一轮）` }, 2000)
+  assert.deepEqual(parkedObjective(budget), { parked: true, kind: 'budget', focus: '收尾' })
+  assert.deepEqual(parkedObjective(stalled), { parked: true, kind: 'stalled', focus: '换方向' })
+  assert.deepEqual(parkedObjective(stopped), { parked: true, kind: 'stopped', focus: '' })
+  assert.deepEqual(parkedObjective(broken), { parked: true, kind: 'error', focus: '' })
+
+  // A live objective — including one whose focus merely *mentions* stopping —
+  // is not parked; its focus section is handed back as written, notice line
+  // included, the way `parseObjective` reads it.
+  const live = composeObjective({ ...base, focus: '把「预算用尽」四个字写进页面标题', notice: '（预算：还剩 3 轮）' }, 2000)
+  assert.equal(parkedObjective(live).parked, false)
+  assert.equal(parkedObjective(live).focus, parseObjective(live).focus)
+  assert.equal(parkedObjective(live).kind, '')
+  assert.equal(parkedObjective('').parked, false)
+  assert.equal(parkedObjective('plain text objective').parked, false)
+})
+
+test('a parked rewrite is not a verdict and does not count toward a stall', () => {
+  const g = { id: 'g1' }
+  const edit = (objective, revision) => evt(revision, 'goal/change', {
+    kind: 'goal/change', operation: 'edit', goal: { id: 'g1', revision, objective },
+  })
+  const live = (focus, left) => composeObjective({ anchor: 'a', carried: left, focus }, 2000)
+  const parked = composeObjective({
+    anchor: 'a', carried: ['欠一'], focus: '收尾', notice: `${PARK.budget}已用满 8 轮，停在这里等人接手）`,
+  }, 2000)
+  const events = [
+    evt(0, 'goal/change', { kind: 'goal/change', operation: 'create', goal: { ...g, objective: live('起步', []) } }),
+    edit(live('第一刀', ['欠一']), 2),
+    edit(parked, 3),
+  ]
+  const history = goalHistory(events, 'g1')
+  assert.deepEqual(history, [{ focus: '第一刀', left: ['欠一'] }])
+  // With the park counted, the very first verdict after a resume would be the
+  // third "unchanged" ledger in a row and the goal would stall on the spot.
+  const counted = [...history, { focus: '收尾', left: ['欠一'] }]
+  assert.equal(detectStall(counted, ['欠一'], 3).stalled, true)
+  assert.equal(detectStall(history, ['欠一'], 3).stalled, false)
+})
+
+test('evidence shows each tool call once and leaves the closing self-report out', () => {
+  const events = [
+    evt(1, 'turn/start', { turn: 1 }),
+    evt(2, 'assistant/message', { message: { content: [
+      { type: 'text', text: '先看一下目录' },
+      { type: 'tool-call', name: 'bash', arguments: '{"cmd":"dir"}' },
+    ] } }),
+    evt(3, 'tool/call', { name: 'bash', arguments: '{"cmd":"dir"}' }),
+    evt(4, 'tool/result', { message: { name: 'bash', content: [{ type: 'text', text: 'a.html' }] } }),
+    evt(5, 'assistant/message', { message: { content: [{ type: 'text', text: '做完了一半，还欠环境音' }] } }),
+    evt(6, 'turn/end', { turn: 1, reason: { kind: 'completed' } }),
+  ]
+  const report = lastAssistantMessage(events, 1)
+  assert.equal(report.event.seq, 5)
+  assert.equal(report.text, '做完了一半，还欠环境音')
+  // A turn this session never ran has no report to speak of.
+  assert.equal(lastAssistantMessage(events, 9), undefined)
+
+  const evidence = collectRoundEvidence(events, 1, 4000, report.event.seq)
+  assert.match(evidence, /\[assistant\]\n先看一下目录/)
+  assert.match(evidence, /\[call bash\]\n\{"cmd":"dir"\}/)
+  assert.match(evidence, /\[tool:bash\]\na\.html/)
+  // Once, from the `tool/call` event — never a second copy from the assistant
+  // message's own block, and never the self-report, which is shown on its own.
+  assert.equal(evidence.match(/\[call bash\]/g).length, 1)
+  assert.doesNotMatch(evidence, /做完了一半/)
+  // Without the omission the report is part of the evidence, as before.
+  assert.match(collectRoundEvidence(events, 1, 4000), /做完了一半/)
+})
+
+test('diagMaxBytes defaults to 5 MB and is clamped into a sane range', () => {
+  assert.equal(resolveConfig({}).diagMaxBytes, 5 * 1024 * 1024)
+  assert.equal(resolveConfig({ diagMaxBytes: 0 }).diagMaxBytes, 65536)
+  assert.equal(resolveConfig({ diagMaxBytes: 'x' }).diagMaxBytes, 5 * 1024 * 1024)
+  assert.equal(resolveConfig({ diagMaxBytes: 10 * 1024 * 1024 }).diagMaxBytes, 10 * 1024 * 1024)
+  assert.equal(resolveConfig({ diagMaxBytes: Number.MAX_SAFE_INTEGER }).diagMaxBytes, 512 * 1024 * 1024)
+})
+
+test('the six turn-end reasons of the Host are each placed on purpose', () => {
+  // `dsh-session` types.ts: completed | aborted | max-tokens | interrupted | forked | error.
+  // A round the person stopped, that was capped, or that errored has no evidence
+  // worth a verifier call. `interrupted` (a Host restart) and `forked` keep the
+  // partial evidence they produced and are audited — that is what lets a goal
+  // pick itself up after a restart instead of sitting disarmed for ever.
+  const table = {
+    completed: false,
+    aborted: true,
+    'max-tokens': true,
+    interrupted: false,
+    forked: false,
+    error: true,
+  }
+  for (const [reason, broken] of Object.entries(table)) {
+    assert.equal(isBrokenReason(reason), broken, reason)
+  }
+  assert.equal(isBrokenReason('unknown'), false)
+  assert.equal(isBrokenReason(null), false)
+})
+
+test('citedPaths reads the three shapes a file reference can take, and nothing else', () => {
+  // A reason names files the way a person names them: a drive letter, an
+  // absolute POSIX path with an extension, or an explicit relative path.
+  assert.deepEqual(citedPaths('产物在 D:\\work\\out\\index.html 与 /srv/a/b.json，还有 ./dist/c.css'), [
+    'D:\\work\\out\\index.html',
+    '/srv/a/b.json',
+    './dist/c.css',
+  ])
+  // Not a file reference: a URL, a bare word, a ratio, a word with no extension.
+  assert.deepEqual(citedPaths('见 http://example.com/x/y.png 和 /usr 与 3/4 与 a/b 与 README'), [])
+  // A run of them is deduplicated: the same file named twice is one check.
+  assert.deepEqual(citedPaths('D:\\a\\b.js 再看 D:\\a\\b.js'), ['D:\\a\\b.js'])
+})
+
+test('a reason that points at a file that is not there fails the verdict', () => {
+  const reason = '改了 D:\\work\\out\\index.html，首页指标已接上'
+  const gone = verifyCitedPaths(reason, (path) => path !== 'D:\\work\\out\\index.html')
+  assert.equal(gone.missing.length, 1)
+  assert.ok(gone.reason.startsWith(reason), 'the reason it gave is kept')
+  assert.ok(gone.reason.includes('引用路径不存在'), gone.reason)
+  // Everything there: untouched, byte for byte.
+  const there = verifyCitedPaths(reason, () => true)
+  assert.deepEqual(there, { reason, missing: [] })
+  // A relative path is not checked: it resolves against the Host's cwd, which is
+  // not where the session ran, so a miss would be a lie.
+  assert.deepEqual(verifyCitedPaths('补了 ./dist/app.css', () => false).missing, [])
+  // No path at all: nothing to check.
+  assert.deepEqual(verifyCitedPaths('证据只有自述', () => false), { reason: '证据只有自述', missing: [] })
+})

@@ -1,0 +1,11 @@
+# dsh-goal-iteration — dsh bundle patch.
+#
+# Host + Client halves. The Host half relies on the goal service, goal tools,
+# goal round driver, agent loop and LLM service already mounted by dsh-base;
+# it only adds the per-round model judge. The Client half draws the one line
+# in the conversation flow and the plugin's own settings page. No dependencies
+# on those rows.
+
+- insert:
+    - id: goal-iteration
+      name: 'dsh-goal-iteration'
