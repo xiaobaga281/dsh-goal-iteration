@@ -1,0 +1,46 @@
+name: Sync release from npm
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/sync-release.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download published npm tarball
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/pkg
+          curl -fsSL https://registry.npmjs.org/dsh-goal-iteration/-/dsh-goal-iteration-2.27.1.tgz -o /tmp/pkg.tgz
+          tar -xzf /tmp/pkg.tgz -C /tmp/pkg
+          test -f /tmp/pkg/package/promo/01-hero.png
+          test -f /tmp/pkg/package/README.md
+
+      - name: Copy package contents
+        run: |
+          set -euo pipefail
+          cp -a /tmp/pkg/package/. ./
+
+      - name: Commit and push
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -A
+          if git diff --cached --quiet; then
+            echo 'NO_CHANGES'
+            exit 0
+          fi
+          git commit -m 'release: sync 2.27.1 from npm (incl. promo images)'
+          git push origin HEAD:main
