@@ -10,11 +10,11 @@
 
 | 目标自迭代 | 一轮要过六道关 |
 | --- | --- |
-| ![目标自迭代主视觉](https://cdn.jsdelivr.net/npm/dsh-goal-iteration@2.28.5/promo/01-hero.png) | ![一轮要过六道关](https://cdn.jsdelivr.net/npm/dsh-goal-iteration@2.28.5/promo/02-mechanism.png) |
+| ![目标自迭代主视觉](https://cdn.jsdelivr.net/npm/dsh-goal-iteration@2.28.7/promo/01-hero.png) | ![一轮要过六道关](https://cdn.jsdelivr.net/npm/dsh-goal-iteration@2.28.7/promo/02-mechanism.png) |
 
 | 那一行自己会说真话 | 它修的不是「完成」 |
 | --- | --- |
-| ![那一行自己会说真话](https://cdn.jsdelivr.net/npm/dsh-goal-iteration@2.28.5/promo/03-frontend.png) | ![它修的不是「完成」](https://cdn.jsdelivr.net/npm/dsh-goal-iteration@2.28.5/promo/04-why.png) |
+| ![那一行自己会说真话](https://cdn.jsdelivr.net/npm/dsh-goal-iteration@2.28.7/promo/03-frontend.png) | ![它修的不是「完成」](https://cdn.jsdelivr.net/npm/dsh-goal-iteration@2.28.7/promo/04-why.png) |
 
 ## 机制
 
@@ -23,7 +23,7 @@
 目标 objective 被写成固定结构，每次改写都整体重写，锚点段原样搬运：
 
 ```
-【锚点·逐字不改】
+【锚点】
 做一个精美精致的、自行车骑鹈鹕的 HTML 页面
 
 【上轮遗留】
@@ -46,7 +46,7 @@
 3. 光影与色温统一
 ```
 
-- 锚点只从该 goal 首个 `create` 事件取，之后任何 `edit` 都不会碰到它；`composeObjective` 写回时锚点全文写入，**永不截断**。若锚点本身就超过 `maxObjectiveChars`，整份目标会超过这个预算，由宿主自己的上限决定是否接受；插件不会为了凑预算偷偷改掉用户的话。
+- 锚点只从该 goal 首个 `create` 事件取，之后任何 `edit` 都不会碰到它；`composeObjective` 写回时锚点全文写入，**永不截断**。若整段锚点（含标题行）本身超过 `maxObjectiveChars`，或按预算截断会改到锚点，整份目标会保留并可能超出这个预算，由宿主自己的上限决定是否接受；插件不会为了凑预算偷偷改掉用户的话。旧目标里已有的 `【锚点·逐字不改】` 仍兼容读取，新写入一律用 `【锚点】`。
 - **账本只增不减**：验证器每轮逐条结算上轮遗留，只有证据能销一条；验证器漏写账本时代码退回目标上原有的那份，绝不凭空销账。账本放不下时溢出条目压成一行「另有 N 条未逐条列出」，计数不会丢。
 - 焦点段上面可以有一行提示（预算、停滞），宿主每轮把目标全文念给执行模型，所以执行模型和验证器看到的是同一份预算。
 - 判决段记录**上一轮**的判决（通过 / 未通过 / 停机 / 验证器故障 + 对照过的锚点条款 + 理由 + 路由，四行以内），是给人看的：点开对话流那一行就能读到，不必翻诊断文件。它不参与下一轮的执行指令，只有焦点段是。
@@ -164,7 +164,7 @@ npm test      # node --test tests/{logic,artifacts,host,verdict,projection,clien
 npm run replay  # node tools/replay.mjs tests/fixtures/stream-park-resume.jsonl，按真实日志逐事件打印每行说什么
 ```
 
-167 条：`logic` 纯函数（五段式往返、锚点永不截断且自己超预算时目标整体允许超出、锚点内嵌段标记不被误切、账本溢出计数、`removedTodos`、`goalHistory`/`detectStall` 与停机 edit 不计、`parkedObjective` 四种停机标记、判决写读往返、`anchorHits` 上限与默认、系统提示的锚点规则、引用路径只认三种形态、证据去重、六种结束原因、配置钳位、显式空账本与省略账本的区分）、`artifacts` 产物审计（写入/补丁路径提取、只写不读拒绝、shell 读/验证命令算回读、静默 shell 写入器从命令提取路径且仍需回读、测试必须在写入之后、写前读不算、`echo` 不算、无结果/非零退出与 `echo test` 不算、stale/missing、扫描后又被改的文件、图片/密钥/越界、上限、goal 隔离的 sidecar 往返、`artifactRefs` 8 位前缀与无关产物拒绝、会话 header cwd 优先、present 的 DOCX 抽取与 shell 输出观察、验证器未读正文拒绝、closure 读取 `unchecked` 旧产物、视觉缺口归人工复核）、`host` 装配与守卫（按 agent 注册提示段、created/disposed 生命周期、schema↔配置页对照）、`verdict` 判决全分支（含回退、超时、失败重审、补审计跳过、停滞、预算、passed+账本降级、显式销账通过、漏写账本保留、验证器先读产物再通过、没点名锚点再问→续轮 / 停机、空白差异仍算引用、只读产物工具回填与 4 次往返上限、一次 closure 完成 / closure 失败 park / closure 判定未达成续轮 / 视觉人工确认 / 结构化账本自动销账 / 已 met 焦点丢弃 / 关键验收未 met 改判 / 未结账本不被收口抹掉、running agent 的判决延后到 idle maintenance、iterate 判决等下一轮进 inbox 才结束 maintenance、扫描抛错时不 complete 且原 sidecar 逐字保留）、`projection` 投影（折叠、落地归属、落地在目标文本回环后仍保留、被停的轮不抢下一轮、判决挂在哪一轮、四行判决段与 `quoteAnchor`、旧 checkpoint 行补 `anchorHits`、引用稳定与无目标会话不换对象、两个 schema 永不抛、真实四轮流、恢复归一化、显式轮次上限不被配置覆盖、预算对齐与停机留余量、审计读投影）、`client` 浏览器半契约（驱动源、行定位、各态文案表含首轮两态与「无需迭代 / 已完成」两态、展开与键盘含「对应锚点」行、主题别名与裸色、词典键、配置页、脱敏 transcript 回放、回放完成态）。
+167 条：`logic` 纯函数（五段式往返、锚点块超预算或截断会改到锚点时整份保留、锚点内嵌段标记不被误切、账本溢出计数、`removedTodos`、`goalHistory`/`detectStall` 与停机 edit 不计、`parkedObjective` 四种停机标记、判决写读往返、`anchorHits` 上限与默认、系统提示的锚点规则、引用路径只认三种形态、证据去重、六种结束原因、配置钳位、显式空账本与省略账本的区分）、`artifacts` 产物审计（写入/补丁路径提取、只写不读拒绝、shell 读/验证命令算回读、静默 shell 写入器从命令提取路径且仍需回读、测试必须在写入之后、写前读不算、`echo` 不算、无结果/非零退出与 `echo test` 不算、stale/missing、扫描后又被改的文件、图片/密钥/越界、上限、goal 隔离的 sidecar 往返、`artifactRefs` 8 位前缀与无关产物拒绝、会话 header cwd 优先、present 的 DOCX 抽取与 shell 输出观察、验证器未读正文拒绝、closure 读取 `unchecked` 旧产物、视觉缺口归人工复核）、`host` 装配与守卫（按 agent 注册提示段、created/disposed 生命周期、schema↔配置页对照）、`verdict` 判决全分支（含回退、超时、失败重审、补审计跳过、停滞、预算、passed+账本降级、显式销账通过、漏写账本保留、验证器先读产物再通过、没点名锚点再问→续轮 / 停机、空白差异仍算引用、只读产物工具回填与 4 次往返上限、一次 closure 完成 / closure 失败 park / closure 判定未达成续轮 / 视觉人工确认 / 结构化账本自动销账 / 已 met 焦点丢弃 / 关键验收未 met 改判 / 未结账本不被收口抹掉、running agent 的判决延后到 idle maintenance、iterate 判决等下一轮进 inbox 才结束 maintenance、扫描抛错时不 complete 且原 sidecar 逐字保留）、`projection` 投影（折叠、落地归属、落地在目标文本回环后仍保留、被停的轮不抢下一轮、判决挂在哪一轮、四行判决段与 `quoteAnchor`、旧 checkpoint 行补 `anchorHits`、引用稳定与无目标会话不换对象、两个 schema 永不抛、真实四轮流、恢复归一化、显式轮次上限不被配置覆盖、预算对齐与停机留余量、审计读投影）、`client` 浏览器半契约（驱动源、行定位、各态文案表含首轮两态与「无需迭代 / 已完成」两态、展开与键盘含「对应锚点」行、主题别名与裸色、词典键、配置页、脱敏 transcript 回放、回放完成态）。
 
 ## 兼容
 

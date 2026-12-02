@@ -714,7 +714,7 @@ test('a round that ended any way still has its own line, and an earlier one keep
   }
 
   // A three-round goal, read while round three's audit is still out.
-  const C = '【锚点·逐字不改】x【上轮遗留】…【本轮焦点】v3'
+  const C = '【锚点】x【上轮遗留】…【本轮焦点】v3'
   // Round one ran on the goal's own words; its audit re-aimed the goal, so it
   // landed and keeps that word even though two rounds have opened since.
   assert.equal(show(record(1, { landed: true }), 'active', C, 3), '目标已迭代')
@@ -749,7 +749,7 @@ test('a round the person stopped never claims the landing of the round after it'
     })
     return out === null ? null : rowElement(out).props['aria-label']
   }
-  const B = '【锚点·逐字不改】x【本轮焦点】v2'
+  const B = '【锚点】x【本轮焦点】v2'
   const r2 = record(2, { ended: 'aborted' })
   const r3 = record(3, { landed: true })
 

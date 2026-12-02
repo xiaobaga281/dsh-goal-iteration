@@ -7,12 +7,18 @@
 
 /** Section markers of the objective written back into the goal. */
 export const MARK = {
-  anchor: '【锚点·逐字不改】',
+  anchor: '【锚点】',
   carried: '【上轮遗留】',
   focus: '【本轮焦点】',
   verdict: '【上轮判决】',
   accept: '【验收】',
 }
+
+/**
+ * The anchor heading used before 2.28.7. Kept for reading objectives that are
+ * already in a session log; `composeObjective` always writes the short one.
+ */
+const LEGACY_ANCHOR_MARK = '【锚点·逐字不改】'
 
 /**
  * The lines a parked objective wears. The plugin writes them when it parks a
@@ -391,7 +397,12 @@ export function quoteAnchor(hits, anchor) {
 export function parseObjective(text) {
   const raw = typeof text === 'string' ? text : ''
   const found = []
-  for (const [key, mark] of Object.entries(MARK)) {
+  const marks = [
+    ['anchor', MARK.anchor],
+    ['anchor', LEGACY_ANCHOR_MARK],
+    ...Object.entries(MARK).filter(([key]) => key !== 'anchor'),
+  ]
+  for (const [key, mark] of marks) {
     let at = raw.indexOf(mark)
     while (at > 0 && raw[at - 1] !== '\n' && raw[at - 1] !== '\r') {
       at = raw.indexOf(mark, at + 1)
@@ -404,6 +415,7 @@ export function parseObjective(text) {
   }
   const section = new Map()
   found.forEach((item, index) => {
+    if (section.has(item.key)) return
     const stop = index + 1 < found.length ? found[index + 1].at : raw.length
     section.set(item.key, raw.slice(item.end, stop).trim())
   })
@@ -447,8 +459,8 @@ export function parkedObjective(text) {
  *
  * The cap budgets the document, but it is never a licence to shorten the
  * anchor: that is the one thing the person said, and a silently cut anchor
- * makes every later round audit a goal they never wrote. The anchor is paid
- * for first and written whole. If it alone fills or exceeds the cap, the
+ * makes every later round audit a goal they never wrote. The anchor block is
+ * paid for first and written whole. If it alone fills or exceeds the cap, the
  * document is returned whole and the cap is exceeded; the Host's own limit is
  * the only thing that may reject it. Within the cap, acceptance, the focus and
  * the verdict are written whole too, and the ledger is the section that yields
@@ -473,8 +485,12 @@ export function composeObjective({ anchor, carried, focus, acceptance, notice, v
   const verdictText = composeVerdict(verdict)
   const verdictBlock = verdictText === '' ? [] : ['', MARK.verdict, ...verdictText.split('\n')]
 
-  // Everything except the ledger, in display order.
-  const fixed = [MARK.anchor, anchorText, ...focusBlock, ...verdictBlock, ...acceptBlock].join('\n')
+  // Everything except the ledger, in display order. The marker is part of the
+  // anchor's cost: a cap that fits the text but not its heading still cuts the
+  // text when the whole document is sliced.
+  const anchorBlock = [MARK.anchor, anchorText]
+  const anchorBlockLength = anchorBlock.join('\n').length
+  const fixed = [...anchorBlock, ...focusBlock, ...verdictBlock, ...acceptBlock].join('\n')
   // A ledger section costs its marker line, and room is held back for a
   // summary line in case not every entry fits — the summary is what keeps the
   // count honest, so it is paid for before any entry is.
@@ -499,17 +515,21 @@ export function composeObjective({ anchor, carried, focus, acceptance, notice, v
     kept.push(named.length + used <= ledgerRoom + reserve ? named : shortTail(overflow.length))
   }
 
-  const lines = [MARK.anchor, anchorText]
+  const lines = [...anchorBlock]
   if (kept.length > 0) lines.push('', MARK.carried, ...kept)
   lines.push(...focusBlock, ...verdictBlock, ...acceptBlock)
   const text = lines.join('\n').trim()
   if (text.length <= cap) return text
-  // The anchor is the user's own text, not plugin-authored budget. If it
-  // already fills the cap, cutting the tail would still leave an anchor that
-  // ends mid-sentence; return the whole document and let the Host reject it
-  // rather than silently audit a different goal.
-  if (anchorText.length >= cap) return text
-  return `${text.slice(0, cap).trimEnd()}…`
+  // The anchor is the user's own text, not plugin-authored budget. If its
+  // block already fills the cap, cutting the tail would still leave an anchor
+  // that ends mid-sentence; return the whole document and let the Host reject
+  // it rather than silently audit a different goal. The same is true whenever
+  // the cut would make the returned document parse to a different anchor,
+  // including a partial section marker attached to the user's last word.
+  const sliced = text.slice(0, cap).trimEnd()
+  const candidate = `${sliced}…`
+  if (anchorBlockLength >= cap || parseObjective(candidate).anchor !== anchorText) return text
+  return candidate
 }
 
 /**

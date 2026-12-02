@@ -459,7 +459,7 @@ test('a failing verdict with a focus rewrites the objective, keeps the anchor ve
   const written = h.calls.find(([name]) => name === 'edit')[1]
   assert.ok(written.includes(ANCHOR), 'anchor must survive verbatim')
   assert.ok(written.includes('把剩余 9 个指标的 SQL 落到同一个视图里'), 'focus must be written')
-  assert.ok(written.includes('【锚点·逐字不改】') && written.includes('【本轮焦点】'))
+  assert.ok(written.includes('【锚点】') && written.includes('【本轮焦点】'))
   assert.ok(written.includes('12 个指标都能在 dashboard 上取到数'), 'acceptance list must be written back')
 })
 

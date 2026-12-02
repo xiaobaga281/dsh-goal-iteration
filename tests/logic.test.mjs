@@ -72,7 +72,7 @@ test('the carried ledger survives a round-trip and never displaces the anchor', 
     focus: '收尾并核对排版',
     acceptance: ['正文 2000 字以上'],
   }, 2000)
-  assert.ok(text.indexOf('【锚点·逐字不改】') < text.indexOf('【上轮遗留】'))
+  assert.ok(text.indexOf('【锚点】') < text.indexOf('【上轮遗留】'))
   assert.ok(text.indexOf('【上轮遗留】') < text.indexOf('【本轮焦点】'))
   const parsed = parseObjective(text)
   assert.equal(parsed.anchor, anchor)
@@ -81,7 +81,7 @@ test('the carried ledger survives a round-trip and never displaces the anchor', 
   assert.deepEqual(parsed.acceptance, ['正文 2000 字以上'])
 })
 
-test('an older three-part objective still parses, with an empty ledger', () => {
+test('an older objective using the pre-2.28.7 anchor marker still parses', () => {
   const legacy = '【锚点·逐字不改】\n旧目标\n\n【本轮焦点】\n旧焦点\n\n【验收】\n1. 甲\n2. 乙'
   const parsed = parseObjective(legacy)
   assert.equal(parsed.anchor, '旧目标')
@@ -97,11 +97,13 @@ test('parseObjective tolerates a plain objective with no sections', () => {
   assert.deepEqual(parsed.acceptance, [])
 })
 
-test('composeObjective keeps the anchor whole even when it alone exceeds the cap', () => {
-  const anchor = 'x'.repeat(900)
-  const text = composeObjective({ anchor, focus: 'y'.repeat(900) }, 300)
-  assert.ok(text.length > 300)
-  assert.equal(parseObjective(text).anchor, anchor)
+test('composeObjective keeps the anchor whole when the anchor block exceeds the cap', () => {
+  for (const length of [280, 287, 288, 289, 295, 900]) {
+    const anchor = 'x'.repeat(length)
+    const text = composeObjective({ anchor, focus: 'y'.repeat(900) }, 300)
+    assert.ok(text.length > 300)
+    assert.equal(parseObjective(text).anchor, anchor)
+  }
 })
 
 test('composeObjective caps optional text when the anchor fits', () => {
