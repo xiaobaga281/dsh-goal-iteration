@@ -299,6 +299,99 @@ test('the row is drawn from the projection, and a turn no round opened draws not
   assert.ok(!source.includes('<goal_round'))
 })
 
+test('a create_goal that never iterated says 无需迭代 on its first turn', () => {
+  const { captured, render, t } = boot()
+  const view = rowComponent(captured)
+  const initial = record(0, {
+    turn: 1,
+    landed: true,
+    verdict: { kind: 'passed', anchorHits: [], reason: '读回通过', route: '' },
+  })
+  const single = render(view, {
+    t,
+    node: { data: { turn: 1 } },
+    useProjection: faces(
+      { goal: { id: 'goal-1', phase: 'complete', objective: 'x' }, roundsStarted: 0 },
+      { goalId: 'goal-1', roundsStarted: 0, rounds: [initial] },
+    ),
+  })
+  assert.match(wordsOf(single), /^目标无需迭代/)
+  assert.equal(rowElement(single).props['data-noop'], '')
+
+  // One goal round after the human turn is already an iteration. It must not
+  // be spoken for as "无需迭代" merely because roundsStarted is 1.
+  const oneGoalRound = [
+    initial,
+    record(1, {
+      turn: 2,
+      landed: true,
+      verdict: { kind: 'passed', anchorHits: [], reason: '', route: '' },
+    }),
+  ]
+  const oneGoal = { goal: { id: 'goal-1', phase: 'complete', objective: 'x' }, roundsStarted: 1 }
+  const one = { goalId: 'goal-1', roundsStarted: 1, rounds: oneGoalRound }
+  assert.equal(render(view, { t, node: { data: { turn: 1 } }, useProjection: faces(oneGoal, one) }), null)
+  assert.match(wordsOf(render(view, { t, node: { data: { turn: 2 } }, useProjection: faces(oneGoal, one) })), /^目标已完成/)
+
+  // A multi-round goal keeps the human turn silent; only its goal rounds speak.
+  const rounds = [
+    initial,
+    record(1, {
+      turn: 2,
+      landed: true,
+      verdict: { kind: 'failed', anchorHits: [], reason: '', route: '' },
+    }),
+    record(2, {
+      turn: 3,
+      landed: true,
+      verdict: { kind: 'passed', anchorHits: [], reason: '', route: '' },
+    }),
+  ]
+  const goal = { goal: { id: 'goal-1', phase: 'complete', objective: 'x' }, roundsStarted: 2 }
+  const all = { goalId: 'goal-1', roundsStarted: 2, rounds }
+  assert.equal(render(view, { t, node: { data: { turn: 1 } }, useProjection: faces(goal, all) }), null)
+  assert.match(wordsOf(render(view, { t, node: { data: { turn: 2 } }, useProjection: faces(goal, all) })), /^目标已迭代/)
+  assert.match(wordsOf(render(view, { t, node: { data: { turn: 3 } }, useProjection: faces(goal, all) })), /^目标已完成/)
+})
+
+test('a non-goal session never draws a goal row', () => {
+  const { captured, render, t } = boot()
+  const view = rowComponent(captured)
+  const stale = {
+    goalId: 'goal-old',
+    roundsStarted: 0,
+    rounds: [record(0, { turn: 1, landed: true })],
+  }
+  const node = { data: { turn: 1 } }
+  for (const goalFace of [
+    null,
+    undefined,
+    { goal: null },
+    { goal: { id: 'goal-x' } },
+    { goal: { id: '', phase: 'complete' } },
+    // A closed/removed goal can leave its old id and rounds behind; the phase
+    // allowlist is what keeps that history from turning into a live goal row.
+    { goal: { id: 'goal-old', phase: 'cleared' } },
+    { goal: { id: 'goal-old', phase: 'archived' } },
+  ]) {
+    const drawn = render(view, { t, node, useProjection: faces(goalFace, stale) })
+    assert.equal(drawn, null)
+    assert.ok(!textOf(drawn).includes('目标已迭代'))
+    assert.ok(!textOf(drawn).includes('目标无需迭代'))
+  }
+
+  // The guard must not swallow a real goal: a normal landed round still draws.
+  const live = render(view, {
+    t,
+    node,
+    useProjection: faces(
+      { goal: { id: 'goal-x', phase: 'active' } },
+      { goalId: 'goal-x', roundsStarted: 1, rounds: [record(1, { turn: 1, landed: true })] },
+    ),
+  })
+  assert.match(wordsOf(live), /^目标已迭代/)
+})
+
 test('a row only speaks for its own goal, and only a verdict makes it a control', () => {
   const { captured, render, t } = boot()
   const view = rowComponent(captured)

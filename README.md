@@ -8,7 +8,7 @@
 
 四张宣传图同时收进 npm 包（`promo/*.png`）和 GitHub 仓库；下面用固定版本 CDN 引用，README 与 npm 页读取同一份发布物。图源说明见 `promo/README.md`。
 
-| 目标自迭代 | 一轮要过六道关 |
+| 目标自迭代 | 一轮要过六道关（2.28.7 图；2.29 另加合同关） |
 | --- | --- |
 | ![目标自迭代主视觉](https://cdn.jsdelivr.net/npm/dsh-goal-iteration@2.28.7/promo/01-hero.png) | ![一轮要过六道关](https://cdn.jsdelivr.net/npm/dsh-goal-iteration@2.28.7/promo/02-mechanism.png) |
 
@@ -18,13 +18,16 @@
 
 ## 机制
 
-**1. 目标是五段式文档，锚点逐字不改**
+**1. 目标是六段式文档，锚点逐字不改**
 
-目标 objective 被写成固定结构，每次改写都整体重写，锚点段原样搬运：
+目标 objective 被写成固定结构，每次改写都整体重写，锚点段原样搬运；执行模型创建目标时写的摘要不再冒充锚点，而是退到 `【目标说明】`：
 
 ```
 【锚点】
 做一个精美精致的、自行车骑鹈鹕的 HTML 页面
+
+【目标说明】
+做一个可交互的 SVG 页面，鹈鹕骑在自行车上，结构完整
 
 【上轮遗留】
 1. 鹈鹕的喙和车把穿插关系还不对
@@ -46,12 +49,13 @@
 3. 光影与色温统一
 ```
 
-- 锚点只从该 goal 首个 `create` 事件取，之后任何 `edit` 都不会碰到它；`composeObjective` 写回时锚点全文写入，**永不截断**。若整段锚点（含标题行）本身超过 `maxObjectiveChars`，或按预算截断会改到锚点，整份目标会保留并可能超出这个预算，由宿主自己的上限决定是否接受；插件不会为了凑预算偷偷改掉用户的话。旧目标里已有的 `【锚点·逐字不改】` 仍兼容读取，新写入一律用 `【锚点】`。
+- 锚点从该 goal 首个 `create` 之前的人类消息取（2.29；旧目标回退到 create objective 首段），之后任何 `edit` 都不会碰到它；`composeObjective` 写回时锚点全文写入，**永不截断**。若整段锚点（含标题行）本身超过 `maxObjectiveChars`，或按预算截断会改到锚点，整份目标会保留并可能超出这个预算，由宿主自己的上限决定是否接受；插件不会为了凑预算偷偷改掉用户的话。旧目标里已有的 `【锚点·逐字不改】` 仍兼容读取，新写入一律用 `【锚点】`。
+- **锚点来自人，不来自模型摘要**（2.29）：`create_goal` 前最近的人类消息（连续「继续 / 按这个」会向前回溯到上一条真实目标）会写成 `AnchorSnapshot` sidecar；`create_goal.objective` 里模型原来那段摘要退为 `【目标说明】`，只在理解指代时参考，与锚点冲突时以锚点为准。sidecar 丢失时从 create objective 回退，旧目标第一次审计时补建。
 - **账本只增不减**：验证器每轮逐条结算上轮遗留，只有证据能销一条；验证器漏写账本时代码退回目标上原有的那份，绝不凭空销账。账本放不下时溢出条目压成一行「另有 N 条未逐条列出」，计数不会丢。
 - 焦点段上面可以有一行提示（预算、停滞），宿主每轮把目标全文念给执行模型，所以执行模型和验证器看到的是同一份预算。
 - 判决段记录**上一轮**的判决（通过 / 未通过 / 停机 / 验证器故障 + 对照过的锚点条款 + 理由 + 路由，四行以内），是给人看的：点开对话流那一行就能读到，不必翻诊断文件。它不参与下一轮的执行指令，只有焦点段是。
 - **判决必须点名锚点条款**（2.24）：验证器输出 `anchorHits`，逐字引用锚点原文中本轮证据对照过的片段；运行时逐条核对，**一条都对不上就当这次判决没有发生**（同路由再问一次，仍不行则按验证器故障停机）。写进目标的只保留逐字命中的条款——记录里只会有用户自己的话。本轮焦点对不上锚点任何一条，提示词要求验证器判 `passed:false`、留空焦点停机交人。
-- 旧的三段式、四段式目标照样能解析（`parseObjective` 兼容）。
+- 旧的三段式、四段式、五段式目标照样能解析（`parseObjective` 兼容）。
 
 **2. 完成权从模型手里收回**
 
@@ -62,15 +66,18 @@
 **3. 轮末独立验证**
 
 - 目标轮次 `turn/end` 时同步 `disarm`，抢在轮次驱动器看到 `idle` 之前，避免它带着旧目标排下一轮。
-- 独立验证器调用（默认带 `list_artifacts` / `read_artifact` 只读工具；路由不支持工具时降级为纯文本证据）拿到：锚点、上轮遗留、历次改写、执行模型自述、预算状态、本轮焦点、验收判据、TODO、**本轮中途被移除的待办**、本轮真实证据。
-- 验证器按五步走：结算遗留 → 判 passed → 写 nextFocus → 看预算 → 看方向。
-- 返回严格 JSON：
+- **先立合同，再验收**（2.29）：第一次审计先用独立模型只读锚点和 `【目标说明】`，把目标拆成可逐条验收的 `GoalContract`——`goalReading`、`requirements`（每条带锚点逐字 `quote`、`critical`、需要什么证据）、`doneDefinition`、`blocking` 歧义。合同冻结在 `~/.dsh/goal-iteration-contracts/<goalId>.json`，后续轮复用，不在判决阶段边判边改。合同只收交付要求：锚点里关于 `create_goal` / `objective` / `max_goal_rounds` 的建目标机制说明不算验收项，也不会因为插件把 objective 改成六段式而判失败；文件覆盖、末尾换行、回答是否逐字这类实现细节，除非锚点明确要求，不当作 blocking 歧义。
+- 独立验证器调用（默认带 `list_artifacts` / `read_artifact` 只读工具；路由不支持工具时降级为纯文本证据）拿到：锚点、目标说明、**目标合同**、上轮遗留、历次改写、执行模型自述、预算状态、本轮焦点、验收判据、TODO、**本轮中途被移除的待办**、本轮真实证据。
+- 验证器按合同走：第零步读合同 → 结算遗留 → 按 requirement 逐条给 `criteria`（`met` / `unmet` / `unknown` + 证据）→ 判 `passed` → 写 `nextFocus` → 看预算 → 看方向。合同有 blocking 歧义时不猜、不迭代，直接停车问人。
+- 返回严格 JSON（合同存在时 `criteria` / `ledger` 必填）：
 
 ```json
-{"passed":false,"reason":"...","anchorHits":["逐字引用的锚点片段"],"left":["本轮结束后仍未完成的事"],"nextFocus":"...","acceptance":["..."],"missing":["..."]}
+{"passed":false,"reason":"...","anchorHits":["逐字引用的锚点片段"],"criteria":[{"id":"r1","status":"met","evidence":"..."},{"id":"r2","status":"unmet","evidence":"..."}],"ledger":[{"text":"r2 还没做","criterionId":"r2","blocking":true}],"nextFocus":"...","nextFocusCriterion":"r2","acceptance":["..."],"missing":["..."]}
 ```
 
+- 发现合同漏了锚点里的硬要求，验证器不能自己加要求续轮，只能返回 `{"contractGap":{"quote":"锚点原话","statement":"漏项","evidenceNeeded":"..."}}`；Host 作废本轮判决、重生成一次合同再问。每个锚点最多补一次，再漏就停车等人。
 - 判定规则：证据要能指到具体产物，「已完成」这类自述不算；TODO 未清不算通过；被移除但没标完成的待办视同未完成；**`left` 非空一律不算通过，代码层强制**，验证器写 `passed:true` 也会被改读为 fail。
+- **合同门禁**（2.29）：`passed:true` 必须所有 `critical` requirement 都是 `met`、账本为空、没有 blocking 歧义；任何 `iterate` 的 `nextFocus` 必须绑定合同中一条 `unmet` 的 critical requirement，绑不上就清空焦点停车，避免「瞎指挥」。`ledger` 项必须绑定合同 criterion，不能凭空加账。
 - **判决里点名的文件得真的在**：`reason` 里的绝对路径（`D:\…`、以扩展名结尾的 `/…`）逐个 `existsSync`，缺一个就强制未通过，理由后附「引用路径不存在：…」。账本里的路径不查（那是「还欠」的清单），`./` 相对路径也不查（它按宿主 cwd 解析，会冤判）。
 - **判决里点名的锚点条款得真的是锚点里的话**：`anchorHits` 逐条去空白后与锚点核对，改写的、编的都不算；全部对不上视同不可读判决——同一路由带着补充要求再问一次，还不行就停机，理由写明 `quoted no clause of the anchor`。
 - 验证器输入按轮裁剪：第一轮没有「历次改写」段，没有待办时也没有 TODO 段，不留占位。
@@ -125,19 +132,19 @@
 | --- | --- | --- |
 | 目标自迭代 | 本轮是最新一轮，判决还没落地 | 扫光循环，线与字自身亮起 |
 | 目标已迭代 | 本轮结束被审计过（不是 aborted / max-tokens / error 结束）**且**目标已不再说本轮开轮时的话——只有审计会改写 objective | 最后扫一遍到右端退出，字交叉换位，落成薄荷绿；之后目标暂停不改口，但目标完成时最新轮会再改成「已完成」 |
-| 目标已完成 | 最新轮、phase=complete、这个目标真的迭代过（`roundsStarted ≥ 2`） | 薄荷绿，最后一次扫光收束，字落到「已完成」，带「共 N 轮 · 账本已清」 |
+| 目标已完成 | 最新轮、phase=complete、这个目标真的迭代过（`/目标` 看 `roundsStarted ≥ 2`；`create_goal` 有 round 0 后看 `roundsStarted ≥ 1`） | 薄荷绿，最后一次扫光收束，字落到「已完成」，带「共 N 轮 · 账本已清」 |
 | 目标已暂停 | phase=paused，且本轮是最新一轮 | 琥珀黄，扫光原地淡出 |
 | 目标受阻 | phase=blocked，同上 | 红，执行模型自己说走不下去 |
-| 目标无需迭代 | 单轮目标首轮即 complete，没有开下一轮（`roundsStarted = 1`） | 薄荷绿，无扫光；单轮不写轮次 |
+| 目标无需迭代 | 单轮目标没有开启 goal round：`/目标` 的 `roundsStarted = 1`，或 `create_goal` 的人类首轮 round 0 且 `roundsStarted = 0` | 薄荷绿，无扫光；单轮不写轮次 |
 | （不画） | 非最新的未落地轮、没结束的轮 | 无 |
 
 「已迭代」要两个事实同时成立，缺一不可：轮被审计过，objective 确实变了。少了前者，被人中途停下的 r2 会把 r3 的落地冒认成自己的；少了后者，审计停了目标却没改写的轮会谎称迭代。revision 不用作判据——它在每次 durable 变更时都动，说不出是谁动的。
 
-「已完成」只写在**最新那一轮**上：更早的落地轮仍然是「目标已迭代」，那是它们真实做过的事；最新轮不再重复说「已迭代」，而是把整个目标的结束说出来。它不另起一行——一行回答里只留一个目标信息。单轮目标没有迭代史，首轮直接收口时仍说「目标无需迭代」，不冒充一次并不存在的迭代。
+「已完成」只写在**最新那一轮**上：更早的落地轮仍然是「目标已迭代」，那是它们真实做过的事；最新轮不再重复说「已迭代」，而是把整个目标的结束说出来。它不另起一行——一行回答里只留一个目标信息。单轮目标没有迭代史：`/目标` 的首轮直接收口仍说「目标无需迭代」；`create_goal` 则把人类的初始 turn 记为 round 0，单轮直接收口时在那一轮说「目标无需迭代」，有 goal round 后 round 0 不再画面。
 
-- **首轮和别的轮一样走这张表。** 第 1 轮结束后立刻是「目标自迭代」，审计落地切「目标已迭代」，然后才有第 2 轮——第 2 轮「继续执行目标」条上面那一行就是首轮的。第 N 轮的行永远在第 N 轮内容末尾、第 N+1 轮条的正上方；每一轮都有自己的一行。若目标在最新轮收口，最新轮就从「自迭代」直接落到「已完成」。
+- **`/目标` 的首轮和别的轮一样走这张表。** 第 1 轮结束后立刻是「目标自迭代」，审计落地切「目标已迭代」，然后才有第 2 轮——第 2 轮「继续执行目标」条上面那一行就是首轮的。第 N 轮的行永远在第 N 轮内容末尾、第 N+1 轮条的正上方；每一轮都有自己的一行。若目标在最新轮收口，最新轮就从「自迭代」直接落到「已完成」。`create_goal` 的人类初始 turn 不是 goal round，只在单轮没有迭代时以 round 0 显示「无需迭代」。
 - 判决没落地时不写「已迭代」；暂停时绝不显示「已迭代」；被人停下的轮永远不认下一轮的落地。
-- **整行可点开**：有判决的行是可聚焦的按钮（`Enter` / 空格 / 点击），展开出「判决 / 对应锚点 / 理由 / 路由」——这就是目标第五段那份记录，不用去翻诊断文件。「对应锚点」是验证器本轮对照过的用户原话（没有就不显示这一行）。没有判决的行仍是不可展开的分隔符，键盘 Tab 也跳不过去（它本来就不是控件）。
+- **整行可点开**：有判决的行是可聚焦的按钮（`Enter` / 空格 / 点击），展开出「判决 / 对应锚点 / 理由 / 路由」——这就是目标判决段那份记录，不用去翻诊断文件。「对应锚点」是验证器本轮对照过的用户原话（没有就不显示这一行）。没有判决的行仍是不可展开的分隔符，键盘 Tab 也跳不过去（它本来就不是控件）。
 - 左右线到字的间距对称：字距挂在文字层并用负 margin 抵消尾隙，盒子宽度等于视觉宽度；展开时盒子只往下长，折叠态几何不变。
 - 数据全部来自宿主投影：原生 `goal` 投影给 phase 与 id，本插件注册的 `goal-iteration` 投影（`stateVersion: 1`，`summary: false` 所以会话列表不付这份钱）给每一轮的轮号、所属 turn、结束原因、是否落地与判决。折叠在 Host 侧跑一遍，浏览器只按 `turn` 查表——不再从宿主动态生成的目标文本里用正则抠轮号（那条路 2.21 已整段删掉）。
 - 颜色全部走宿主主题别名（`--dsw-alias-state-success-primary` 等，深色值只作 fallback），浅色主题下跟随宿主。离线回放：`node tools/replay.mjs <stream.jsonl>`，按真实日志逐事件打印每行说什么（`tests/fixtures/stream-park-resume.jsonl` 是脱敏样例）。
@@ -164,11 +171,13 @@ npm test      # node --test tests/{logic,artifacts,host,verdict,projection,clien
 npm run replay  # node tools/replay.mjs tests/fixtures/stream-park-resume.jsonl，按真实日志逐事件打印每行说什么
 ```
 
-167 条：`logic` 纯函数（五段式往返、锚点块超预算或截断会改到锚点时整份保留、锚点内嵌段标记不被误切、账本溢出计数、`removedTodos`、`goalHistory`/`detectStall` 与停机 edit 不计、`parkedObjective` 四种停机标记、判决写读往返、`anchorHits` 上限与默认、系统提示的锚点规则、引用路径只认三种形态、证据去重、六种结束原因、配置钳位、显式空账本与省略账本的区分）、`artifacts` 产物审计（写入/补丁路径提取、只写不读拒绝、shell 读/验证命令算回读、静默 shell 写入器从命令提取路径且仍需回读、测试必须在写入之后、写前读不算、`echo` 不算、无结果/非零退出与 `echo test` 不算、stale/missing、扫描后又被改的文件、图片/密钥/越界、上限、goal 隔离的 sidecar 往返、`artifactRefs` 8 位前缀与无关产物拒绝、会话 header cwd 优先、present 的 DOCX 抽取与 shell 输出观察、验证器未读正文拒绝、closure 读取 `unchecked` 旧产物、视觉缺口归人工复核）、`host` 装配与守卫（按 agent 注册提示段、created/disposed 生命周期、schema↔配置页对照）、`verdict` 判决全分支（含回退、超时、失败重审、补审计跳过、停滞、预算、passed+账本降级、显式销账通过、漏写账本保留、验证器先读产物再通过、没点名锚点再问→续轮 / 停机、空白差异仍算引用、只读产物工具回填与 4 次往返上限、一次 closure 完成 / closure 失败 park / closure 判定未达成续轮 / 视觉人工确认 / 结构化账本自动销账 / 已 met 焦点丢弃 / 关键验收未 met 改判 / 未结账本不被收口抹掉、running agent 的判决延后到 idle maintenance、iterate 判决等下一轮进 inbox 才结束 maintenance、扫描抛错时不 complete 且原 sidecar 逐字保留）、`projection` 投影（折叠、落地归属、落地在目标文本回环后仍保留、被停的轮不抢下一轮、判决挂在哪一轮、四行判决段与 `quoteAnchor`、旧 checkpoint 行补 `anchorHits`、引用稳定与无目标会话不换对象、两个 schema 永不抛、真实四轮流、恢复归一化、显式轮次上限不被配置覆盖、预算对齐与停机留余量、审计读投影）、`client` 浏览器半契约（驱动源、行定位、各态文案表含首轮两态与「无需迭代 / 已完成」两态、展开与键盘含「对应锚点」行、主题别名与裸色、词典键、配置页、脱敏 transcript 回放、回放完成态）。
+190 条：`logic` 纯函数（六段式往返、`【目标说明】` 与旧五段目标兼容、锚点块超预算或截断会改到锚点时整份保留、锚点内嵌段标记不被误切、`create_goal` 前人类消息回溯与「继续 / 按这个」续写段、锚点快照 hash、合同字段 / quote / critical / blocking 校验、合同输入不含本轮证据、contractGap quote 校验与同一锚点最多补一次、合同门禁降级与未绑定焦点丢弃、账本溢出计数、`removedTodos`、`goalHistory`/`detectStall` 与停机 edit 不计、`parkedObjective` 四种停机标记、判决写读往返、`anchorHits` 上限与默认、系统提示的锚点规则、引用路径只认三种形态、证据去重、六种结束原因、配置钳位、显式空账本与省略账本的区分）、`artifacts` 产物审计（写入/补丁路径提取、只写不读拒绝、shell 读/验证命令算回读、静默 shell 写入器从命令提取路径且仍需回读、测试必须在写入之后、写前读不算、`echo` 不算、无结果/非零退出与 `echo test` 不算、stale/missing、扫描后又被改的文件、图片/密钥/越界、上限、goal 隔离的 sidecar 往返、`artifactRefs` 8 位前缀与无关产物拒绝、会话 header cwd 优先、present 的 DOCX 抽取与 shell 输出观察、验证器未读正文拒绝、closure 读取 `unchecked` 旧产物、视觉缺口归人工复核）、`host` 装配与守卫（按 agent 注册提示段、created/disposed 生命周期、schema↔配置页对照、CLI 入口无 `DSH_INSTALL_DIR` 加载）、`verdict` 判决全分支（含回退、超时、失败重审、补审计跳过、停滞、预算、passed+账本降级、显式销账通过、漏写账本保留、验证器先读产物再通过、没点名锚点再问→续轮 / 停机、空白差异仍算引用、只读产物工具回填与 4 次往返上限、一次 closure 完成 / closure 失败 park / closure 判定未达成续轮 / 视觉人工确认 / 结构化账本自动销账 / 已 met 焦点丢弃 / 关键验收未 met 改判 / 未结账本不被收口抹掉、`create_goal` objective 从用户消息重建、验证器输入同时含锚点 / 目标说明 / 合同、contractGap 重生成一次、blocking 歧义在验证器前 park、running agent 的判决延后到 idle maintenance、iterate 判决等下一轮进 inbox 才结束 maintenance、扫描抛错时不 complete 且原 sidecar 逐字保留）、`projection` 投影（折叠、落地归属、落地在目标文本回环后仍保留、被停的轮不抢下一轮、判决挂在哪一轮、四行判决段与 `quoteAnchor`、旧 checkpoint 行补 `anchorHits`、引用稳定与无目标会话不换对象、两个 schema 永不抛、真实四轮流、恢复归一化、显式轮次上限不被配置覆盖、预算对齐与停机留余量、审计读投影、`create_goal` 人类首轮 round 0 与 `/目标` 不造 round 0）、`client` 浏览器半契约（驱动源、行定位、各态文案表含首轮两态与「无需迭代 / 已完成」两态、`create_goal` 单轮 round 0「无需迭代」、一轮迭代不误判「无需迭代」、非目标会话即使带旧轮数据也不画行、展开与键盘含「对应锚点」行、主题别名与裸色、词典键、配置页、脱敏 transcript 回放、回放完成态）。
 
 ## 兼容
 
 `engines.dsh: ">=0.2.2-rc.5 <0.3.0"`——本插件依赖的宿主能力（按 agent 注册的提示段、`sessionProjections`、`goals.edit` 的 `maxGoalRounds`、`agent/created` 载荷）都在这个区间内核实过。宿主升到 0.3 后插件管理器会把它标成 `incompatible-version`，重新核实前不要用 profile 豁免硬装。
+
+宿主包（`@deepseek-ai/dsh-llm`、`@deepseek-ai/cosmokit`、`@deepseek-ai/schemastery`）会从 CLI 入口、Electron `resourcesPath`、`process.execPath` 旁的安装目录和 profile 依次解析；**headless 不再需要手动设置 `DSH_INSTALL_DIR`**。只有宿主安装路径完全不在这些锚点里时，才用 `DSH_INSTALL_DIR` 显式兜底。
 
 ## 文档
 

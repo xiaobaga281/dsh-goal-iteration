@@ -2,6 +2,55 @@
 
 从 2.18.2 起记（更早的版本没有留记录）。格式：版本 — 一句话；下面按「修复 / 改动 / 卫生」列。
 
+## 2.29.0 — 锚点回到用户原话，验证器先立合同再逐条验收
+
+**改动**
+
+* 锚点不再从 `create_goal.objective` 的第一段取。`create` 时从该 goal 之前的人类 `user/message` 固化 `AnchorSnapshot`（`segments` / `anchorHash` / `source` / `contextIncomplete`），连续「继续 / 按这个 / 就按这个做」会向前回溯成「上一条真实目标 + 当前续写」，`source: user-message-thread`；写进 sidecar `~/.dsh/goal-iteration-anchors/<goalId>.json`，之后任何 `edit` 都不改它。sidecar 丢失时从 create objective 回退，旧目标第一次审计时补建。
+* `create_goal.objective` 里执行模型写的摘要不再冒充锚点，退为 `【目标说明】`（`MARK.brief`），与锚点冲突时以锚点为准；目标从五段变六段：锚点 / 目标说明 / 上轮遗留 / 本轮焦点 / 上轮判决 / 验收。`parseObjective` / `composeObjective` / `unparkObjective` 全链路带 `brief`，旧三段、四段、五段目标仍兼容。
+* 验证器第一次审计先独立生成 `GoalContract`：只输入锚点 +【目标说明】（可选 `contractGap` 补漏），不输入本轮证据或执行模型自述；合同包含 `goalReading` / `requirements`（逐字 `quote`、`critical`、`evidenceNeeded`）/ `doneDefinition` / `blocking` 歧义，冻结在 `~/.dsh/goal-iteration-contracts/<goalId>.json`。
+* 判决阶段按合同逐条验收：`criteria` 必须覆盖所有 critical、id 必须来自合同；`passed:true` 必须关键项全 `met`、账本为空、无 blocking 歧义；任何 iterate 的 `nextFocus` 必须绑定一条 unmet critical（`nextFocusCriterion`，只有一个 unmet 时自动绑定），绑不上就清空焦点停车；`ledger` 项必须绑定合同 criterion，不能凭空加账。
+* 验证器发现合同漏项只能返回 `{"contractGap": {...}}`，`quote` 必须逐字命中锚点；Host 作废本轮判决并重生成一次合同（`revision + 1`，保留最近 3 版 history），每个锚点最多补一次，再漏就停车。合同有 blocking 歧义时在验证器判决前直接 `pause`，不猜、不迭代；恢复后同一轮会重新可审。
+* 合同调用被 token 预算截断时（首 token 为空，或输出半截 JSON），同路由用 8192 预算和**新的完整超时窗口**重试一次，再失败才换路由/停车；避免 reasoning 路由把预算花在思考上后把一次正常的合同生成误判成验证器故障，也避免重试继承第一次已耗掉的时间。
+* `DEFAULT_VERIFIER_SYSTEM` 改为「十样东西」：第零步先读目标合同；`criteria` / `ledger` 在合同存在时不再可选；输出示例增加 `contractGap`。
+* `client.js` 未改目标行显示逻辑，投影字段结构不变；本轮只改插件侧，DSH 宿主源码一行未动。
+
+**测试**
+
+* 190 条测试通过（`npm test`），`npm run replay` 通过。新增覆盖：`create_goal` objective 从用户消息重建、连续「继续」回溯、headless 启动词不进入锚点、锚点快照 hash、`【目标说明】` 往返与旧五段兼容、合同字段 / quote / critical / blocking 校验、合同输入不含本轮证据、contractGap quote 校验与重生成一次、同一锚点合同跨轮最多补一次、blocking 歧义在验证器前 park、合同门禁降级 / 未绑定焦点丢弃 / blocking ledger 必须绑定合同；原有路由回退测试同步改为「合同调用 + 判决调用」各一次。
+* 真实 DSH `0.2.2-rc.5`、不设 `DSH_INSTALL_DIR`、一个临时 profile 安装 2.29.0 tarball：单轮 `create_goal` 会话 `session-…` 的 `create_goal.objective` 只有摘要「执行 omega 文件的创建与校验任务」，插件从 create 前人类消息固化锚点并把 objective 改成六段式（锚点 / 目标说明 / 焦点 / 判决 / 验收），合同 4 条 critical 全部由验证器按锚点逐字引用，最终 `passed:true`、`phase=complete`、`roundsStarted=0`、round 0 `landed:true`，`goal-2290c.txt` 内容 `omega`；锚点里没有 `headless` 启动词。
+* 真实 DSH 多轮指代：第一轮只让模型记住目标并回复 `ready`，不建目标；同一会话第二轮只说「继续」，模型才调用 `create_goal`。锚点快照 `source:user-message-thread`、2 段，正文是「上一条完整目标 + 继续」，目标说明仍是模型摘要；合同 4 条（3 条 critical，无 blocking），`passed:true`、`phase=complete`，`goal-anchor2.txt` 内容 `omega`。第一次同场景在合同回复 350 字符处被 `max-tokens` 截断，目标被误停车；补上「截断也重试 8192」后复跑通过。
+* 真实 DSH 两轮迭代：第一轮只写 `omega`，合同 6 条 critical；验证器在判决前发现合同漏了「当前轮只做第一轮」的锚点要求，报 `contractGap`，Host 作废判决并重生成合同（`revision 2`，7 条 critical）；判决为 `iterate`，`nextFocusCriterion` 绑定未满足的「第二轮追加 done」，自动开第二轮；第二轮写入并读回 `omega / done`，`passed:true`、`phase=complete`、`roundsStarted=1`。真实日志覆盖了 `contract-gap → contract-regenerated → iterate → 第二轮 complete` 全链路。
+* 最终包复跑两轮：合同 7 条 critical 一次生成、无 gap，round 0 `failed` / round 1 `passed`，`phase=complete`；日志 `contract-loaded revision=1` 确认合同加载保留 revision，合同重试使用新的完整超时窗口，不再继承第一次调用已耗掉的时间。
+* 真实 DSH 合同阻塞路径：会话 `session-…` 的合同生成 3 条 blocking 歧义后，验证器尚未被调用就 `pause`，目标写回「目标合同待确认」；确认后同一轮可重审（`unsee`）。非目标会话 `session-…` 为 `no-goal`，正常回复 `ok`，不出现目标行。
+* web profile 回归：2.29.0 装入 `dsh-goal-2287-web3`，`dsh --profile dsh-goal-2287-web3 --no-open --port 4173` 启动成功；带 token 的根页面 200（41.5 KB），bootstrap 含 `"id":"dsh-goal-iteration"` 和 client.js 入口，client bundle 200（49.4 KB）；`--dump-config` 含 `goal-iteration / dsh-goal-iteration`；停止后端口关闭。
+
+## 2.28.9 — headless 免环境变量，非目标会话不出目标行
+
+**修复**
+
+* Host 包解析不再只认 `DSH_INSTALL_DIR || process.cwd()`。现在按 CLI 入口（`process.argv[1]`，真实 headless 的 `.../app.asar/dsh/node_modules/.../cli.js`）、Electron `process.resourcesPath`、`process.execPath` 旁安装目录、当前目录、插件自身依次尝试解析 `@deepseek-ai/dsh-llm` / `cosmokit` / `schemastery`；显式 `DSH_INSTALL_DIR` 仍保留为第一优先兜底。真实 headless 不设该变量也能加载。
+* 前端在 `goal` 投影存在但 `phase` 缺失/非法时直接不画；`goal === null`、`goalId === ''`、rounds 投影不属于当前 goal 时同样不画。「目标已迭代 / 目标无需迭代」只可能来自真实目标行，非目标会话即使残留旧 round 数据也不会出现。
+
+**测试**
+
+* 173 条测试通过（`npm test`）。新增 2 条：Host 侧用假 CLI 入口、删除 `DSH_INSTALL_DIR` 后仍能加载；客户端侧非目标/半加载 goal 面（含 `cleared` / `archived` 相位） + 旧 round 数据不画行，且真实 goal 行仍正常。
+* 真实 DSH `0.2.2-rc.5` 不设 `DSH_INSTALL_DIR`：非目标会话 `session-…` 的 `goal.current=null`、`goal-iteration` 为空，正常回复 `ok`；单轮 `create_goal` 会话 `session-…` 仍为 `phase=complete`、`roundsStarted=0`、round 0 passed/landed，产物 `goal-2289.txt` 内容 `omega`。
+* 最终包重新打包后复核：非目标 `session-…` 的 `goal` 行为 `null`、`goal-iteration` 为 `goalId:""` 空轮，回复 `ok`；单轮 `session-…` 仍为 `phase=complete`、`roundsStarted=0`、round 0 passed/landed。web profile 无 `DSH_INSTALL_DIR` 启动成功，`client.js` HTTP 200 且包含相位守卫。
+
+## 2.28.8 — create_goal 单轮也显示「目标无需迭代」
+
+**修复**
+
+* `create_goal` 的人类初始 turn 发生在目标创建之前，真实事件流里没有 goal round 记录；单轮目标直接 `complete` 后 `roundsStarted = 0`、`rounds = []`，前端没有行可画。投影现在在 `goal/change create` 时标记 `initial`，`turn/start` 已有目标则清掉标记，`turn/end` 仅在「初始 turn 尚未开 goal round」时登记 `round: 0`；`/目标` 命令先 create 再开 turn，因此不会被误加 round 0。`roundsStateSchema` 持久化 `initial`，旧 checkpoint 缺省 false。
+* 前端行选择只在「当前 turn 没有 goal round、目标 `phase=complete`、`roundsStarted=0`、没有任何 goal round」时使用当前 turn 的 round 0；多轮 `create_goal` 的人类首轮仍然隐藏。`resolveRow` 增加 `iterated`：有 round 0 时 `roundsStarted ≥ 1` 即算迭代过，没有 round 0 时仍按 `roundsStarted ≥ 2`，避免把「1 个人类 turn + 1 个 goal round」误判成「无需迭代」。
+
+**测试**
+
+* 171 条测试通过（`npm test`）。新增 4 条：投影侧覆盖 `create_goal` 单轮 round 0、`/目标` 不造 round 0、多轮 `create_goal` 的 round 0/1/2 编号与视图；客户端覆盖单轮「无需迭代」、一轮 goal round「已完成」、多轮人类首轮不画行。
+* 真实 DSH `0.2.2-rc.5` 单轮 `create_goal`：1 个 turn、`phase=complete`、`roundsStarted=0`，投影 `rounds=[{round:0,turn:1,ended:"completed",verdict.kind:"passed",landed:true}]`，判决 `passed:true`，产物 `single-2288.txt` 内容 `omega`；预期前端显示「目标无需迭代」。
+* 真实 DSH 两轮 `create_goal`：`roundsStarted=1`，投影含 round 0 failed 与 round 1 passed，`phase=complete`；预期只画 round 1 并显示「目标已完成」，不误判「无需迭代」。
+
 ## 2.28.7 — 锚点标题只留「锚点」
 
 **改动**
@@ -86,11 +135,11 @@
 
 
 
-* headless probe（flash）：`session-6e3e157c-ffd9-4329-8bdf-38a68b81ffef`，`verify-start` → `verdict` 约 3.1 秒，`passed:true`，目标完成。
+* headless probe（flash）：`session-…`，`verify-start` → `verdict` 约 3.1 秒，`passed:true`，目标完成。
 
-* headless probe（reasoner，另在 probe 副本注入 8 秒验证延迟以跨过旧 5 秒窗口）：`session-56b8da42-498c-442e-b31c-806d9e201c25`，`verify-start` 23:37:48.627 → `verdict` 23:37:59.834，11.2 秒，目标完成，进程 `EXIT=0`；旧实现会在窗口外报 `inactive context`。延迟只存在于临时 probe 副本，源码与交付包未包含。
+* headless probe（reasoner，另在 probe 副本注入 8 秒验证延迟以跨过旧 5 秒窗口）：`session-…`，`verify-start` 23:37:48.627 → `verdict` 23:37:59.834，11.2 秒，目标完成，进程 `EXIT=0`；旧实现会在窗口外报 `inactive context`。延迟只存在于临时 probe 副本，源码与交付包未包含。
 
-* headless probe 多轮：`session-ac4e9fad-5a33-4b45-9cd7-472dddd80966`，第 1 轮验证 23:41:19.800 → 23:41:27.303（7.5 秒，已越过旧 5 秒窗口）判未通过并 iterate；第 2 轮在 23:41:33.941 自动开始，验证 8.3 秒后 `passed:true`，目标完成，进程 `EXIT=0`。
+* headless probe 多轮：`session-…`，第 1 轮验证 23:41:19.800 → 23:41:27.303（7.5 秒，已越过旧 5 秒窗口）判未通过并 iterate；第 2 轮在 23:41:33.941 自动开始，验证 8.3 秒后 `passed:true`，目标完成，进程 `EXIT=0`。
 
 * 全套 161 条测试通过（`npm test`），`npm run replay` 通过。
 

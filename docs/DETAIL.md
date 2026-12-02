@@ -6,18 +6,31 @@
 
 | 文件 | 职责 |
 | --- | --- |
-| `index.js` | Host 半：完成权守卫、按 agent 注册的系统提示段、轮末验证、路由回退、判决落地、诊断轮转；注册 `goal-iteration` 投影；轮数上限与配置的跟进（`budgetPatch`：建目标必对齐、`resume` 与审计开头向上跟进、永不低于已用轮数）、停机时留一轮余量（`parkPatch`）、`resume` 时归一化被恢复的停机目标 |
-| `logic.js` | 纯函数：objective 五段解析/合成、判决段的写与读（含 `anchorHits`、`artifactRefs`）、`quoteAnchor` 锚点条款核对、`PARK` 停机标记、`unparkObjective`、锚点查找、证据与待办收集、引用路径核验、历史与停滞、提示词、JSON 解析、轮投影的折叠（`emptyRounds` / `foldRounds` / `roundsView` / 两个 schema） |
+| `index.js` | Host 半：完成权守卫、按 agent 注册的系统提示段、轮末验证、路由回退、判决落地、诊断轮转；从 CLI 入口 / Electron 安装锚点解析宿主包（`DSH_INSTALL_DIR` 可选兜底）；注册 `goal-iteration` 投影；轮数上限与配置的跟进（`budgetPatch`：建目标必对齐、`resume` 与审计开头向上跟进、永不低于已用轮数）、停机时留一轮余量（`parkPatch`）、`resume` 时归一化被恢复的停机目标 |
+| `logic.js` | 纯函数：objective 六段解析/合成、锚点快照捕获与 `anchorHash`、`GoalContract` normalize/validate/门禁、`contractGap`、判决段的写与读（含 `anchorHits`、`artifactRefs`）、`quoteAnchor` 锚点条款核对、`PARK` 停机标记、`unparkObjective`、锚点查找、证据与待办收集、引用路径核验、历史与停滞、提示词、JSON 解析、轮投影的折叠（`emptyRounds` / `foldRounds` / `roundsView` / 两个 schema） |
 | `artifacts.js` | 产物审计：从本轮 tool call 提取写入/回读/检查、按当前磁盘状态生成 manifest（fresh / stale / missing / unreadable / unchecked）、原子 sidecar、有界文本读取、Host 侧通过门 `gateVerdict` |
 | `client.js` | Client 半：对话流里的那一行（六种状态 + 可展开的判决），以及插件页里本行的配置页 |
 | `tests/logic.test.mjs` | `logic.js` 的单元测试，`node --test` 直接跑 |
 | `tests/artifacts.test.mjs` | 产物审计：写入/补丁路径提取、只写不读拒绝、读/验证命令、`echo` 不算、stale/missing/unchecked、图片/密钥/忽略目录/越界、上限、goal 隔离的 sidecar 往返、判决引用 |
-| `tests/host.test.mjs` | Host 装配冒烟测试：用假 DSH 包加载 `index.js`，验证守卫、按 agent 注册的提示段及其生命周期、schema↔配置页对照 |
+| `tests/host.test.mjs` | Host 装配冒烟测试：用假 DSH 包加载 `index.js`，验证守卫、按 agent 注册的提示段及其生命周期、schema↔配置页对照、CLI 入口无 `DSH_INSTALL_DIR` 加载 |
 | `tests/verdict.test.mjs` | 驱动 `apply()` 跑 `turn/end`，覆盖全部判决分支、路由回退与跳过条件 |
 | `tests/projection.test.mjs` | 投影与 `goal/changed` 的两处纠正：折叠（预算 edit 不是改写、无目标会话 `turn/start` 不换对象）、落地归属、被停的轮不抢下一轮、判决挂哪一轮、引用稳定、两个 schema 永不抛、真实四轮流、恢复归一化、预算对齐（建目标 / 恢复 / 审计三处跟进、停机留余量）、审计读投影 |
-| `tests/client.test.mjs` | 在假 `__ModuleLoader__` 里加载 `client.js`，验证驱动源、视图节点、按投影画行、六种渲染态、展开与键盘、主题别名、词典键、配置页写入、脱敏 transcript 回放 |
+| `tests/client.test.mjs` | 在假 `__ModuleLoader__` 里加载 `client.js`，验证驱动源、视图节点、按投影画行、六种渲染态、非目标会话不画行、展开与键盘、主题别名、词典键、配置页写入、脱敏 transcript 回放 |
 | `tests/fixtures/stream-park-resume.jsonl` | 脱敏的四轮会话流（完成 → 中止 → 暂停 → 恢复 → 落地 → 暂停），`tools/replay.mjs` 的样例输入 |
 | `tools/replay.mjs` | `node tools/replay.mjs <stream.jsonl>`：按真实日志逐事件打印每行说什么，规则从 `client.js` 里现取 |
+
+## 宿主包加载
+
+`index.js` 不能要求 profile 或 `process.cwd()` 是 DSH 安装目录：profile-linked 插件不是宿主 `node_modules` 的子目录，headless 也不会设置 `DSH_INSTALL_DIR`。加载器按顺序构造 require 锚点：
+
+1. 显式 `DSH_INSTALL_DIR`（旧调用/特殊安装的兜底）；
+2. `process.argv[1]`，即真实 CLI 入口 `.../app.asar/dsh/node_modules/.../cli.js`，从它向上解析；
+3. Electron `process.resourcesPath/app.asar/dsh`；
+4. `process.execPath` 旁边的 `resources/app.asar/dsh`；
+5. `process.cwd()`；
+6. 插件自身（`import.meta.url`，用于 profile 里安装的 `@deepseek-ai/schemastery` peer）。
+
+每个锚点先 `require.resolve(id)`，第一个成功的就是 `dshRequire`；全部失败才抛出带所有 cause 的错误。这样 headless、桌面 app、测试假安装三种路径都能加载。
 
 ## 时序
 
@@ -68,9 +81,9 @@ session append cannot reenter while another append is being published
 
 ## 目标文档
 
-`MARK` 五段：`【锚点】` / `【上轮遗留】` / `【本轮焦点】` / `【上轮判决】` / `【验收】`。
+`MARK` 六段：`【锚点】` / `【目标说明】` / `【上轮遗留】` / `【本轮焦点】` / `【上轮判决】` / `【验收】`。
 
-- `parseObjective` 按标记切分，找不到 `【锚点】` 或旧标记 `【锚点·逐字不改】` 就整段当锚点、其余为空（兼容裸目标和旧三段、四段）。`verdict` 段用 `parseVerdict` 反向读：首行查 `VERDICT` 表（通过 / 未通过 / 停机 / 验证器故障）得 kind，`[路由] ` 前缀行得 route，其余是 reason；读不出 kind 就当没有判决，不猜。
+- `parseObjective` 按标记切分，找不到 `【锚点】` 或旧标记 `【锚点·逐字不改】` 就整段当锚点、其余为空（兼容裸目标和旧三段、四段、五段目标）。`【目标说明】` 是可选段，旧目标没有它时 `brief` 为空；`verdict` 段用 `parseVerdict` 反向读：首行查 `VERDICT` 表（通过 / 未通过 / 停机 / 验证器故障）得 kind，`[路由] ` 前缀行得 route，其余是 reason；读不出 kind 就当没有判决，不猜。
 - `composeObjective` **锚点永不缩短**：锚点、焦点（含 notice 行）、判决段、验收先写入，账本按剩余空间逐条填，放不下的压成 `（另有 N 条未逐条列出：…）` 或空间不够时 `（另有 N 条未逐条列出，见会话日志）`。锚点块（含标题行）未超 cap 时预留短尾行空间，可选尾部再按 cap 截断；锚点块本身超 cap，或截断会让解析出的锚点不等于原文时，不做 `slice`，整份目标允许超预算，交宿主自己的上限裁决。`composeVerdict` 把判决压成四行以内（`kind` / `对应锚点：a｜b`（超 `ANCHOR_LINE_MAX_CHARS = 80` 截 `…`）/ 理由（超 `VERDICT_MAX_CHARS = 200` 截断加 `…`，是先让位的那个）/ `[路由]`），它的长度计入 `fixed`，跟 notice 一样优先于账本。
 - `notice` 是焦点段上方的一行：预算（剩 2 轮 / 最后一轮）或停滞 / 预算用尽。执行模型每轮通过宿主的 `<goal_round>` 读到它。
 - `findAnchor` 只认该 goal 首个 `create`，`edit` 事件里的锚点永远不读。
@@ -78,9 +91,11 @@ session append cannot reenter while another append is being published
 
 ## 验证器输入与判决
 
-`buildVerifierInput` 按这个顺序给：锚点 → 上轮遗留 → 历次改写（最近 4 次）→ 【停滞警告】（若有）→ 执行模型自述 → 【预算告急/用尽】（若有）→ 本轮焦点 → 验收 → TODO → 被移除待办 → 轮次 → 证据。2.23 起按轮裁剪：第一轮（无历次改写、无账本）整段省略「历次改写」；没有 TODO 也没有被移除的待办时整段省略，不再用三行占位。
+`buildVerifierInput` 按这个顺序给：锚点 → 目标说明（`【目标说明】`，2.29）→ 目标合同（`goalReading` / requirements / 歧义）→ 上轮遗留 → 历次改写（最近 4 次）→ 【停滞警告】（若有）→ 执行模型自述 → 【预算告急/用尽】（若有）→ 本轮焦点 → 验收 → TODO → 被移除待办 → 轮次 → 证据。2.23 起按轮裁剪：第一轮（无历次改写、无账本）整段省略「历次改写」；没有 TODO 也没有被移除的待办时整段省略，不再用三行占位。2.29 的合同块只在这轮已有合同时出现；合同生成调用走独立的 `CONTRACT_SYSTEM`，输入只有锚点、目标说明和可选 `contractGap` 补漏，不塞本轮证据。
 
-`normalizeVerdict`：`left` / `missing` cap 24，`acceptance` cap 6；另记 `leftSpecified`，区分「验证器显式写了 `left`（包括 `[]`）」与「完全漏写」。显式空账本才允许清空 carried，漏写仍按上一轮账本保守带回。cap 是防跑飞，不是预算——溢出由 `composeObjective` 计数处理。
+`normalizeVerdict`：`left` / `missing` cap 24，`acceptance` cap 6，`criteria` / `ledger` 结构化保留；另记 `leftSpecified`，区分「验证器显式写了 `left`（包括 `[]`）」与「完全漏写」。2.29 起同时保留 `contractGap` 与 `contractGapSpecified`。显式空账本才允许清空 carried，漏写仍按上一轮账本保守带回。cap 是防跑飞，不是预算——溢出由 `composeObjective` 计数处理。
+
+**2.29 合同。** `GoalContract` 的字段是 `goalReading` / `requirements[{id, quote, statement, critical, evidenceNeeded}]` / `doneDefinition` / `ambiguities[{text, blocking, question?}]`。`validateContract` 检查：version、requirements 1–24 条、id 唯一、每条 `quote` 去空白后逐字出现在锚点里、至少一条 critical、blocking 歧义必须有 question。合同按 `goalId + anchorHash` 存 sidecar，判决阶段只读；`gateContractVerdict` 检查 `criteria` 覆盖所有 critical、id 都来自合同、`passed:true` 时关键项全 met 且账本为空、无 blocking 歧义；任何 iterate 的 `nextFocus` 必须绑定合同里 unmet 的 critical（`nextFocusCriterion`，只有一个 unmet 时自动绑定），绑不上就清空焦点停车。合同提示词第 6、7 条把「create_goal / objective / max_goal_rounds 等建目标机制说明」排除在 requirements 外，并限制 blocking 只用于会导致不同交付物、无法常理解消的歧义；文件覆盖、末尾换行、回答格式这类实现细节不阻塞。验证器发现漏项只能返回 `contractGap`，`validateContractGap` 同样要求 `quote` 逐字命中锚点；Host 作废判决、重生成一次合同（`revision + 1`，保留最近 3 版 history），每个锚点最多补一次，仍 blocking 才 park。合同门禁诊断 `contract-created / contract-loaded / contract-invalid / contract-gap / contract-parked`。
 
 `verifyCitedPaths(reason, exists)` 接在 `normalizeVerdict` 之后：`citedPaths` 只读盘符路径、以扩展名结尾的 POSIX 绝对路径、显式 `./`/`../` 相对路径三种形态（`http://`、`a/b`、`1/2` 都不算），只核对**绝对**的那部分是否 `existsSync`，缺一个就返回 `missing`，调用方强制 `passed: false` 并把「引用路径不存在：…」追加进 reason。账本里的路径不查（那是「还欠」的清单），相对路径也不查（按宿主 cwd 解析会冤判）。
 
@@ -163,21 +178,23 @@ Host 侧读同一份折叠：`roundFacts(session, events)` 返回 `{ last, turn,
 
 **每结束一轮留一行，历史全部保留；暂停 / 受阻 / 收尾只在最新一轮上说一次。**
 
-| 属性 | 判据（`resolveRow(phase, landed, newest, roundsStarted)`） |
+| 属性 | 判据（`resolveRow(phase, landed, newest, roundsStarted, iterated)`） |
 | --- | --- |
 | `data-live`（自迭代，扫光循环） | `!landed && newest && active` |
 | `data-done`（已迭代，薄荷绿，双层字交叉淡入） | `landed`，但不是「最新轮已收口」；最新轮 `complete` 由下面两行接管 |
-| `data-complete`（已完成，薄荷绿，最后一次扫光收束） | `newest && complete && roundsStarted ≥ 2` |
-| `data-noop`（无需迭代） | `newest && complete && roundsStarted < 2`；单轮不写轮次 |
+| `data-complete`（已完成，薄荷绿，最后一次扫光收束） | `newest && complete && iterated` |
+| `data-noop`（无需迭代） | `newest && complete && !iterated`；单轮不写轮次 |
 | `data-paused`（琥珀黄） | `!landed && newest && paused` |
 | `data-blocked`（红） | `!landed && newest && blocked` |
 | 不画 | `!landed && !newest` |
 
-首轮不特判（2.24.1 撤回了 2.23.1 的 `first` 分支）：第 1 轮结束后同样先「自迭代」、落地后「已迭代」，这一行就落在第 2 轮「继续执行目标」条的正上方。
+`iterated` 默认 `roundsStarted >= 2`；`create_goal` 的投影有 round 0 时改为 `roundsStarted >= 1`。行选择先找当前 turn 的 goal round；找不到且 `complete`、`roundsStarted === 0`、没有任何 goal round 时，才使用当前 turn 的 round 0。`/目标` 先 create 再开 turn，不会生成 round 0；`create_goal` 多轮时人类首轮（round 0）不画，goal round 仍按 `roundsStarted >= 1` 判「已完成」。
+
+首轮不特判（2.24.1 撤回了 2.23.1 的 `first` 分支）：`/目标` 的第 1 轮结束后同样先「自迭代」、落地后「已迭代」，这一行就落在第 2 轮「继续执行目标」条的正上方。`create_goal` 的人类初始 turn 只在单轮无迭代时以 round 0 显示「无需迭代」。
 
 `landed` 现在由折叠算好、随视图下发：这一轮 `ended` 非空且不在 `{aborted, max-tokens, error}` 里（与 `logic.js` 的 `isBrokenReason` 同一组；`interrupted` / `forked` 宿主照审）**且**审计落地时目标的 `objective` 确实被改写了。折叠在判决落下的那一刻把 `landed` 记在该轮；旧 checkpoint 没有这个字段时才退回「与当前 objective 比较」的兜底。开轮时的 objective 由折叠从 goal 源消息里存进该轮记录，最新的是折叠里那一个 `objective`——**浏览器不再解析 `<goal_round>`**。组件额外做两件事：按 `round.turn === turn` 找记录，并核对 `roundsFace.goalId === goal.id`（归档的旧目标不画）。
 
-判决同理：折叠在 `edit` / `complete` 时把结果挂到「**最旧的一条已审计结束、还没有判决**」的轮上（跳过 aborted / max-tokens / error），kind 由操作和停机标记推出，reason 与 route 从目标第五段读回。这段挂在折叠里而不是渲染里，是因为它必须回答「这个判决是哪一轮的」，而只有按事件顺序扫过的折叠知道。
+判决同理：折叠在 `edit` / `complete` 时把结果挂到「**最旧的一条已审计结束、还没有判决**」的轮上（跳过 aborted / max-tokens / error），kind 由操作和停机标记推出，reason 与 route 从目标判决段读回。这段挂在折叠里而不是渲染里，是因为它必须回答「这个判决是哪一轮的」，而只有按事件顺序扫过的折叠知道。
 
 - **`revision` 不能当落地证据。** 它在每一次持久变更上都 +1，包括这一轮自己结束后的 pause 和 complete——拿它算会把「本轮验证失败被暂停」读成「已迭代」。
 - **`roundsStarted > round` 也不能。** 手动中止 + 手动恢复开的下一轮同样满足，被中止的轮会被判落地。
@@ -251,7 +268,7 @@ ctx.slots.inject('plugins.row.config', () => ctx.slots.register({
 
 - `verified` 是 `WeakMap<Session, Set<turnKey>>`，只用于同进程内去重。**验证器失败时 `unsee` 把该 key 删掉**，用户恢复后同一轮会重审。
 - `brokenRoutes` 是进程内 Map，重启即清。
-- `goal-iteration` 投影的 state 跟会话一起 checkpoint，重启由 `roundsStateSchema.parse` 还原（所以它**永不抛**：`restore()` 里没有 try/catch，一抛整个会话恢复就失败）。`turn` 与每一轮的 `objective` 都在 state 里，所以重启后的落地判据与重启前一致——不依赖进程内任何缓存。视图缓存 `WeakMap` 重启即丢，重建一份即可。
+- `goal-iteration` 投影的 state 跟会话一起 checkpoint，重启由 `roundsStateSchema.parse` 还原（所以它**永不抛**：`restore()` 里没有 try/catch，一抛整个会话恢复就失败）。`turn`、`initial` 与每一轮的 `objective` 都在 state 里，所以重启后的落地判据与重启前一致——不依赖进程内任何缓存。视图缓存 `WeakMap` 重启即丢，重建一份即可。
 - 所有 durable 事实（锚点、账本、焦点、验收、判决、phase、历次改写）都在会话日志里，重启后从 `goal/change` 与 `goal` 投影重建。插件的内存只是缓存，不是真相。
 - 重启后第一个 `turn/end` 会补审最后一个从未审过的目标轮（`repair`），但那一轮必须是拿得出证据的：`aborted` / `max-tokens` / `error` 不审，`interrupted` / `forked` 照审。
 - 诊断文件 `~\.dsh\goal-iteration-diag.jsonl` 每行带 `session`，超过 `diagMaxBytes`（默认 5 MB）丢掉旧的一半再写；`makeDiag` 在进程内记住文件大小，只在第一次和轮转后 `stat`。

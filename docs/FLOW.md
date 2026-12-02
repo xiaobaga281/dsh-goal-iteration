@@ -30,7 +30,7 @@ seq 38  goal/change  op=complete rev=2 roundsStarted=1 phase=complete
 2. **第 1 轮就是第 1 个自迭代轮**（`round=1`）。宿主没有「人写的首轮」这种东西——人写的那句话只进了 `command/run` 的 args。
 3. **goal 源的用户消息在 `turn/start` 之后**（seq 8 → seq 12）。所以想画在「这一轮开始之前」，锚点必须取 `turn/start.seq`，不能取消息自己的 seq。
 
-`create_goal` 工具是另一条入口：人在对话里说「帮我做 X」，模型在当轮内调 `create_goal`。这种情况下第 1 轮是人的 turn，`round=1` 落在第 2 轮。2.20 起两条入口都在建目标后立刻被插件 `edit({maxGoalRounds})` 对齐预算（`create_goal` 这条还要再经过一次第 0 轮的审计改写），所以第 1 轮的消息 revision 已经不是 1——**revision 从此不再说明「目标被改写过」**，行上什么都不按 revision 判：落地只看 objective 比对加「本轮被审计过」，首轮也不按轮号特判。
+`create_goal` 工具是另一条入口：人在对话里说「帮我做 X」，模型在当轮内调 `create_goal`。这种情况下第 1 轮是人的 turn，`round=1` 落在第 2 轮。2.20 起两条入口都在建目标后立刻被插件 `edit({maxGoalRounds})` 对齐预算（`create_goal` 这条还要再经过一次第 0 轮的审计改写），所以第 1 轮的消息 revision 已经不是 1——**revision 从此不再说明「目标被改写过」**，行上什么都不按 revision 判：落地只看 objective 比对加「本轮被审计过」，首轮也不按轮号特判。2.28.8 起，投影在初始人类 turn 的 `turn/end` 补一条 `round: 0`（只在这一轮尚未开 goal round 时登记），单轮直接收口时用它显示「目标无需迭代」；`/目标` 先 create 再开 turn，不会生成 round 0，一旦 `create_goal` 开了 goal round，round 0 也不再画。2.28.9 起，前端只认 `active` / `paused` / `blocked` / `complete` 四种目标相位；目标投影缺失、相位缺失或非法、目标 id 为空或与轮投影对不上时一律不画，非目标会话即使残留旧轮数据也不会出现「目标已迭代 / 目标无需迭代」。
 
 ## 三、一轮自迭代的闭环
 
@@ -41,18 +41,20 @@ turn N 结束
       → drivable()? phase==='active' && activation==='armed'
          （被 disarm 了 → 不开轮，把决定权留给插件）
   → 插件跑验证器（拿本轮的产物、TODO、被移除待办、历次改写当证据，对照锚点审计）
+      2.29 起先立合同：第一次审计只把锚点 + 【目标说明】交给独立模型，拆出 requirements / critical / blocking 歧义；
+      合同冻结在 sidecar，之后每轮复用；发现漏项只能报 contractGap，Host 重生成一次，不允许判决阶段加要求
       Host 先按 tool call 与当前磁盘生成产物清单；验证器可调 list_artifacts / read_artifact 核对文本/HTML/DOCX，relevant 的这几类必须逐个读到正文，passed:true 还要过 Host 的 gateVerdict
-      回复必须同时满足：JSON 可解析、anchorHits 至少一条逐字出现在锚点里
+      回复必须同时满足：JSON 可解析、anchorHits 至少一条逐字出现在锚点里、criteria 覆盖合同全部 critical
       不满足 → 同一路由带着补充要求再问一次 → 仍不满足 → 视同验证器坏
   → 判决：
-     passed 且账本空、关键 criterion 全 met → goals.complete → 目标收工，不再有下一轮
+     passed 且所有 critical met、账本空、无 blocking 歧义 → goals.complete → 目标收工，不再有下一轮
      passed 但 Host 门发现证据缺口（目标已达成） → 同快照一次 closure：
         补读缺失文本产物 / 核对 artifactRefs / 重判同一目标
         closure 成功 → goals.complete
         closure 判定目标未达成 → 用其 criteria/ledger 走正常续轮或停机
         closure 失败 / 超时 → park「目标已达成 · 证据待补」，不 resume、不占新轮
         图片/二进制缺口 → park「目标已达成 · 待人工确认」
-     未通过 + 有焦点      → goals.edit（改写 objective：锚点 + 账本 + 焦点[+预算提示] + 验收）
+     未通过 + 有焦点      → goals.edit（改写 objective：锚点 + 目标说明 + 账本 + 焦点[+预算提示] + 验收）
                             goals.resume（重新 arm）
                             → 驱动看到 revision 变化 → 再次 requestDrive
                             → round = roundsStarted + 1
@@ -154,25 +156,27 @@ Continue working toward the objective in this same session. …
 
 | landed | newest | phase | roundsStarted | 这一行 |
 |---|---|---|---|---|
-| 任意 | 是 | complete | ≥ 2 | 目标已完成（带「共 N 轮 · 账本已清」） |
-| 任意 | 是 | complete | 1 | 目标无需迭代（单轮直接收口，没有下一轮） |
+| 任意 | 是 | complete | ≥ 2（`/目标`；`create_goal` 有 round 0 时为 ≥ 1） | 目标已完成（带「共 N 轮 · 账本已清」） |
+| 任意 | 是 | complete | 1（`/目标`；`create_goal` 有 round 0 时为 0） | 目标无需迭代（单轮直接收口，没有下一轮） |
 | 是 | 任意 | 其余 | 任意 | 目标已迭代（最新轮 complete 时由上两行接管） |
 | 否 | 否 | 任意 | 任意 | 不画 |
 | 否 | 是 | paused | 任意 | 目标已暂停（这一轮判决的 kind 是「验证器故障」时带副标题「目标发生错误」） |
 | 否 | 是 | blocked | 任意 | 目标受阻 |
 | 否 | 是 | active | 任意 | 目标自迭代（扫光） |
 
-**首轮没有特例。** 第 1 轮结束后审计一出就是「目标自迭代」，落地切「目标已迭代」，然后才开第 2 轮——第 2 轮「继续执行目标」条上面那一行就是首轮的；第 N 轮的行永远在第 N 轮内容末尾、第 N+1 轮条的正上方。2.23.1 曾把首轮的两种迭代字样都禁掉（当时主人原话「首轮就有那一行 → 不对」），结果第 2 轮条上面空着、第 3 轮条上面才有行，看上去像少了一轮；2.24.1 撤回这条，投影里的 `mode` 字段随之删除。
+`create_goal` 有 round 0 时，上表的 `roundsStarted` 判据整体左移一位：0 是「没有开 goal round」→ 无需迭代，≥1 是「真的迭代过」→ 已完成；行选择只在当前 turn 没有 goal round、`phase=complete`、`roundsStarted=0` 且没有任何 goal round 时才使用 round 0，多轮 `create_goal` 的人类首轮仍然不画。
+
+**首轮没有特例。** `/目标` 的第 1 轮结束后审计一出就是「目标自迭代」，落地切「目标已迭代」，然后才开第 2 轮——第 2 轮「继续执行目标」条上面那一行就是首轮的；第 N 轮的行永远在第 N 轮内容末尾、第 N+1 轮条的正上方。2.23.1 曾把首轮的两种迭代字样都禁掉（当时主人原话「首轮就有那一行 → 不对」），结果第 2 轮条上面空着、第 3 轮条上面才有行，看上去像少了一轮；2.24.1 撤回这条，投影里的 `mode` 字段随之删除。
 
 **为什么是「objective 比对 + 审计过」而不是别的**：此前试过三种「间接证据」都被真实流回放证伪——`revision` 在每一次持久变更上都 +1，包括这一轮自己结束后的 pause 和 complete，拿它当落地会把「本轮验证失败被暂停」读成「已迭代」；`roundsStarted > round` 在「手动中止 + 手动恢复」开的下一轮上也成立，被中止的轮会被判落地；`revision` 差 ≥2（edit + resume）在 r2 被中止、r1 曾 edit 过的会话里也成立。objective 是唯一一个**只有审计会改**的字段，而审计不跑在被人停下 / 被 max-tokens 截断 / 出错的轮上——所以单看 objective 还不够：r2 被手动中止、r3 在同一句话上手动恢复，r3 的审计改写 objective 之后，r2 也会「看见」目标变了。加上「这一轮被审计过」（`ended` 非空且不在 `aborted` / `max-tokens` / `error` 里，与 `logic.js` 的 `isBrokenReason` 同一组三种），每一次落地就只属于产生它的那一轮的审计。
 
 代码里就是 `resolveRow(phase, landed, newest, roundsStarted)` 一个纯函数配一张 `LOOK` 表（词与 data 属性），`Divider` 只负责渲染。改语义改表，不在组件里加分支；`tests/client.test.mjs` 里有一条测试把整张表逐格走一遍。判决文案由 `verdict.kind` 查 `VERDICT_LOOK`（通过 / 未通过 / 停机 / 验证器故障），行里的「目标发生错误」副标题也认这个 kind，不再 grep 目标文本。
 
-一句话：**这一行说的是这一轮的判决落地了没有；目标停没停，看 `phase`；是不是最新一轮，看 `newest`；目标有没有真的迭代过，看 `roundsStarted`。**
+一句话：**这一行说的是这一轮的判决落地了没有；目标停没停，看 `phase`；是不是最新一轮，看 `newest`；目标有没有真的迭代过，看 `roundsStarted`（`create_goal` 有 round 0 时门槛是 1，否则是 2）。**
 
 ## 八、目标收尾的那一行
 
-收口不是第二种行：目标 `complete` 后，最新轮不再停在「目标已迭代」。这个目标真的迭代过（`roundsStarted ≥ 2`）时，最新轮改说「目标已完成」，末尾带「共 N 轮 · 账本已清」作为收据；更早的落地轮仍是「目标已迭代」，因为那正是它们真实做过的事。只有单轮目标首轮直接收口、没有开下一轮（`roundsStarted = 1`）才说「目标无需迭代」，它没有迭代史。两种情况都写在原来那一行上，不另起一行。
+收口不是第二种行：目标 `complete` 后，最新轮不再停在「目标已迭代」。这个目标真的迭代过（`/目标` 看 `roundsStarted ≥ 2`；`create_goal` 有 round 0 后看 `roundsStarted ≥ 1`）时，最新轮改说「目标已完成」，末尾带「共 N 轮 · 账本已清」作为收据；更早的落地轮仍是「目标已迭代」，因为那正是它们真实做过的事。只有单轮目标直接收口、没有开 goal round（`/目标` 的 `roundsStarted = 1`，或 `create_goal` 的 `roundsStarted = 0` + round 0）才说「目标无需迭代」，它没有迭代史。两种情况都写在原来那一行上，不另起一行。
 
 ## 九、预算与停滞
 

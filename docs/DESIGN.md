@@ -23,26 +23,31 @@ DSH 原生 goal 有三件事同时成立，导致它形同虚设：
 
 ---
 
-## 三、机制：五件套
+## 三、机制：八件套
 
 | 件 | 是什么 | 关键约束 |
 | --- | --- | --- |
-| **锚点** | 最初那次 `/goal` 的目标原文 | **逐字不改**。`findAnchor` 只认该 goal 第一个 `create`，后续 `edit` 里写的锚点永远不读 |
-| **本轮焦点** | 这一轮具体要干成什么 | 每轮由验证器重写，写进 `【本轮焦点】` |
-| **上轮遗留账本** | 上一轮承认没做完的项 | **只靠证据销账**。账本非空时验证器判通过也不算通过，会被降级为失败并追加「账本仍有 N 项未结」 |
-| **独立验证器** | 另一条模型（默认 `model-pool / deepseek-v4.1-flash`） | 只看证据、只吐 JSON；2.26 起可用两个只读产物工具，2.27 起可读清单内文本/HTML/DOCX，且 relevant 产物必须逐个读到正文。路由不通才回退到会话自己的模型 |
+| **锚点** | 最初那次人类消息的目标原文 | **逐字不改**。2.29 起优先读 `goal-iteration-anchors` 快照；`findCreationAnchorMessages` 只认该 goal 第一个 `create` 之前的人类消息，连续「继续 / 按这个」会回溯成「上一条目标 + 当前续写」 |
+| **锚点快照** | create 时固化的 `AnchorSnapshot` | 带 `segments` / `anchorHash` / `source` / `contextIncomplete`；create 后任何 `edit` 都不改它。create objective 只作回退，且其中模型摘要退为 `【目标说明】` |
+| **本轮焦点** | 这一轮具体要干成什么 | 每轮由验证器重写，写进 `【本轮焦点】`；2.29 起必须绑定合同里一条 unmet 的 critical requirement |
+| **上轮遗留账本** | 上一轮承认没做完的项 | **只靠证据销账**。账本非空时验证器判通过也不算通过，会被降级为失败并追加「账本仍有 N 项未结」；2.29 起账本项必须绑定合同 criterion |
+| **目标合同** | 第一次审计独立拆出的验收合同 | 只输入锚点 + `【目标说明】`，不输入本轮证据 / 执行模型自述；冻结在 sidecar，判决阶段只能引用、不能扩权；漏项走 `contractGap` 重生成一次 |
+| **独立验证器** | 另一条模型（默认 `model-pool / deepseek-v4.1-flash`） | 先读合同、再逐条验收；只看证据、只吐 JSON；2.26 起可用两个只读产物工具，2.27 起可读清单内文本/HTML/DOCX，且 relevant 产物必须逐个读到正文。路由不通才回退到会话自己的模型 |
 | **产物状态** | 本轮写入/回读/检查 + 跨轮 manifest | **当前磁盘才算数**。写后没回读、`stale` / `missing` / `unreadable` 一律不能支撑通过；Host 门在 `applyVerdict` 前跑 |
 | **续轮与收口** | 未达标自动续，达标 complete | 只有三种情况允许停：没活可干、预算用尽、连续停滞 |
 
-目标被组织成五段式，每轮重写后交给执行模型：
+目标被组织成六段式，每轮重写后交给执行模型：
 
 ```
-【锚点】   ← 永不改动
+【锚点】             ← 永不改动，来自人类原话
+【目标说明】         ← 执行模型 create 时的摘要，只帮助理解指代
 【上轮遗留】         ← 账本
-【本轮焦点】         ← 每轮锐化
+【本轮焦点】         ← 每轮锐化，绑定未满足的合同条款
 【上轮判决】         ← 2.22：上一轮的判决、理由、路由；2.24：多一行「对应锚点」（给人看，不参与本轮执行）
 【验收】             ← 判据
 ```
+
+合同不写进 objective：它只存在于 `~/.dsh/goal-iteration-contracts/<goalId>.json`，避免每轮把整份合同念给执行模型，也避免执行模型把合同措辞当成新指令。目标说明与锚点冲突时，验证器和合同都只认锚点。
 
 外加一行 `notice`：预算（还剩几轮）或停滞警告，写进焦点段上方——因为执行模型看不到验证器的内部判断，预算必须跟着目标走。
 
@@ -74,8 +79,8 @@ DSH 原生 goal 有三件事同时成立，导致它形同虚设：
    - `!open && age >= 1` → 已迭代（改写落地，等下一轮）
 7. **历史行永远是「目标已迭代」，淡色。** 人后来按了暂停，不会让前面跑完的轮次变回没跑完；目标完成时也只有最新轮改口，更早的行保持原样。
 8. **暂停只改写最新那一行**，且是琥珀黄；受阻是红。
-9. **单轮目标**：第 1 轮结束后同样先「目标自迭代」；如果审计直接收口、没有开下一轮（`roundsStarted = 1`），才说「目标无需迭代」。
-10. **真的迭代过的目标完成时，最新轮从「已迭代」改口成「目标已完成 · 共 N 轮 · 账本已清」。** 它就是那一轮的结束语，不另起一行；「无需迭代」只留给从未改写过的单轮目标。
+9. **单轮目标**：`/目标` 的第 1 轮结束后同样先「目标自迭代」，审计直接收口、没有开下一轮（`roundsStarted = 1`）才说「目标无需迭代」。`create_goal` 的人类初始 turn 先于目标创建，没有 goal round；投影在 `turn/end` 为它补一条 `round: 0`，单轮直接收口（`roundsStarted = 0`）时由这行说「目标无需迭代」，开了 goal round 后这行不再画。
+10. **真的迭代过的目标完成时，最新轮从「已迭代」改口成「目标已完成 · 共 N 轮 · 账本已清」。** 它就是那一轮的结束语，不另起一行；`/目标` 以 `roundsStarted ≥ 2` 判迭代史，`create_goal` 有 round 0 后以 `roundsStarted ≥ 1` 判，避免把「1 个人类 turn + 1 个 goal round」误判成从未迭代。
 11. **暂停要说明原因。** 因验证失败而停的，行上直接标「目标发生错误」，不贴验证器原文。
 12. **一轮回答里不许出现两个不同的目标信息**，也不许在下面再单独长出一行。
 
@@ -160,7 +165,7 @@ DSH 原生 goal 有三件事同时成立，导致它形同虚设：
 
 ---
 
-## 六、判决表（现行，2.28.7）
+## 六、判决表（现行，2.29.0）
 
 **每结束一轮，就在那一轮的 `turn/end` 上留一行，历史全部保留。** 行落在这一轮「已完成 / 已停止」页脚之后、下一轮「继续执行目标」条的上面——读起来就是「介绍下面那一轮的那句话」。
 
@@ -169,15 +174,15 @@ DSH 原生 goal 有三件事同时成立，导致它形同虚设：
 | 行 | 判据 | 颜色 / 动效 |
 | --- | --- | --- |
 | 目标自迭代 | 最新轮、`phase === 'active'`、objective 未被改写（首轮同样适用） | 高亮扫过（循环） |
-| 目标已迭代 | 这一轮被审计过（非 `aborted` / `max-tokens` / `error` 结束）、且 objective 已被改写（任意 phase，首轮同样适用）；最新轮若已 `complete` 则改说「已完成」 | 薄荷绿 |
-| 目标已完成 | 最新轮、`phase === 'complete'`、这个目标真的迭代过（`roundsStarted ≥ 2`） | 薄荷绿，最后一次扫光收束，带「共 N 轮 · 账本已清」 |
+| 目标已迭代 | 这一轮被审计过（非 `aborted` / `max-tokens` / `error` 结束）、且 objective 已被改写（任意 phase，`/目标` 的首轮同样适用）；最新轮若已 `complete` 则改说「已完成」 | 薄荷绿 |
+| 目标已完成 | 最新轮、`phase === 'complete'`、这个目标真的迭代过（`/目标` 看 `roundsStarted ≥ 2`；`create_goal` 有 round 0 后看 `roundsStarted ≥ 1`） | 薄荷绿，最后一次扫光收束，带「共 N 轮 · 账本已清」 |
 | 目标已暂停 | 最新轮、`phase === 'paused'` | 琥珀黄 |
 | 目标发生错误 | 暂停副标题，这一轮判决的 kind 是「验证器故障」（`verdict.kind === 'broken'`） | 琥珀黄小字，跟在暂停行后 |
 | 目标受阻 | 最新轮、`phase === 'blocked'` | 红 |
-| 目标无需迭代 | 最新轮、`phase === 'complete'`、单轮目标（`roundsStarted = 1`）且没有开下一轮 | 薄荷绿，无扫光；单轮不写轮次 |
+| 目标无需迭代 | 最新轮、`phase === 'complete'`、单轮目标没有开 goal round：`/目标` 的 `roundsStarted = 1`，或 `create_goal` 的人类首轮 round 0 且 `roundsStarted = 0` | 薄荷绿，无扫光；单轮不写轮次 |
 | 不画 | 非最新轮且判决未落地（被中止、判决没落地的中间轮）；没被审计的轮（`aborted` / `max-tokens` / `error`，无从落地） | — |
 
-每一轮都有自己的行，首轮不例外：第 1 轮结束 → 「目标自迭代」→ 审计落地「目标已迭代」→ 才开第 2 轮；第 N 轮的行永远在第 N 轮内容末尾、第 N+1 轮「继续执行目标」条的正上方。
+`/目标` 的每一轮都有自己的行，首轮不例外：第 1 轮结束 → 「目标自迭代」→ 审计落地「目标已迭代」→ 才开第 2 轮；第 N 轮的行永远在第 N 轮内容末尾、第 N+1 轮「继续执行目标」条的正上方。`create_goal` 的人类初始 turn 发生在目标创建之前，投影给它补 `round: 0`；它只在单轮直接收口时显示「目标无需迭代」，一旦开了 goal round 就不再画。
 
 **有判决的行可以点开**：整行是按钮，`Enter` / 空格 / 点击展开「判决 / 对应锚点（有才显示）/ 理由 / 路由」。没有判决的行是不可展开的分隔符（不给 `tabIndex`，键盘跳格跳过）。展开只往下长，折叠态几何不变。
 
@@ -185,7 +190,7 @@ DSH 原生 goal 有三件事同时成立，导致它形同虚设：
 
 非正常结束的轮（`aborted` / `interrupted` / `error` / `max-tokens` / `forked`）照样建这一行——如果它是最新轮，那正是目标停下的地方，写「目标已暂停」；不是最新轮且判决没落地，就不画。
 
-目标完成时这一行改成收口：更早的落地轮保持「目标已迭代」；最新轮如果是一个真的迭代过的目标（`roundsStarted ≥ 2`）就改说「目标已完成 · 共 N 轮 · 账本已清」，如果只是单轮目标首轮直接收口、没有开下一轮（`roundsStarted = 1`）才说「目标无需迭代」。两种都是同一行，不另起一行。
+目标完成时这一行改成收口：更早的落地轮保持「目标已迭代」；最新轮如果是真的迭代过的目标（`/目标` 的 `roundsStarted ≥ 2`，或 `create_goal` 有 round 0 后的 `roundsStarted ≥ 1`）就改说「目标已完成 · 共 N 轮 · 账本已清」，如果只是单轮目标直接收口、没有开 goal round（`/目标` 的 `roundsStarted = 1`，或 `create_goal` 的 `roundsStarted = 0` + round 0）才说「目标无需迭代」。两种都是同一行，不另起一行。
 
 ---
 
@@ -193,15 +198,15 @@ DSH 原生 goal 有三件事同时成立，导致它形同虚设：
 
 **否决**：三栏面板；220px 光带横扫；没看配置就去点 UI；编码定时 1.45 秒后切色；一挂载就写"已迭代"；暂停时显示"已迭代"；暂停时历史行变黄；暂停后单独多一行、暂停后多行长出"已暂停"；一轮里出现两个目标信息；该闪的时候不闪、模型返回后突然跳；跑一轮就停回暂停；同一段流里出现两行目标字符；revision 算术当落地证据。（「第一轮显示迭代字样」曾列入否决，2.24.1 撤回：真机看到第 2 轮条上面空着、第 3 轮条上面才有行，主人认定是少了一轮——首轮照样走自迭代 → 已迭代。）
 
-**接受**：不画光源、只让被扫到的线和字亮；插件页配置页；五段式目标（四段 + 上轮判决）+ 遗留账本；落地式交付动画；琥珀黄暂停 / 红受阻 / 薄荷绿完成；「无需迭代」取代「已完成」；暂停只出一次；未落地中间轮不画；整行可点开看判决。
+**接受**：不画光源、只让被扫到的线和字亮；插件页配置页；六段式目标（锚点 + 目标说明 + 遗留 + 焦点 + 判决 + 验收）+ 遗留账本 + 冻结合同；落地式交付动画；琥珀黄暂停 / 红受阻 / 薄荷绿完成；「无需迭代」取代「已完成」；暂停只出一次；未落地中间轮不画；整行可点开看判决。
 
 ---
 
 ## 八、现状
 
-- 版本 **2.28.7**，167 条测试全绿。2.28.7 把目标段首标题缩成 `【锚点】`，`parseObjective` 仍认旧标题，已存在的会话目标不会因改名整段变成锚点。2.28.6 补锚点预算边界：2.28.5 只比较锚点正文与 cap，没算 `【锚点】` 标题行和截断点，锚点贴近 cap 时省略号会粘到最后一个字或半截段标记上；现在按锚点块计费，截断候选再解析一次，锚点不等于原文就整份保留，回归覆盖 280 / 287 / 288 / 289 / 295 / 900 六个边界。2.28.5 修两个已知边界：`composeObjective` 在锚点本身超过 `maxObjectiveChars` 时不再截断整份目标，锚点全文保留、允许目标整体超出插件预算，由宿主上限裁决；只有锚点放得下时才按 cap 截断可选尾部。删除审计成功后第二处 `saveManifest` 重复写，sidecar 只保留扫描成功后一个写入口；扫描失败路径的故障注入回归断言目标不 complete 且原 sidecar 逐字不变。2.28.4 清理发布：目标行两处视觉修正（扫光叠层沿用行自己的 ink 加主题色 bloom，副标题用等宽幽灵占位；最新轮 `complete` 且目标开过 ≥2 轮时改说「目标已完成 · 共 N 轮 · 账本已清」，单轮直接收口仍说「目标无需迭代」）；同时修掉审计扫描失败仍可能覆盖产物 sidecar、段标记在锚点正文中被误切、落地状态在目标文本回环后丢失、Linux/macOS 路径键大小写处理、短读文件被当成完整 hash、回放漏掉完成态等隐藏问题，并清掉不可达分支、重复注释、死 CSS 与旧版宣传/文档引用。 2.28.3 把 headless 轮末验证改到 `runMaintenance`：`turn/end` 只登记 pending，`agent/status` idle 转换时启动 maintenance，`agent.whenIdle()` 随之等待，headless runner 不再在验证完成前 `io.exit`；web/SDK 同一路径，验证先于下一轮 reservation；判决为 iterate 时还会等到下一轮 goal message 进入 `inbox.nextTurn` 才结束 maintenance，避免 headless 在 `resume` 与 reservation 之间退出。2.28 把「目标是否达成」「证据是否充分」「流程是否合规」拆开：`gateVerdict` 返回结构化 `gate`（`failureClass` / `repairable` / `review` / `problems`），`semanticMet` 只认没有未结账本、没有未 met 关键 criterion 的 `passed:true`；`MET + EVIDENCE_GAP` 只做一次同快照 closure，不写 `nextFocus`、不 `resume`、不占新 goal round，closure 失败或视觉缺口则 park 为「目标已达成 · 证据待补 / 待人工确认」，closure 判定目标未达成则走正常续轮/停机。结构化 `criteria` / `ledger` 可把账本绑定到 criterion，已 met 的自动销账；`ledger` 与 `left` 取并集，关键 criterion 未 met 时用其原文作为下一轮焦点；已 met 的 `nextFocus` 丢弃。`unchecked` 旧产物可由 closure 的 `read_artifact` 证明，`stale` 仍保守 park。2.27.0 修正验证器看到的工作区：`resolveSessionWorkspace` 优先取会话 `header.cwd`，其次 `working-directory/change`，再退回 durable session event；桌面进程的 profile 目录只作最后兜底，不再把真实会话工作区的写入当成越界。新增「观察到的产物」：`present` 的交付和成功 shell 输出里点名的现有文件进入清单候选；2.28.2 起，成功的 PowerShell 写入器即使只输出 `written`，也会从命令文本里提取它点名的文件（裸相对文件名也算），作为 observed 候选，仍须验证器 `read_artifact` 回读才能过闸。DOCX 通过内置 ZIP/`word/document.xml` 抽取正文，`read_artifact` 可读；`gateVerdict` 要求所有 relevant 的文本/HTML/DOCX 产物都被验证器实际读取，只 `list_artifacts` 不算。验证器第一次漏读时同路由带 id 清单再跑一次，仍不读则 Host 门拒绝并把下一焦点写成逐项读取。通过时先把带 reason/anchorHits/route 的 `passed` 判决写回 objective 再 `complete`，投影行读到的是本轮通过理由，不是上一轮失败理由。2.26.1 修复账本显式清空：`normalizeVerdict` 保留 `leftSpecified`，`applyVerdict` 只在验证器漏写 `left` 时沿用旧 carried；验证器显式返回 `left: []` 时允许通过，不再被上一轮遗留强制改判失败。2.26.0 产物状态审计：验证器不再只读本轮文本证据，`artifacts.js` 从 `tool/call` 提取写入/回读/检查，跨轮维护 manifest 并按当前磁盘状态标 `fresh` / `stale` / `missing` / `unreadable` / `unchecked`；Host 在 `applyVerdict` 前跑 `gateVerdict`——写后无回读/成功验证命令、relevant 产物不 fresh 或从未回读、`artifactRefs` 没有指向相关产物或 id/hash 对不上，任一成立就把 `passed:true` 降成未通过；门在裁决前还会对 relevant 产物重算一次 hash，扫描后被改掉的也拒绝。验证器新增两个只读工具 `list_artifacts` / `read_artifact`（单次 ≤8 KB、整轮 ≤48 KB、最多 12 次、只读清单元数据与文本/HTML/DOCX），路由不支持工具时降级为预加载文本。最后一轮强制刷新相关文本/HTML/DOCX 产物的状态与摘录。图片/二进制只登记 hash 与大小、标 `unreadable`，没有视觉通道不能支撑通过。**历史：** 2.18.2 在真实 DSH 窗口里操控屏幕验证：三轮边界上「已迭代」都在下一轮条上方，「已暂停」只有一行、在最后一轮页脚之后，seq 4 的 `goal` 命令行回到会话开头。2.18.3 收紧落地判据（只认审计过的轮自己的落地），被手动中止的 r2 不再和 r3 一起显示「已迭代」。2.19.0 是卫生与正确性（提示段按 agent 注册、停机 edit 不计停滞、证据与自述去重、主题别名改正、诊断轮转、`engines.dsh`、回放脚本与 fixture 入库）。2.20.0 恢复闭环：`resume` 时归一化停机目标（`stalled` / `budget` 留焦点，`stopped` / `error` 用账本当焦点，丢掉已展示的判决段），`create` 时把宿主 `maxGoalRounds` 对齐成配置值。2.21.0 投影架构：新增 `goal-iteration` 投影（`stateVersion: 1`、`summary: false`、引用稳定、两个 schema 永不抛），删掉 `goal-iteration-round` Definition 与 `Objective` 正则，行由组件读两个投影画出，Host 审计改读 `roundFacts`（可用则查折叠，不可用退回事件扫描）。2.22.0 判决展开：目标第五段 + 整行可点开（`Enter` / 空格 / 点击，展开判决 / 理由 / 路由），「目标发生错误」改认 `verdict.kind === 'broken'`。2.23.0 验证器提质：`reason` 里点名的绝对路径逐个核验（缺一个强制未通过），验证器输入按轮裁剪（第一轮无「历次改写」段，无待办时无 TODO 段），系统提示补一条「引用路径必须真实存在」。2.23.1 审查修复（对照宿主源码复核 2.20–2.23 全部实现）：首轮 `mode` 改按轮号（预算对齐把 revision 推到 2，按 revision 判会把首轮画成迭代行——2.24.1 连这个分支一起撤了）；预算用尽停机留一轮余量、`resume`/审计时上限向配置跟进且不低于已用轮数（宿主 `resume` 在用满时直接拒绝且无 UI 可改上限，2.20 的对齐让这条死路必撞）；无目标会话的 `turn/start` 不再让投影换对象；`turn/end` 无 reason 不动。2.24.0 判决点名锚点：验证器输出 `anchorHits`（逐字引用锚点片段，1–6 条），`quoteAnchor` 逐条核对，一条都对不上视同不可读判决（同路由带补充要求再问一次 → 仍不行停机，`verify-retry` 带 `why`）；目标第五段变四行（多「对应锚点：a｜b」），投影与展开面板带上 `anchorHits`，旧 checkpoint 行补空数组；提示词要求焦点对不上锚点即判漂移停机。2.24.1 首轮也走迭代行：`resolveRow(phase, landed, newest)` 去掉 `first` 分支，投影删 `mode` 字段（折叠 / 视图 / 两个 schema / 回放脚本同步），真机上第 2 轮条上面从此有首轮那一行。2.24.2 结构整理：删掉已经失真的 `tools/assemble.mjs`（离线复现宿主排序，不参与测试，对项目自带 fixture 也报假回归）、`logic.js` 里只有测试在用的 `lastAssistantText`、测试里的死 fixture 与死捕获位，收掉无人 import 的 `export`，合并重复注释、清掉运行期垃圾 `debug.log`。2.24.3 收尾行的「共 N 轮 · 账本已清」副标题并入薄荷绿（`[data-noop] .dsh-gi-sub`）——它本来挂在一个从不出现的 `[data-finish]` 上，所以一直是灰的。
-- 文件：`index.js`（Host：验证器调用与锚点闸门、产物工具循环、判决、续轮、guard、按 agent 的提示段、投影注册、`goal/changed` 的两处纠正）、`artifacts.js`（产物提取、当前状态清单、原子 sidecar、有界读取、Host 通过门）、`logic.js`（纯函数：目标编解析、判决写读含 `anchorHits` / `artifactRefs`、`quoteAnchor`、`PARK` 停机标记、`unparkObjective`、引用路径核验、JSON 提取与修复、轮投影折叠）、`client.js`（浏览器：那一行、状态机、展开与键盘、配置页）、`locale/{zh,en}.json`、`tests/` 六套 + `tests/fixtures/`、`tools/replay.mjs`、`CHANGELOG.md`。
-- 诊断：`~/.dsh/goal-iteration-diag.jsonl`，记录 `skip / verify-start / verify-route / route-broken / verify-retry（含 why/finish/provider/model）/ verdict（含 anchorHits）/ cited-path-missing / artifact-scan / artifact-tool-call / artifact-tool-denied / artifact-tool-cap / closure / closure-reject / closure-failed / closure-parked / gate-parked（含 failureClass/repairable/问题码）/ verify-failed / parked / budget-synced / resume-normalized`，每行带 `session`，超过 5 MB 轮转。
+- 版本 **2.29.0**，190 条测试全绿。2.29.0 把锚点从「create objective 里的第一段」升级为 create 前的人类消息快照：连续「继续 / 按这个」会回溯成「上一条目标 + 当前续写」，`create_goal.objective` 里执行模型的摘要退为 `【目标说明】`；验证器第一次审计先独立生成 `GoalContract`（只读锚点 + 目标说明，不读本轮证据），判决阶段必须按合同逐条给 `criteria`，`passed:true` 必须所有 critical 要求 met、账本为空、无 blocking 歧义，`nextFocus` 必须绑定一条 unmet critical 要求；发现合同漏项只能报 `contractGap`，Host 作废本轮判决并重生成一次，不允许边判边扩权；blocking 歧义直接停车问人。合同与锚点快照分别落在 `~/.dsh/goal-iteration-contracts/`、`~/.dsh/goal-iteration-anchors/`，投影字段结构不变。2.28.9 修 Host 包加载与前端非目标守卫：host require 依次从 CLI 入口、Electron `resourcesPath`、`execPath` 旁安装目录、cwd、插件自身解析，headless 不再要求 `DSH_INSTALL_DIR`；`goal` 投影缺失或 `phase` 非法、goalId 为空/不匹配时直接不画，非目标会话不会出现「已迭代 / 无需迭代」。2.28.8 修 `create_goal` 单轮没有目标行：投影在目标创建时标记 `initial`，`turn/start` 已有目标则清掉，`turn/end` 仅在初始 turn 尚未开 goal round 时登记 `round: 0`；`/目标` 先 create 再开 turn，不会误加 round 0。前端只在当前 turn 没有 goal round、`phase=complete`、`roundsStarted=0` 且没有任何 goal round 时使用 round 0，单轮 `create_goal` 因此显示「目标无需迭代」；`resolveRow` 按有无 round 0 区分 `roundsStarted ≥ 1 / ≥ 2`，两轮 `create_goal` 不会被误判成「无需迭代」。真实 DSH 单轮与两轮回归见 `CHANGELOG.md`。
+- 文件：`index.js`（Host：锚点快照、合同生成与门禁、验证器调用、产物工具循环、判决、续轮、guard、按 agent 的提示段、投影注册、`goal/changed` 的两处纠正）、`artifacts.js`（产物提取、当前状态清单、原子 sidecar、有界读取、Host 通过门）、`logic.js`（纯函数：objective 六段解析/合成、锚点捕获与 hash、合同 schema/quote/门禁、判决写读含 `anchorHits` / `artifactRefs`、`quoteAnchor`、`PARK` 停机标记、`unparkObjective`、引用路径核验、JSON 提取与修复、轮投影折叠）、`client.js`（浏览器：那一行、状态机、展开与键盘、配置页）、`locale/{zh,en}.json`、`tests/` 六套 + `tests/fixtures/`、`tools/replay.mjs`、`CHANGELOG.md`。
+- 诊断：`~/.dsh/goal-iteration-diag.jsonl`，记录 `skip / verify-start / verify-route / route-broken / verify-retry（含 why/finish/provider/model）/ verdict（含 anchorHits）/ cited-path-missing / artifact-scan / artifact-tool-call / artifact-tool-denied / artifact-tool-cap / closure / closure-reject / closure-failed / closure-parked / gate-parked（含 failureClass/repairable/问题码）/ anchor-write-failed / anchor-fallback / anchor-objective-normalized / contract-created / contract-loaded / contract-invalid / contract-write-failed / contract-parked / verify-failed / parked / budget-synced / resume-normalized`，每行带 `session`，超过 5 MB 轮转。锚点快照在 `~/.dsh/goal-iteration-anchors/<goalId>.json`，合同在 `~/.dsh/goal-iteration-contracts/<goalId>.json`，都是原子写。
 
 ---
 

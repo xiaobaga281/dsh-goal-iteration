@@ -5,9 +5,12 @@
  * @module dsh-goal-iteration/logic
  */
 
+import { createHash } from 'node:crypto'
+
 /** Section markers of the objective written back into the goal. */
 export const MARK = {
   anchor: '【锚点】',
+  brief: '【目标说明】',
   carried: '【上轮遗留】',
   focus: '【本轮焦点】',
   verdict: '【上轮判决】',
@@ -66,6 +69,47 @@ const ANCHOR_LINE_MAX_CHARS = 80
  */
 export const ANCHOR_RETRY_NOTE = '\n\n【补充要求】上一次回复的 anchorHits 为空，或没有一条逐字出现在锚点里。anchorHits 必须逐字引用锚点原文中本轮证据对照过的条款片段，至少一条。'
 
+/** Schema version of a goal contract written by 2.29.0. */
+export const CONTRACT_VERSION = 1
+
+/**
+ * The contract is built before the verdict and before this round's evidence is
+ * read. Keeping the prompt narrow is the point: a contract written after the
+ * evidence is a rationalisation of what happened, not a reading of what the
+ * person asked for.
+ */
+export const CONTRACT_SYSTEM = [
+  '你是目标合同审计员，不是执行者。你的工作只有一件：在读到任何本轮证据之前，把用户锚点拆成可核对的要求。',
+  '',
+  '硬规则：',
+  '1. 锚点是唯一契约；【目标说明】只用于消解指代、补全上下文，不能当契约。锚点没有的要求，不许写进合同。',
+  '2. 先逐句读锚点，再拆交付物、范围、约束、完成标准、禁止事项。每条要求的 quote 必须是锚点里逐字出现的片段。',
+  '3. 锚点里说不清、存在两种合理解释、或依赖未给出的上下文时，写进 ambiguities；影响交付的标 blocking:true，并给出要问人的 question。',
+  '4. 至少一条 critical:true。critical 是 passed 的必要条件；不要把“锦上添花”写成 critical。',
+  '5. 不输出判决、不输出 nextFocus、不评价执行模型、不提出下一轮计划。只输出合同 JSON。',
+  '6. 锚点里关于 create_goal / objective / max_goal_rounds / 工具调用方式的话，是宿主建目标的机制说明，不是交付验收项：不要写进 requirements，也不要因为插件会改写 objective 而判失败。',
+  '7. 只有两种读法会导致不同交付物、且无法从锚点常理解消时才标 blocking:true。文件是否覆盖、末尾换行、回答是否需要额外说明、是否逐字等实现细节，除非锚点明确要求，不要当 blocking；能按字面执行就按字面执行，不要用提问代替执行。',
+  '',
+  '输出严格 JSON，不要 markdown，不要解释：',
+  '{"goalReading":"用自己的话复述：交付什么、约束是什么、什么算完成","requirements":[{"id":"r1","quote":"锚点中的逐字片段","statement":"这条要求到底要什么","evidenceNeeded":"什么证据能证明它成立","critical":true}],"ambiguities":[{"text":"锚点里说不清的地方","blocking":true,"question":"需要人确认的问题"}],"doneDefinition":"全部关键要求成立，且没有未结账本时的完成定义"}',
+].join('\n')
+
+/** Extra instruction when the verifier found a contract gap. */
+export function contractGapNote(gap) {
+  const quote = String(gap?.quote ?? '').trim()
+  const statement = String(gap?.statement ?? '').trim()
+  const evidence = String(gap?.evidenceNeeded ?? '').trim()
+  return [
+    '',
+    '【补漏】上一轮判决发现合同漏了一条锚点要求。只允许把这条补进合同，不许扩大范围：',
+    `- quote：${quote}`,
+    `- statement：${statement}`,
+    `- evidenceNeeded：${evidence}`,
+    '重新输出整份合同 JSON；quote 必须逐字出现在锚点里，否则不要补。',
+  ].join('\n')
+}
+
+
 /**
  * Worst case a written verdict may occupy in the objective: the plan allows
  * 200 characters, and the reason — not the ledger — is what gets shortened.
@@ -76,8 +120,16 @@ const VERDICT_MAX_CHARS = 200
 export const DEFAULT_VERIFIER_SYSTEM = [
   '你是目标自迭代的验证员。你不执行任务，不相信任何自我宣称，只依据证据判定，并维护一份「遗留账本」。',
   '',
-  '你会收到八样东西：锚点（用户最初的目标，逐字不可改写）、上轮遗留（上一轮结束时仍未完成的事）、',
+  '你会收到十样东西：锚点（用户最初的目标，逐字不可改写）、目标说明（执行模型的解释，不是契约）、目标合同、上轮遗留、',
   '本轮焦点、验收判据、TODO 清单、产物现状、本轮运行过的检查、以及本轮真实证据。',
+  '',
+  '第零步，先读目标合同。合同是第一次审计时独立建立的，本轮只按它验收：',
+  'criteria 必须覆盖合同里每一条 critical 要求，id 必须来自合同；不得出现合同外的 criterion id。',
+  'passed:true 仅当所有 critical 要求都 met、账本为空、合同没有 blocking 歧义。',
+  '要给 nextFocus 时，nextFocus.criterionId 必须指向合同里一条 unmet 的 critical 要求；指向别处就停下，不要瞎指挥。',
+  '如果你发现合同漏了锚点里的一条要求，只输出 {"contractGap":{"quote":"逐字锚点片段","statement":"漏了什么","evidenceNeeded":"需要什么证据"}}，',
+  '不要同时输出 passed、nextFocus 或 criteria；Host 会核对 quote 后重生成合同，本轮判决作废。',
+  '锚点里关于 create_goal / objective / max_goal_rounds / 工具调用方式的话，是宿主建目标的机制说明，不是合同漏项；不要为它报 contractGap。',
   '',
   '按顺序做五件事：',
   '',
@@ -120,8 +172,8 @@ export const DEFAULT_VERIFIER_SYSTEM = [
   '不得删掉尚未成立的条目，也不得换成一套无关的标准。',
   '',
   '只输出严格 JSON，不要 markdown，不要解释：',
-  '{"passed":true或false,"outcome":"MET或UNMET或UNKNOWN","reason":"判定理由，指到具体证据","anchorHits":["逐字引用的锚点片段"],"criteria":[{"id":"c1","statement":"验收条件","status":"met或unmet或unknown","critical":true}],"ledger":[{"text":"仍未完成的事","criterionId":"c1","blocking":true}],"left":["本轮结束后仍未完成的事"],"nextFocus":{"criterionId":"c1","instruction":"下一轮焦点，或空字符串"},"acceptance":["完整验收清单"],"missing":["仍未成立的锚点要求"],"artifactRefs":[{"id":"产物现状里的 id","hash":"该行记录的 hash"}]}',
-  'criteria 和 ledger 可选：有明确验收项时给出，Host 会用它把账本绑定到具体 criterion；没有就继续用 left / nextFocus 字符串。',
+  '{"passed":true或false,"outcome":"MET或UNMET或UNKNOWN","reason":"判定理由，指到具体证据","anchorHits":["逐字引用的锚点片段"],"criteria":[{"id":"r1","statement":"合同要求的复述","status":"met或unmet或unknown","critical":true}],"ledger":[{"text":"仍未完成的事","criterionId":"r1","blocking":true}],"left":["本轮结束后仍未完成的事"],"nextFocus":{"criterionId":"r1","instruction":"下一轮焦点，或空字符串"},"acceptance":["完整验收清单"],"missing":["仍未成立的锚点要求"],"artifactRefs":[{"id":"产物现状里的 id","hash":"该行记录的 hash"}],"contractGap":null}',
+  '合同存在时 criteria 不再是可选：必须覆盖每一条 critical 要求，id 来自合同。ledger 的 blocking 项也必须绑定合同 criterion；绑不上就停下，不要用 left 绕过。',
 ].join('\n')
 
 /** Fully resolved config. */
@@ -213,6 +265,125 @@ export function turnEndReason(events, turn) {
 /** Whether a turn-end reason means the round never finished cleanly. */
 export function isBrokenReason(reason) {
   return reason === 'aborted' || reason === 'max-tokens' || reason === 'error'
+}
+
+/**
+ * A short user message that only points at the previous turn: “继续”, “按这个”,
+ * “就这个”. It is not a goal on its own, so the anchor capture walks back one
+ * real goal message instead of saving an empty shell as the contract.
+ */
+export function isContinuation(text) {
+  const value = String(text ?? '').trim()
+  if (value === '' || value.length > 16) return false
+  const plain = value.replace(/[\s。！!…，,、；;：:]+$/g, '')
+  return /^(继续|开始|执行|按这个|就这个|照做|可以|好|行|ok|go|continue|往下|干吧|弄吧|接下来|来吧|接着来|照这个来)$/i.test(plain)
+    || /^(就)?(按|照|用)?(这个|那个|上面|刚才|前面)(做|来|弄|继续|搞)?$/i.test(plain)
+}
+
+/** Human user messages only: goal rounds, verifier prompts and subagents are not the person. */
+function isHumanUserMessage(event) {
+  if (event?.type !== 'user/message') return false
+  const source = event.data?.source
+  const kind = source?.kind
+  if (kind !== undefined && kind !== 'user' && kind !== 'human') return false
+  if (event.data?.role !== undefined && event.data.role !== 'user') return false
+  return true
+}
+
+/** All visible text of one message, preserving block order. */
+function userMessageText(event) {
+  const data = event?.data
+  const raw = typeof data?.text === 'string'
+    ? data.text
+    : (blocksText(data?.message?.content) || blocksText(data?.content))
+  // The headless CLI prepends its own command word to the prompt it feeds the
+  // agent. It is a launcher artifact, not something the person typed, and it
+  // must never become part of the anchor.
+  return raw.trim().replace(/^headless\b[\s:：-]*/i, '').trim()
+}
+
+/**
+ * The user's words that created one goal, oldest first.
+ *
+ * The nearest human message is the normal source. When it is only a
+ * continuation, the previous message that can stand on its own is prepended:
+ * “继续” must not become the whole anchor. The returned object is the input to
+ * `makeAnchorSnapshot`; it is deliberately pure so the capture rules are
+ * testable without a Host or a filesystem.
+ */
+export function findCreationAnchorMessages(events, goalId, turn) {
+  let create
+  for (const event of events ?? []) {
+    if (event?.type !== 'goal/change') continue
+    if (event.data?.kind !== 'goal/change' || event.data.operation !== 'create') continue
+    if (String(event.data?.goal?.id ?? '') !== String(goalId ?? '')) continue
+    create = event
+    break
+  }
+  if (create === undefined) {
+    return { segments: [], text: '', source: 'goal-objective', contextIncomplete: true, hash: anchorHash([]) }
+  }
+  const createTurn = Number.isFinite(Number(turn)) ? Number(turn) : findTurnOf(events, create.seq)
+  const humans = []
+  for (const event of events) {
+    if (event.seq >= create.seq) break
+    if (!isHumanUserMessage(event)) continue
+    const text = userMessageText(event)
+    if (text === '') continue
+    humans.push({
+      turn: Number.isFinite(Number(event.data?.turn)) ? Number(event.data.turn) : findTurnOf(events, event.seq),
+      seq: event.seq,
+      text,
+    })
+  }
+  if (humans.length === 0) {
+    return { segments: [], text: '', source: 'goal-objective', contextIncomplete: true, hash: anchorHash([]) }
+  }
+  const current = humans[humans.length - 1]
+  let segments = [current]
+  let source = 'user-message'
+  let contextIncomplete = false
+  if (isContinuation(current.text)) {
+    const prior = humans.slice(0, -1).reverse().find(item => !isContinuation(item.text))
+    if (prior !== undefined) {
+      segments = [prior, current]
+      source = 'user-message-thread'
+    } else {
+      contextIncomplete = true
+    }
+  }
+  // The segment's turn is the durable turn, not the create turn: a goal may be
+  // created in a later turn than the message that stated it.
+  segments = segments.map(item => ({ ...item, turn: Number.isFinite(item.turn) ? item.turn : createTurn }))
+  const text = segments.map(item => item.text).join('\n\n')
+  return { segments, text, source, contextIncomplete, hash: anchorHash(segments) }
+}
+
+/** Stable hash over the exact anchor segments, ignoring only edge whitespace. */
+export function anchorHash(segments) {
+  const body = (Array.isArray(segments) ? segments : [])
+    .map(item => String(item?.text ?? '').replace(/\r\n/g, '\n').trim())
+    .filter(Boolean)
+    .join('\n\n')
+  return `sha256:${createHash('sha256').update(body).digest('hex')}`
+}
+
+/** Build the durable snapshot that pins one goal to the user's words. */
+export function makeAnchorSnapshot({ goalId, capture, objective, now }) {
+  const segments = Array.isArray(capture?.segments) ? capture.segments : []
+  return {
+    version: 1,
+    goalId: String(goalId ?? ''),
+    anchorHash: capture?.hash ?? anchorHash(segments),
+    text: String(capture?.text ?? ''),
+    segments,
+    source: capture?.source === 'user-message-thread' || capture?.source === 'goal-objective'
+      ? capture.source
+      : 'user-message',
+    contextIncomplete: capture?.contextIncomplete === true,
+    objective: String(objective ?? ''),
+    capturedAt: now ?? new Date().toISOString(),
+  }
 }
 
 /**
@@ -411,7 +582,7 @@ export function parseObjective(text) {
   }
   found.sort((a, b) => a.at - b.at)
   if (found.length === 0 || found[0].key !== 'anchor') {
-    return { anchor: raw.trim(), carried: [], focus: '', acceptance: [], verdict: undefined }
+    return { anchor: raw.trim(), brief: '', carried: [], focus: '', acceptance: [], verdict: undefined }
   }
   const section = new Map()
   found.forEach((item, index) => {
@@ -425,6 +596,7 @@ export function parseObjective(text) {
     .filter(line => line !== '')
   return {
     anchor: section.get('anchor') ?? '',
+    brief: section.get('brief') ?? '',
     carried: list('carried'),
     focus: section.get('focus') ?? '',
     acceptance: list('accept'),
@@ -466,10 +638,11 @@ export function parkedObjective(text) {
  * the verdict are written whole too, and the ledger is the section that yields
  * (overflow entries collapse into one trailing line that still counts them).
  */
-export function composeObjective({ anchor, carried, focus, acceptance, notice, verdict }, maxChars) {
+export function composeObjective({ anchor, brief, carried, focus, acceptance, notice, verdict }, maxChars) {
   const list = (acceptance ?? []).filter(item => typeof item === 'string' && item.trim() !== '')
   const left = (carried ?? []).filter(item => typeof item === 'string' && item.trim() !== '')
   const anchorText = String(anchor ?? '').trim()
+  const briefText = String(brief ?? '').trim()
   const focusText = String(focus ?? '').trim() || '（未指定，按锚点推进）'
   // One line above the focus: budget pressure, or a stall the person has to
   // break. The host re-reads the whole objective every round, so this is how
@@ -479,6 +652,7 @@ export function composeObjective({ anchor, carried, focus, acceptance, notice, v
 
   const numbered = (items) => items.map((item, index) => `${index + 1}. ${item.trim()}`)
   const acceptBlock = list.length > 0 ? ['', MARK.accept, ...numbered(list)] : []
+  const briefBlock = briefText === '' ? [] : ['', MARK.brief, briefText]
   const focusBlock = ['', MARK.focus, ...(noticeText !== '' ? [noticeText] : []), focusText]
   // What the last audit said, kept where both the executor and the row can
   // read it. The ledger and the focus are already above; this is the reason.
@@ -490,7 +664,7 @@ export function composeObjective({ anchor, carried, focus, acceptance, notice, v
   // text when the whole document is sliced.
   const anchorBlock = [MARK.anchor, anchorText]
   const anchorBlockLength = anchorBlock.join('\n').length
-  const fixed = [...anchorBlock, ...focusBlock, ...verdictBlock, ...acceptBlock].join('\n')
+  const fixed = [...anchorBlock, ...briefBlock, ...focusBlock, ...verdictBlock, ...acceptBlock].join('\n')
   // A ledger section costs its marker line, and room is held back for a
   // summary line in case not every entry fits — the summary is what keeps the
   // count honest, so it is paid for before any entry is.
@@ -515,7 +689,7 @@ export function composeObjective({ anchor, carried, focus, acceptance, notice, v
     kept.push(named.length + used <= ledgerRoom + reserve ? named : shortTail(overflow.length))
   }
 
-  const lines = [...anchorBlock]
+  const lines = [...anchorBlock, ...briefBlock]
   if (kept.length > 0) lines.push('', MARK.carried, ...kept)
   lines.push(...focusBlock, ...verdictBlock, ...acceptBlock)
   const text = lines.join('\n').trim()
@@ -557,6 +731,7 @@ export function unparkObjective(text, maxChars) {
     kind: parked.kind,
     text: composeObjective({
       anchor: parsed.anchor,
+      brief: parsed.brief,
       carried: parsed.carried,
       focus: parked.focus !== '' ? parked.focus : ledgerFocus,
       acceptance: parsed.acceptance,
@@ -566,7 +741,7 @@ export function unparkObjective(text, maxChars) {
 
 /**
  * The literal anchor for one goal id: the objective of its first durable
- * `create`. A three-part objective stores the anchor verbatim inside, so
+ * `create`. A multi-part objective stores the anchor verbatim inside, so
  * repeated edits can never drift from what the user actually asked for.
  */
 export function findAnchor(events, goalId) {
@@ -780,9 +955,9 @@ export function normalizeVerdict(raw) {
     && typeof nextFocusRaw.criterionId === 'string'
     ? nextFocusRaw.criterionId.trim()
     : ''
-  // 2.28: a verdict may carry an explicit contract. It is optional so old
-  // verifier prompts and old goals keep working; when present, it gives the
-  // Host a stable criterion id to bind the ledger and the next focus to.
+  // 2.29: the contract stage is mandatory for a goal that has a contract;
+  // criteria is still parsed from optional fields so an older goal without a
+  // contract can be replayed.
   const criteria = Array.isArray(v.criteria)
     ? v.criteria.filter(item => item !== null && typeof item === 'object')
       .map((item, index) => ({
@@ -790,7 +965,7 @@ export function normalizeVerdict(raw) {
         statement: typeof item.statement === 'string' ? item.statement.trim() : '',
         status: item.status === 'met' || item.status === 'unmet' || item.status === 'unknown' ? item.status : 'unknown',
         critical: item.critical !== false,
-      })).slice(0, 12)
+      })).slice(0, 24)
     : []
   const ledgerItems = Array.isArray(v.ledger)
     ? v.ledger.filter(item => item !== null && typeof item === 'object' && typeof item.text === 'string' && item.text.trim() !== '')
@@ -833,6 +1008,221 @@ export function normalizeVerdict(raw) {
           ...(typeof item.hash === 'string' && item.hash.trim() !== '' ? { hash: item.hash.trim() } : {}),
         })).slice(0, 24)
       : [],
+    contractGap: normalizeContractGap(v.contractGap),
+    contractGapSpecified: Object.hasOwn(v, 'contractGap'),
+  }
+}
+
+/**
+ * Normalize the contract JSON. This is a shape pass, not a judgement: validation
+ * is separate so a malformed contract can be shown to the model without being
+ * mistaken for a valid one.
+ */
+export function normalizeContract(raw) {
+  const value = raw && typeof raw === 'object' ? raw : {}
+  const requirements = Array.isArray(value.requirements)
+    ? value.requirements
+      .filter(item => item !== null && typeof item === 'object')
+      .map((item, index) => ({
+        id: typeof item.id === 'string' && item.id.trim() !== '' ? item.id.trim() : `r${index + 1}`,
+        quote: typeof item.quote === 'string' ? item.quote.trim() : '',
+        statement: typeof item.statement === 'string' ? item.statement.trim() : '',
+        evidenceNeeded: typeof item.evidenceNeeded === 'string' ? item.evidenceNeeded.trim() : '',
+        critical: item.critical !== false,
+      })).slice(0, 24)
+    : []
+  const ambiguities = Array.isArray(value.ambiguities)
+    ? value.ambiguities
+      .filter(item => item !== null && typeof item === 'object')
+      .map(item => ({
+        text: typeof item.text === 'string' ? item.text.trim() : '',
+        blocking: item.blocking === true,
+        question: typeof item.question === 'string' ? item.question.trim() : '',
+      })).slice(0, 12)
+    : []
+  return {
+    version: Number.isSafeInteger(value.version) ? value.version : CONTRACT_VERSION,
+    revision: Number.isSafeInteger(value.revision) && value.revision > 0 ? value.revision : 1,
+    goalId: typeof value.goalId === 'string' ? value.goalId.trim() : '',
+    anchorHash: typeof value.anchorHash === 'string' ? value.anchorHash.trim() : '',
+    goalReading: typeof value.goalReading === 'string' ? value.goalReading.trim() : '',
+    requirements,
+    ambiguities,
+    doneDefinition: typeof value.doneDefinition === 'string' ? value.doneDefinition.trim() : '',
+    history: Array.isArray(value.history) ? value.history.slice(-3) : [],
+  }
+}
+
+/**
+ * Check a contract against the anchor and the 2.29.0 schema. A contract with a
+ * bad quote is not repaired here: the model is asked again, because a quote
+ * that is not verbatim means the contract is not anchored to the user's words.
+ */
+export function validateContract(contract, anchor) {
+  const problems = []
+  const add = (code, message) => problems.push({ code, message })
+  if (contract === null || typeof contract !== 'object') {
+    return { valid: false, problems: [{ code: 'CONTRACT_NOT_OBJECT', message: '合同不是对象' }] }
+  }
+  if (contract.version !== CONTRACT_VERSION) add('CONTRACT_VERSION', `合同版本必须是 ${CONTRACT_VERSION}`)
+  if (!Number.isSafeInteger(contract.revision) || contract.revision < 1) add('CONTRACT_REVISION', 'revision 必须是正整数')
+  if (String(contract.goalReading ?? '').trim() === '') add('CONTRACT_READING', 'goalReading 不能为空')
+  if (String(contract.doneDefinition ?? '').trim() === '') add('CONTRACT_DONE', 'doneDefinition 不能为空')
+  const requirements = Array.isArray(contract.requirements) ? contract.requirements : []
+  if (requirements.length === 0) add('CONTRACT_REQUIREMENTS', 'requirements 至少要有 1 条')
+  if (requirements.length > 24) add('CONTRACT_REQUIREMENTS_CAP', 'requirements 不能超过 24 条')
+  const ids = new Set()
+  let critical = 0
+  for (const item of requirements) {
+    if (typeof item?.id !== 'string' || item.id.trim() === '') add('CONTRACT_ID', '每条要求都必须有 id')
+    else if (ids.has(item.id.trim())) add('CONTRACT_ID_DUP', `要求 id 重复：${item.id.trim()}`)
+    else ids.add(item.id.trim())
+    if (typeof item?.quote !== 'string' || item.quote.trim() === '') add('CONTRACT_QUOTE', `要求 ${item?.id ?? '?'} 缺少 quote`)
+    else if (quoteAnchor([item.quote], anchor).length === 0) add('CONTRACT_QUOTE_MISS', `要求 ${item.id} 的 quote 不在锚点里`)
+    if (typeof item?.statement !== 'string' || item.statement.trim() === '') add('CONTRACT_STATEMENT', `要求 ${item?.id ?? '?'} 缺少 statement`)
+    if (typeof item?.evidenceNeeded !== 'string' || item.evidenceNeeded.trim() === '') add('CONTRACT_EVIDENCE', `要求 ${item?.id ?? '?'} 缺少 evidenceNeeded`)
+    if (item?.critical === true) critical += 1
+  }
+  if (requirements.length > 0 && critical === 0) add('CONTRACT_CRITICAL', '至少要有 1 条 critical:true 的要求')
+  const ambiguities = Array.isArray(contract.ambiguities) ? contract.ambiguities : []
+  for (const item of ambiguities) {
+    if (typeof item?.text !== 'string' || item.text.trim() === '') add('CONTRACT_AMBIGUITY', '歧义条目缺少 text')
+    if (item?.blocking === true && (typeof item.question !== 'string' || item.question.trim() === '')) {
+      add('CONTRACT_AMBIGUITY_QUESTION', 'blocking 歧义必须给出 question')
+    }
+  }
+  return { valid: problems.length === 0, problems }
+}
+
+/** Build the model input for the contract stage. No evidence is passed here. */
+export function buildContractInput({ anchor, brief, gap }) {
+  return [
+    '锚点（用户最初的目标，逐字不可改写）：',
+    String(anchor ?? ''),
+    '',
+    '目标说明（执行模型创建目标时的解释，只用于理解指代，不作为契约）：',
+    String(brief ?? '').trim() || '（没有目标说明）',
+    ...(gap === undefined || gap === null ? [] : [contractGapNote(gap)]),
+    '',
+    '请只输出合同 JSON。',
+  ].join('\n')
+}
+
+/** Normalize the verifier's optional contract-gap report. */
+export function normalizeContractGap(raw) {
+  if (raw === null || raw === undefined) return null
+  if (typeof raw !== 'object') return null
+  return {
+    quote: typeof raw.quote === 'string' ? raw.quote.trim() : '',
+    statement: typeof raw.statement === 'string' ? raw.statement.trim() : '',
+    evidenceNeeded: typeof raw.evidenceNeeded === 'string' ? raw.evidenceNeeded.trim() : '',
+  }
+}
+
+/** A gap is only usable when its quote is really in the anchor. */
+export function validateContractGap(gap, anchor) {
+  const problems = []
+  if (gap === null || typeof gap !== 'object') {
+    return { valid: false, problems: [{ code: 'GAP_NOT_OBJECT', message: 'contractGap 不是对象' }] }
+  }
+  if (String(gap.quote ?? '').trim() === '' || quoteAnchor([gap.quote], anchor).length === 0) {
+    problems.push({ code: 'GAP_QUOTE_MISS', message: 'contractGap.quote 不在锚点里' })
+  }
+  if (String(gap.statement ?? '').trim() === '') {
+    problems.push({ code: 'GAP_STATEMENT', message: 'contractGap.statement 不能为空' })
+  }
+  if (String(gap.evidenceNeeded ?? '').trim() === '') {
+    problems.push({ code: 'GAP_EVIDENCE', message: 'contractGap.evidenceNeeded 不能为空' })
+  }
+  return { valid: problems.length === 0, problems }
+}
+
+/**
+ * Apply the contract to one verdict.
+ *
+ * Structural violations are `invalid`: the verdict is not safe to apply and the
+ * caller should re-ask or park. A simple overclaim is downgraded to a fail, so a
+ * verifier that forgot one criterion does not throw away a whole round.
+ */
+export function gateContractVerdict(verdict, contract) {
+  const problems = []
+  const add = (code, message) => problems.push({ code, message })
+  if (contract === null || typeof contract !== 'object' || !Array.isArray(contract.requirements)) {
+    return { ok: false, invalid: true, problems: [{ code: 'CONTRACT_MISSING', message: '合同缺失，不能判决' }], verdict }
+  }
+  const requirements = new Map(contract.requirements.map(item => [item.id, item]))
+  const critical = new Set(contract.requirements.filter(item => item.critical === true).map(item => item.id))
+  const criteria = Array.isArray(verdict?.criteria) ? verdict.criteria : []
+  const byId = new Map()
+  for (const item of criteria) {
+    if (byId.has(item.id)) add('CRITERION_DUP', `criterion id 重复：${item.id}`)
+    byId.set(item.id, item)
+    if (!requirements.has(item.id)) add('CRITERION_UNKNOWN', `criterion ${item.id} 不在合同里`)
+  }
+  const openLeft = verdict?.leftSpecified === true && Array.isArray(verdict.left) ? verdict.left : []
+  const openLedger = (Array.isArray(verdict?.ledgerItems) ? verdict.ledgerItems : [])
+    .filter(item => item.blocking !== false
+      && !(String(item.criterionId ?? '').trim() !== '' && byId.get(item.criterionId)?.status === 'met'))
+  const hasOpenWork = openLeft.length > 0 || openLedger.length > 0
+  const requireCriteria = criteria.length > 0
+    || (verdict?.passed === true && !hasOpenWork)
+    || String(verdict?.nextFocus ?? '').trim() !== ''
+  if (requireCriteria) {
+    for (const id of critical) {
+      if (!byId.has(id)) add('CRITERION_MISSING', `关键要求 ${id} 没有出现在 criteria 里`)
+    }
+  }
+  const blockingAmbiguity = (Array.isArray(contract.ambiguities) ? contract.ambiguities : [])
+    .some(item => item.blocking === true)
+  if (blockingAmbiguity) add('CONTRACT_AMBIGUOUS', '合同仍有 blocking 歧义，不能判决')
+  const adjusted = { ...verdict }
+  if (adjusted.passed === true) {
+    const unmet = criteria.filter(item => critical.has(item.id) && item.status !== 'met')
+    if (unmet.length > 0) {
+      adjusted.passed = false
+      adjusted.outcome = 'UNMET'
+      adjusted.reason = `${adjusted.reason}${adjusted.reason === '' ? '' : ' '}（合同关键要求未满足：${unmet.map(item => item.id).join('、')}，不允许通过）`.trim()
+    }
+    if (openLedger.length > 0 || openLeft.length > 0) {
+      adjusted.passed = false
+      adjusted.outcome = 'UNMET'
+      adjusted.reason = `${adjusted.reason}${adjusted.reason === '' ? '' : ' '}（账本仍有未结项，不允许通过）`.trim()
+    }
+  }
+  const unmetCritical = criteria.filter(item => critical.has(item.id) && item.status !== 'met')
+  if (adjusted.passed !== true && String(adjusted.nextFocus ?? '').trim() !== '') {
+    const provided = String(adjusted.nextFocusCriterion ?? '').trim()
+    // Legacy verdicts wrote a string focus with no id. When the contract has
+    // exactly one unmet critical requirement, that requirement is the only
+    // honest binding; with several, guessing one would be worse than stopping.
+    const id = provided !== '' ? provided : (unmetCritical.length === 1 ? unmetCritical[0].id : '')
+    const criterion = byId.get(id)
+    const badFocus = id === ''
+      || !requirements.has(id)
+      || criterion === undefined
+      || criterion.status === 'met'
+      || !critical.has(id)
+    if (badFocus) {
+      adjusted.nextFocus = ''
+      adjusted.auditFocus = ''
+      adjusted.reason = `${adjusted.reason}${adjusted.reason === '' ? '' : ' '}（下一轮焦点未绑定合同关键要求，已停下）`.trim()
+    } else {
+      adjusted.nextFocusCriterion = id
+    }
+  }
+  for (const item of Array.isArray(adjusted.ledgerItems) ? adjusted.ledgerItems : []) {
+    if (item.blocking === false) continue
+    if (String(item.criterionId ?? '').trim() === '') {
+      add('LEDGER_UNBOUND', `账本项「${item.text}」没有绑定 criterion`)
+    } else if (!requirements.has(item.criterionId)) {
+      add('LEDGER_UNKNOWN', `账本项「${item.text}」绑定了合同外的 ${item.criterionId}`)
+    }
+  }
+  return {
+    ok: problems.length === 0,
+    invalid: problems.length > 0,
+    problems,
+    verdict: adjusted,
   }
 }
 
@@ -883,7 +1273,7 @@ export function verifyCitedPaths(reason, exists) {
 }
 
 /** Build the verifier's user input. */
-export function buildVerifierInput({ anchor, carried, selfReport, focus, acceptance, todos, removed, history, round, maxRounds, evidence, artifacts, checks }) {
+export function buildVerifierInput({ anchor, brief, contract, carried, selfReport, focus, acceptance, todos, removed, history, round, maxRounds, evidence, artifacts, checks }) {
   const lists = (value) => Array.isArray(value) ? value : []
   const todoLines = lists(todos).length > 0
     ? lists(todos).map(item => `- [${item.status}] ${item.content}`).join('\n')
@@ -939,10 +1329,27 @@ export function buildVerifierInput({ anchor, carried, selfReport, focus, accepta
       return `${index + 1}. [${code}] ${String(item?.command ?? '').slice(0, 300)}${item?.outputHash ? ` (output ${item.outputHash})` : ''}`
     }).join('\n')
     : ''
+  const contractLines = contract !== null && contract !== undefined && typeof contract === 'object'
+    ? [
+      '目标合同（第一次审计时独立建立；只按这份合同验收，不得自行增删关键要求）：',
+      `- goalReading：${String(contract.goalReading ?? '')}`,
+      ...(Array.isArray(contract.requirements) ? contract.requirements.map(item => (
+        `- ${item.id}${item.critical === true ? ' [critical]' : ''} quote=「${item.quote}」 statement=${item.statement} evidenceNeeded=${item.evidenceNeeded}`
+      )) : []),
+      ...(Array.isArray(contract.ambiguities) && contract.ambiguities.length > 0
+        ? [`- 待确认歧义：${contract.ambiguities.map(item => `${item.blocking === true ? '[blocking] ' : ''}${item.text}${item.question ? ` → ${item.question}` : ''}`).join('；')}`]
+        : []),
+      '',
+    ]
+    : []
   return [
     '锚点（用户最初的目标，逐字不可改写）：',
     String(anchor ?? ''),
     '',
+    '目标说明（执行模型创建目标时的解释，仅供理解指代，不作为最终契约；与锚点冲突时以锚点为准）：',
+    String(brief ?? '').trim() || '（没有目标说明）',
+    '',
+    ...contractLines,
     '上轮遗留（上一轮结束时仍未完成的事，必须逐条结算，不许凭空销账）：',
     carriedLines,
     '',
@@ -1042,7 +1449,7 @@ export function findSessionRoute(events) {
 
 /** State before anything happened (also the fold's identity element). */
 export function emptyRounds() {
-  return { goalId: '', objective: '', roundsStarted: 0, turn: 0, rounds: [] }
+  return { goalId: '', objective: '', roundsStarted: 0, turn: 0, rounds: [], initial: false }
 }
 
 /** One round record, or `undefined` when the state does not carry that turn. */
@@ -1106,7 +1513,11 @@ export function foldRounds(state, event) {
     if (state.goalId === '') return state
     const turn = Number(data.turn)
     if (!Number.isFinite(turn) || turn === state.turn) return state
-    return { ...state, turn }
+    // A goal created before this turn (the `/goal` command) gets its first
+    // goal-sourced message inside this turn, so it needs no synthetic round 0.
+    // A goal created inside a turn (the `create_goal` tool) has already passed
+    // its `turn/start`; the next one belongs to the following round.
+    return { ...state, turn, ...(state.initial === true ? { initial: false } : {}) }
   }
 
   if (event.type === 'goal/change') {
@@ -1126,10 +1537,18 @@ export function foldRounds(state, event) {
     if (goalId !== state.goalId) {
       // A different goal starts its own numbering: whatever the previous goal
       // had spent belongs to a goal that is no longer live.
-      next = { goalId, objective, roundsStarted: 0, turn: state.turn, rounds: [] }
+      next = {
+        goalId,
+        objective,
+        roundsStarted: 0,
+        turn: state.turn,
+        rounds: [],
+        initial: data.operation === 'create',
+      }
     } else if (objective !== state.objective || roundsStarted !== state.roundsStarted) {
       next = { ...state, objective, roundsStarted }
     }
+    if (data.operation === 'create') next = { ...next, initial: true }
     // An audit's write-back is the goal saying what it made of a round: the
     // objective it wrote (or the close it executed) belongs to the oldest round
     // that ended cleanly and has not been judged yet. A round the person
@@ -1180,11 +1599,35 @@ export function foldRounds(state, event) {
   if (event.type === 'turn/end') {
     const turn = Number(data.turn)
     const ended = String(data.reason?.kind ?? '')
+    let next = state
+    if (state.initial === true && ended !== '') {
+      // `create_goal` runs inside the first human turn; that turn is round 0,
+      // not a goal round. Keep it only as the one row a single-turn goal can
+      // speak through. A `/goal` command creates before the turn, so its first
+      // turn already carries a real goal round and must not grow a round 0.
+      const hasGoalRound = state.rounds.some((round) => Number(round?.round) >= 1)
+      const already = state.rounds.some((round) => Number(round?.round) === 0 && Number(round?.turn) === turn)
+      if (!hasGoalRound && !already && state.goalId !== '') {
+        return {
+          ...state,
+          initial: false,
+          rounds: [...state.rounds, {
+            goalId: state.goalId,
+            round: 0,
+            turn,
+            ended,
+            objective: state.objective,
+            verdict: undefined,
+          }],
+        }
+      }
+      next = { ...state, initial: false }
+    }
     // A turn that ended without a reason says nothing about how the round went.
-    if (ended === '') return state
-    const index = state.rounds.findIndex((round) => Number(round.turn) === turn && round.ended === '')
-    if (index < 0) return state
-    return { ...state, rounds: state.rounds.with(index, { ...state.rounds[index], ended }) }
+    if (ended === '') return next
+    const index = next.rounds.findIndex((round) => Number(round.turn) === turn && round.ended === '')
+    if (index < 0) return next
+    return { ...next, rounds: next.rounds.with(index, { ...next.rounds[index], ended }) }
   }
 
   return state
@@ -1274,6 +1717,7 @@ export const roundsStateSchema = {
     const objective = typeof value.objective === 'string' ? value.objective : ''
     const roundsStarted = Number.isSafeInteger(value.roundsStarted) ? value.roundsStarted : 0
     const turn = Number.isSafeInteger(value.turn) ? value.turn : 0
+    const initial = value.initial === true
     const rounds = []
     for (const round of Array.isArray(value.rounds) ? value.rounds : []) {
       if (round === null || typeof round !== 'object') continue
@@ -1296,7 +1740,7 @@ export const roundsStateSchema = {
           : undefined,
       })
     }
-    return { goalId, objective, roundsStarted, turn, rounds }
+    return { goalId, objective, roundsStarted, turn, rounds, initial }
   },
 }
 

@@ -132,6 +132,61 @@ test('a round is folded from the message that opens it, and closed by its turn',
   assert.equal(roundOfTurn(state, 7), undefined)
 })
 
+test('a create_goal turn that never iterates folds a round 0 for the human turn', () => {
+  const passed = composeObjective({
+    anchor: ANCHOR,
+    verdict: { kind: 'passed', anchorHits: [HIT], reason: '读回通过', route: 'p/b' },
+  }, 2000)
+  const state = foldAll([
+    goalChange('create', ANCHOR),
+    ended(1),
+  ])
+  assert.deepEqual(state.rounds.map((round) => [round.round, round.turn, round.ended]), [[0, 1, 'completed']])
+  assert.equal(state.initial, false)
+  assert.equal(newestRound(state), undefined)
+  assert.equal(roundOfTurn(state, 1).round, 0)
+
+  const done = foldRounds(state, goalChange('complete', passed))
+  const view = roundsView(done)
+  assert.deepEqual(view.rounds.map((round) => [round.round, round.turn, round.ended]), [[0, 1, 'completed']])
+  assert.equal(view.rounds[0].verdict.kind, 'passed')
+  assert.equal(view.rounds[0].landed, true)
+
+  const back = roundsStateSchema.parse(JSON.parse(JSON.stringify(done)))
+  assert.equal(back.initial, false)
+  assert.deepEqual(roundsView(back), view)
+})
+
+test('a /goal command keeps round 1 and never invents round 0', () => {
+  const state = foldAll([
+    goalChange('create', ANCHOR),
+    { seq: 2, type: 'turn/start', data: { turn: 1 } },
+    goalMessage(1, 1, 1, ANCHOR),
+    ended(1),
+  ])
+  assert.deepEqual(state.rounds.map((round) => [round.round, round.turn, round.ended]), [[1, 1, 'completed']])
+  assert.equal(state.initial, false)
+})
+
+test('a create_goal that iterates keeps round 0 without changing goal-round numbering', () => {
+  const B = composeObjective({ anchor: ANCHOR, focus: '下一步' }, 2000)
+  const C = composeObjective({ anchor: ANCHOR, carried: ['x'], focus: '收口' }, 2000)
+  let state = foldAll([goalChange('create', ANCHOR), ended(1)])
+  state = foldRounds(state, goalChange('edit', B))
+  assert.equal(state.rounds.find((round) => round.round === 0).verdict.kind, 'failed')
+  state = foldRounds(state, goalMessage(1, 1, 2, B))
+  state = foldRounds(state, ended(2))
+  state = foldRounds(state, goalChange('edit', C))
+  assert.equal(state.rounds.find((round) => round.round === 1).verdict.kind, 'failed')
+  state = foldRounds(state, goalMessage(2, 2, 3, C))
+  state = foldRounds(state, ended(3))
+  state = foldRounds(state, goalChange('complete', C))
+  const view = roundsView(state)
+  assert.deepEqual(view.rounds.map((round) => [round.round, round.turn]), [[0, 1], [1, 2], [2, 3]])
+  assert.equal(view.rounds[0].verdict.kind, 'failed')
+  assert.equal(view.rounds[2].verdict.kind, 'passed')
+})
+
 test('landed belongs to the round whose own audit rewrote the objective', () => {
   const next = composeObjective({ anchor: ANCHOR, focus: '接上剩下 9 个指标' }, 2000)
   const state = foldAll([
@@ -369,6 +424,35 @@ test('the sanitised transcript folds to the four rounds the screen showed', () =
 
 // ---- the two corrections to a goal the plugin does not own -----------------
 
+/** A contract answer for the separate first model call in 2.29.0. */
+function contractReply(input = '') {
+  const anchor = input.split('\n')[1]?.trim() || ANCHOR
+  return JSON.stringify({
+    version: 1,
+    goalReading: anchor,
+    doneDefinition: `按锚点完成：${anchor}`,
+    requirements: [{
+      id: 'c1',
+      quote: anchor,
+      statement: anchor,
+      evidenceNeeded: '可核对的产物、命令输出或本轮证据',
+      critical: true,
+    }],
+    ambiguities: [],
+  })
+}
+
+function withContractCriteria(text) {
+  if (typeof text !== 'string' || !text.trim().startsWith('{')) return text
+  let value
+  try { value = JSON.parse(text) } catch { return text }
+  if (value === null || typeof value !== 'object' || value.contractGap !== undefined) return text
+  if (!Array.isArray(value.criteria)) {
+    value.criteria = [{ id: 'c1', statement: '锚点要求已经核对', status: value.passed === true ? 'met' : 'unmet', critical: true }]
+  }
+  return JSON.stringify(value)
+}
+
 /** A fake Host: one agent, one goal, one verifier answer. */
 function harness({ goal = goalOf(), events = [], projection, reply, config = {} } = {}) {
   const calls = []
@@ -376,7 +460,16 @@ function harness({ goal = goalOf(), events = [], projection, reply, config = {} 
   const state = { goal, inputs: [] }
   const answerStream = async function* (request) {
     state.inputs.push(request?.messages?.[0]?.content?.[0]?.text ?? '')
-    yield { type: 'text-delta', text: reply ?? `{"passed":true,"reason":"ok","anchorHits":["${HIT}"],"left":[],"nextFocus":"","acceptance":[],"missing":[]}` }
+    const text = reply ?? `{"passed":true,"reason":"ok","anchorHits":["${HIT}"],"left":[],"nextFocus":"","acceptance":[],"missing":[]}`
+    yield { type: 'text-delta', text: withContractCriteria(text) }
+  }
+  const guardedStream = async function* (request) {
+    const input = request?.messages?.[0]?.content?.[0]?.text ?? ''
+    if (String(input).includes('请只输出合同 JSON')) {
+      yield { type: 'text-delta', text: contractReply(input) }
+      return
+    }
+    yield* answerStream(request)
   }
   const session = { id: 's1', snapshotEvents: () => state.events ?? events }
   const agent = { session, status: 'idle' }
@@ -404,9 +497,9 @@ function harness({ goal = goalOf(), events = [], projection, reply, config = {} 
     },
     llm: {
       async prepareCall() {
-        return { config: {}, stream: answerStream }
+        return { config: {}, stream: guardedStream }
       },
-      stream: answerStream,
+      stream: guardedStream,
     },
   }
   if (projection !== undefined) {

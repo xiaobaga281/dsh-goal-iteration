@@ -468,10 +468,10 @@ window.__ModuleLoader__.load({
      * round, and how many rounds the goal has started. `none` means the row
      * draws nothing.
      */
-    const resolveRow = (phase, landed, newest, rounds) => {
+    const resolveRow = (phase, landed, newest, roundsStarted, iterated = roundsStarted >= 2) => {
       if (!newest) return landed ? 'done' : 'none'
       if (phase === 'complete') {
-        return Number.isFinite(rounds) && rounds >= 2 ? 'complete' : 'noop'
+        return iterated ? 'complete' : 'noop'
       }
       if (landed) return 'done'
       if (phase === 'paused') return 'paused'
@@ -498,22 +498,34 @@ window.__ModuleLoader__.load({
       // some goal that happened earlier.
       const goal = goalFace?.goal ?? null
       if (goal === null) return null
+      // A malformed or half-loaded goal face is not a goal mode: never paint a
+      // goal row (and never say 已迭代 / 无需迭代) without a real phase.
+      if (!['active', 'paused', 'blocked', 'complete'].includes(goal.phase)) return null
       const goalId = String(goal.id ?? '')
       if (goalId === '' || String(roundsFace?.goalId ?? '') !== goalId) return null
 
       // Which round this turn ran, or nothing at all: a turn the person typed
-      // themselves has no round record, and grows no goal line.
+      // themselves has no goal round, except the initial turn of a `create_goal`
+      // goal that never iterated. That one is kept as round 0 and says so.
       const rounds = Array.isArray(roundsFace?.rounds) ? roundsFace.rounds : []
-      const round = rounds.find((item) => Number(item?.turn) === turn && Number(item?.round) > 0)
+      const phase = goal?.phase
+      const roundsStarted = Number(roundsFace?.roundsStarted)
+      const goalRounds = rounds.filter((item) => Number(item?.round) > 0)
+      const initial = rounds.find((item) => Number(item?.turn) === turn && Number(item?.round) === 0)
+      const round = goalRounds.find((item) => Number(item?.turn) === turn)
+        ?? (phase === 'complete' && roundsStarted === 0 && goalRounds.length === 0 ? initial : undefined)
       if (round === undefined) return null
 
       // Each row is judged on the round it belongs to, not on "now": a later
       // pause must not repaint what an earlier round did, and an earlier round
       // that did land must not lose its words because the goal later stopped.
-      const phase = goal?.phase
-      const roundsStarted = Number(roundsFace?.roundsStarted)
       const newest = Number.isFinite(roundsStarted) && roundsStarted === Number(round.round)
-      const kind = resolveRow(phase, round.landed === true, newest, roundsStarted)
+      // A `create_goal` goal carries the human turn as round 0. One goal round
+      // after it is already an iteration; a `/goal` goal has no round 0, so its
+      // single round is the no-iteration case.
+      const hasInitial = rounds.some((item) => Number(item?.round) === 0)
+      const iterated = hasInitial ? roundsStarted >= 1 : roundsStarted >= 2
+      const kind = resolveRow(phase, round.landed === true, newest, roundsStarted, iterated)
       if (kind === 'none') return null
 
       const look = LOOK[kind]

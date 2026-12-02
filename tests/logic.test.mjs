@@ -31,6 +31,16 @@ import {
   verifyCitedPaths,
   DEFAULT_VERIFIER_SYSTEM,
   ANCHOR_RETRY_NOTE,
+  isContinuation,
+  findCreationAnchorMessages,
+  anchorHash,
+  makeAnchorSnapshot,
+  normalizeContract,
+  validateContract,
+  buildContractInput,
+  normalizeContractGap,
+  validateContractGap,
+  gateContractVerdict,
 } from '../logic.js'
 
 const evt = (seq, type, data) => ({ seq, type, data })
@@ -306,12 +316,17 @@ test('normalizeVerdict defaults safely and bounds lists', () => {
   assert.equal(normalizeVerdict({ passed: true, left: [] }).leftSpecified, true, 'an explicit empty ledger is a closure')
   assert.equal(normalizeVerdict({ passed: true, left: ['欠一项'] }).leftSpecified, true)
   assert.equal(normalizeVerdict({ passed: true, left: null }).leftSpecified, false, 'a malformed ledger falls back to the carried one')
+  // A contract can hold 24 requirements; the verdict must be able to carry a
+  // criterion for every one of them, or a valid contract becomes unsatisfiable.
+  const many = normalizeVerdict({ criteria: Array.from({ length: 24 }, (_, i) => ({ id: `r${i + 1}`, status: 'met' })) })
+  assert.equal(many.criteria.length, 24)
 })
 
 test('the verifier prompt asks for the anchor clauses it checked, and says what a drift looks like', () => {
   assert.match(DEFAULT_VERIFIER_SYSTEM, /anchorHits 是本轮证据对照过的锚点条款：逐字引用锚点原文的片段，至少一条、至多六条/)
   assert.match(DEFAULT_VERIFIER_SYSTEM, /一条都对不上，这次判决就当作没有发生/)
   assert.match(DEFAULT_VERIFIER_SYSTEM, /本轮焦点若对不上锚点里的任何一条，说明方向已经漂了：passed 给 false，nextFocus 返回空字符串让人定方向/)
+  assert.match(DEFAULT_VERIFIER_SYSTEM, /机制说明，不是合同漏项/)
   assert.match(DEFAULT_VERIFIER_SYSTEM, /"anchorHits":\["逐字引用的锚点片段"\]/)
   assert.match(ANCHOR_RETRY_NOTE, /anchorHits 必须逐字引用锚点原文/)
 })
@@ -644,4 +659,184 @@ test('a reason that points at a file that is not there fails the verdict', () =>
   assert.deepEqual(verifyCitedPaths('补了 ./dist/app.css', () => false).missing, [])
   // No path at all: nothing to check.
   assert.deepEqual(verifyCitedPaths('证据只有自述', () => false), { reason: '证据只有自述', missing: [] })
+})
+
+test('the objective keeps the user anchor and the model brief in separate sections', () => {
+  const anchor = '在 goal-final.txt 写入 omega，读回验证'
+  const brief = '把结果写进文件，再读一遍确认'
+  const text = composeObjective({ anchor, brief, focus: '写文件' }, 2000)
+  assert.match(text, /【锚点】\n在 goal-final\.txt 写入 omega，读回验证/)
+  assert.match(text, /【目标说明】\n把结果写进文件，再读一遍确认/)
+  const parsed = parseObjective(text)
+  assert.equal(parsed.anchor, anchor)
+  assert.equal(parsed.brief, brief)
+  assert.equal(composeObjective(parsed, 2000), text)
+})
+
+test('a continuation is joined to the previous real goal message', () => {
+  const events = [
+    evt(1, 'user/message', { turn: 1, source: { kind: 'user' }, message: { content: [{ type: 'text', text: '把结果写入 omega.txt' }] } }),
+    evt(2, 'goal/change', { kind: 'goal/change', operation: 'create', goal: { id: 'g1', revision: 1, objective: '写 omega' } }),
+    evt(3, 'turn/start', { turn: 2 }),
+    evt(4, 'user/message', { turn: 2, source: { kind: 'user' }, message: { content: [{ type: 'text', text: '继续' }] } }),
+    evt(5, 'goal/change', { kind: 'goal/change', operation: 'create', goal: { id: 'g2', revision: 1, objective: '继续' } }),
+  ]
+  const capture = findCreationAnchorMessages(events, 'g2')
+  assert.equal(capture.source, 'user-message-thread')
+  assert.equal(capture.text, '把结果写入 omega.txt\n\n继续')
+  assert.equal(capture.segments.length, 2)
+  assert.equal(capture.contextIncomplete, false)
+  // A lone continuation with nothing before it is marked incomplete instead of
+  // being saved as a goal of its own.
+  const lonely = findCreationAnchorMessages([
+    evt(1, 'user/message', { turn: 1, source: { kind: 'user' }, message: { content: [{ type: 'text', text: '继续' }] } }),
+    evt(2, 'goal/change', { kind: 'goal/change', operation: 'create', goal: { id: 'g3', revision: 1, objective: '继续' } }),
+  ], 'g3')
+  assert.equal(lonely.source, 'user-message')
+  assert.equal(lonely.contextIncomplete, true)
+  assert.equal(lonely.text, '继续')
+})
+
+test('the headless launcher word is not part of the user anchor', () => {
+  const events = [
+    evt(1, 'user/message', { turn: 1, source: { kind: 'user' }, message: { content: [{ type: 'text', text: 'headless 把结果写入 omega.txt，读回验证' }] } }),
+    evt(2, 'goal/change', { kind: 'goal/change', operation: 'create', goal: { id: 'g1', revision: 1, objective: '写 omega' } }),
+  ]
+  const capture = findCreationAnchorMessages(events, 'g1')
+  assert.equal(capture.text, '把结果写入 omega.txt，读回验证')
+  assert.equal(capture.source, 'user-message')
+})
+
+test('continuation words are short pointers, not goal statements', () => {
+  for (const word of ['继续', '按这个', '就这个', '执行', 'go', '继续。', '接着来', '就按这个做']) {
+    assert.equal(isContinuation(word), true, word)
+  }
+  for (const phrase of ['把结果写入 omega.txt', '继续把剩下的 9 个指标接完', '执行这个方案并验证']) {
+    assert.equal(isContinuation(phrase), false, phrase)
+  }
+})
+
+test('an anchor snapshot hashes exactly the words it stores', () => {
+  const capture = {
+    segments: [{ text: ' 第一行 \r\n第二行 ', seq: 1, turn: 1 }],
+    text: '第一行\n第二行',
+    source: 'user-message',
+    contextIncomplete: false,
+    hash: anchorHash([{ text: ' 第一行 \r\n第二行 ' }]),
+  }
+  const snapshot = makeAnchorSnapshot({ goalId: 'g1', capture, objective: 'summary', now: '2026-12-02T00:00:00.000Z' })
+  assert.equal(snapshot.anchorHash, anchorHash([{ text: ' 第一行 \r\n第二行 ' }]))
+  assert.equal(snapshot.text, '第一行\n第二行')
+  assert.equal(snapshot.goalId, 'g1')
+  assert.equal(snapshot.capturedAt, '2026-12-02T00:00:00.000Z')
+})
+
+test('a contract must quote the anchor and keep one critical requirement', () => {
+  const anchor = '在 goal-final.txt 写入 omega，读回验证，全部完成后回答 done，不要自行标记完成'
+  const base = {
+    version: 1,
+    goalReading: '写文件、读回、回答 done，不自行标记完成',
+    doneDefinition: 'goal-final.txt 内容为 omega 且读回成功，最终回答 done',
+    requirements: [
+      { id: 'r1', quote: 'goal-final.txt 写入 omega', statement: '写入 omega', evidenceNeeded: '文件内容', critical: true },
+      { id: 'r2', quote: '读回验证', statement: '读回验证', evidenceNeeded: '读取结果', critical: true },
+      { id: 'r3', quote: '不要自行标记完成', statement: '不自行标记完成', evidenceNeeded: '最终回复', critical: true },
+      { id: 'r4', quote: '回答 done', statement: '回答 done', evidenceNeeded: '最终回复', critical: true },
+    ],
+    ambiguities: [],
+  }
+  const contract = normalizeContract(base)
+  assert.equal(validateContract(contract, anchor).valid, true)
+
+  const paraphrase = normalizeContract({ ...base, requirements: [{ ...base.requirements[0], quote: '把 omega 写进文件' }] })
+  assert.equal(validateContract(paraphrase, anchor).valid, false)
+
+  const noCritical = normalizeContract({ ...base, requirements: base.requirements.map(item => ({ ...item, critical: false })) })
+  assert.equal(validateContract(noCritical, anchor).valid, false)
+
+  const blocking = normalizeContract({ ...base, ambiguities: [{ text: 'done 指什么', blocking: true, question: '' }] })
+  assert.equal(validateContract(blocking, anchor).valid, false)
+})
+
+test('the contract input carries the anchor and brief, never the round evidence', () => {
+  const input = buildContractInput({ anchor: '把 12 个指标接上真实数据源', brief: '先接 3 个核心指标' })
+  assert.ok(input.includes('把 12 个指标接上真实数据源'))
+  assert.ok(input.includes('先接 3 个核心指标'))
+  assert.ok(!input.includes('本轮证据'))
+  assert.ok(input.endsWith('请只输出合同 JSON。'))
+})
+
+test('a contract gap must quote the anchor before it can enlarge the contract', () => {
+  const anchor = '在 goal-final.txt 写入 omega，读回验证'
+  const gap = normalizeContractGap({ quote: 'goal-final.txt 写入 omega', statement: '漏了写入文件', evidenceNeeded: '文件内容' })
+  assert.equal(validateContractGap(gap, anchor).valid, true)
+  const paraphrase = normalizeContractGap({ quote: '写 omega 到文件', statement: '漏了写入文件', evidenceNeeded: '文件内容' })
+  assert.equal(validateContractGap(paraphrase, anchor).valid, false)
+})
+
+test('the contract gate downgrades a pass that leaves a critical requirement open', () => {
+  const contract = normalizeContract({
+    version: 1,
+    goalReading: '接上 12 个指标',
+    doneDefinition: '12 个指标都有真实数据源',
+    requirements: [{ id: 'r1', quote: '12 个指标全部接上真实数据源', statement: '全部接上', evidenceNeeded: '代码或运行结果', critical: true }],
+    ambiguities: [],
+  })
+  const verdict = normalizeVerdict({
+    passed: true,
+    reason: '看起来好了',
+    criteria: [{ id: 'r1', statement: '全部接上', status: 'unmet', critical: true }],
+  })
+  const gated = gateContractVerdict(verdict, contract)
+  assert.equal(gated.ok, true)
+  assert.equal(gated.verdict.passed, false)
+  assert.match(gated.verdict.reason, /不允许通过/)
+
+  const missing = gateContractVerdict(normalizeVerdict({ passed: true, reason: '好了' }), contract)
+  assert.equal(missing.ok, false)
+  assert.ok(missing.problems.some(item => item.code === 'CRITERION_MISSING'))
+
+  const unknown = gateContractVerdict(normalizeVerdict({
+    passed: false,
+    reason: '再做',
+    criteria: [{ id: 'x9', status: 'unmet', critical: true }],
+  }), contract)
+  assert.equal(unknown.ok, false)
+  assert.ok(unknown.problems.some(item => item.code === 'CRITERION_UNKNOWN'))
+})
+
+test('a focus that names no contract requirement is dropped instead of opening a round', () => {
+  const contract = normalizeContract({
+    version: 1,
+    goalReading: '接上 12 个指标',
+    doneDefinition: '12 个指标都有真实数据源',
+    requirements: [{ id: 'r1', quote: '12 个指标全部接上真实数据源', statement: '全部接上', evidenceNeeded: '代码', critical: true }],
+    ambiguities: [],
+  })
+  const gated = gateContractVerdict(normalizeVerdict({
+    passed: false,
+    reason: '再润色',
+    criteria: [{ id: 'r1', status: 'met', critical: true }],
+    nextFocus: { criterionId: 'r1', instruction: '再润色一版' },
+  }), contract)
+  assert.equal(gated.ok, true)
+  assert.equal(gated.verdict.nextFocus, '')
+  assert.match(gated.verdict.reason, /已停下/)
+})
+
+test('a blocking ledger item must name a contract requirement', () => {
+  const contract = normalizeContract({
+    version: 1,
+    goalReading: '接上 12 个指标',
+    doneDefinition: '12 个指标都有真实数据源',
+    requirements: [{ id: 'r1', quote: '12 个指标全部接上真实数据源', statement: '全部接上', evidenceNeeded: '代码', critical: true }],
+    ambiguities: [],
+  })
+  const gated = gateContractVerdict(normalizeVerdict({
+    passed: false,
+    reason: '还欠',
+    ledger: [{ text: '还欠一项', blocking: true }],
+  }), contract)
+  assert.equal(gated.ok, false)
+  assert.ok(gated.problems.some(item => item.code === 'LEDGER_UNBOUND'))
 })

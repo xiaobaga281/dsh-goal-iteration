@@ -7,7 +7,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 // --- fake DSH installation so createRequire resolves our stubs --------------
@@ -206,4 +206,24 @@ test('the configuration page binds exactly the hot-editable fields, and nothing 
   const bound = [...new Set([...client.matchAll(/path: \['([A-Za-z]+)'\]/g)].map((match) => match[1]))].sort()
   assert.deepEqual(bound, volatile)
   for (const key of bound) assert.ok(all.includes(key), `page binds a field the schema does not have: ${key}`)
+})
+
+test('loads the host packages from the CLI entry when DSH_INSTALL_DIR is absent', async () => {
+  const cli = join(root, 'node_modules', '@deepseek-ai', 'dsh-desktop-host', 'lib', 'cli.js')
+  mkdirSync(dirname(cli), { recursive: true })
+  writeFileSync(cli, '')
+  const previousArgv = process.argv[1]
+  const previousInstall = process.env.DSH_INSTALL_DIR
+  try {
+    process.argv[1] = cli
+    delete process.env.DSH_INSTALL_DIR
+    const fresh = await import(`${pathToFileURL(join(process.cwd(), 'index.js')).href}?host-anchor-no-env`)
+    assert.equal(fresh.name, 'goal-iteration')
+    assert.equal(typeof fresh.apply, 'function')
+    assert.ok(fresh.Config !== undefined)
+  } finally {
+    process.argv[1] = previousArgv
+    if (previousInstall === undefined) delete process.env.DSH_INSTALL_DIR
+    else process.env.DSH_INSTALL_DIR = previousInstall
+  }
 })

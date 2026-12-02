@@ -52,11 +52,81 @@ module.exports = {
 
 process.env.DSH_INSTALL_DIR = root
 const mod = await import(pathToFileURL(join(process.cwd(), 'index.js')).href)
-const { composeObjective, parseObjective } = await import(pathToFileURL(join(process.cwd(), 'logic.js')).href)
+const { composeObjective, parseObjective, anchorHash } = await import(pathToFileURL(join(process.cwd(), 'logic.js')).href)
 
 const ANCHOR = '把 dashboard 的 12 个指标全部接上真实数据源'
 /** A clause of the anchor a well-behaved verifier quotes back. */
 const HIT = '12 个指标全部接上真实数据源'
+
+/**
+ * The contract stage is a separate model call. Tests answer it from the same
+ * fake stream so the verdict fixtures below stay about the verdict, not about
+ * repeating a contract JSON in every case.
+ */
+function contractReply(input = '') {
+  const anchor = input.split('\n')[1]?.trim() || ANCHOR
+  return JSON.stringify({
+    version: 1,
+    goalReading: anchor,
+    doneDefinition: `按锚点完成：${anchor}`,
+    requirements: [{
+      id: 'c1',
+      quote: anchor,
+      statement: anchor,
+      evidenceNeeded: '可核对的产物、命令输出或本轮证据',
+      critical: true,
+    }],
+    ambiguities: [],
+  })
+}
+
+function isContractPrompt(input) {
+  return String(input ?? '').includes('请只输出合同 JSON')
+}
+
+/** A contract with several critical requirements, all quoting the anchor. */
+function contractWith(input, ids) {
+  const base = JSON.parse(contractReply(input))
+  base.requirements = ids.map(id => ({
+    id,
+    quote: base.goalReading,
+    statement: `要求 ${id}`,
+    evidenceNeeded: '可核对的产物、命令输出或本轮证据',
+    critical: true,
+  }))
+  return JSON.stringify(base)
+}
+
+/** Give legacy verdict fixtures the one criterion the default contract asks for. */
+function withContractCriteria(text) {
+  if (typeof text !== 'string' || !text.trim().startsWith('{')) return text
+  let value
+  try {
+    value = JSON.parse(text)
+  } catch {
+    return text
+  }
+  if (value === null || typeof value !== 'object' || value.contractGap !== undefined) return text
+  const openLeft = Array.isArray(value.left) && value.left.length > 0
+  const openLedger = Array.isArray(value.ledger) && value.ledger.length > 0
+  const hasFocus = typeof value.nextFocus === 'string'
+    ? value.nextFocus.trim() !== ''
+    : value.nextFocus !== null && typeof value.nextFocus === 'object'
+  if (!Array.isArray(value.criteria) && (value.passed === true || hasFocus)) {
+    value.criteria = [{
+      id: 'c1',
+      statement: '锚点要求已经核对',
+      status: value.passed === true ? 'met' : 'unmet',
+      critical: true,
+    }]
+    if (value.passed !== true && hasFocus) {
+      if (typeof value.nextFocus === 'string') value.nextFocusCriterion = 'c1'
+      else if (typeof value.nextFocus === 'object' && value.nextFocus !== null
+        && typeof value.nextFocus.criterionId !== 'string') value.nextFocus.criterionId = 'c1'
+    }
+  }
+  return JSON.stringify(value)
+}
 
 /** A goal whose objective is the three-part document the plugin writes. */
 function makeGoal(overrides = {}) {
@@ -172,16 +242,25 @@ async function* toolTurn(name, args, id) {
   yield { type: 'finish', reason: { kind: 'tool-calls' } }
 }
 
-async function* answerTurn(text) {
-  yield { type: 'text-delta', text }
-  yield { type: 'finish', reason: { kind: 'stop' } }
+async function* answerTurn(text, finish = 'stop') {
+  yield { type: 'text-delta', text: withContractCriteria(text) }
+  yield { type: 'finish', reason: { kind: finish } }
 }
 
 /**
  * A fake cordis context plus a fake goal/session/agent triple.
  * @param reply - verifier text; a function receives the request input.
  */
-function harness({ reply, goal = makeGoal(), events = makeEvents(), config = {} } = {}) {
+function harness({ reply, goal = makeGoal(), events = makeEvents(), config = {}, contract, contractFinish = 'stop', preloadContract } = {}) {
+  // Every fixture reuses goal-1. A contract cached by the previous test would
+  // otherwise decide this test's requirements before its own reply is seen.
+  rmSync(join(process.env.DSH_GOAL_ITERATION_HOME, 'goal-iteration-contracts'), { recursive: true, force: true })
+  rmSync(join(process.env.DSH_GOAL_ITERATION_HOME, 'goal-iteration-anchors'), { recursive: true, force: true })
+  if (preloadContract !== undefined) {
+    const dir = join(process.env.DSH_GOAL_ITERATION_HOME, 'goal-iteration-contracts')
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, 'goal-1.json'), JSON.stringify(preloadContract))
+  }
   const calls = []
   const presented = []
   const session = { id: 's1', snapshotEvents: () => events }
@@ -199,7 +278,21 @@ function harness({ reply, goal = makeGoal(), events = makeEvents(), config = {} 
     }
     state.input = req?.messages?.[0]?.content?.[0]?.text ?? ''
     const text = typeof reply === 'function' ? reply(state.input) : reply
-    yield { type: 'text-delta', text }
+    yield { type: 'text-delta', text: withContractCriteria(text) }
+  }
+  // A single fake stream serves both model calls. Contract prompts are answered
+  // here, before a test's own handler sees them, so counting the verifier's
+  // tool round trips keeps meaning what it meant before 2.29.0.
+  let userStream = answerStream
+  const guardedStream = async function* (req) {
+    const input = req?.messages?.[0]?.content?.[0]?.text ?? ''
+    if (isContractPrompt(input)) {
+      const text = typeof contract === 'function' ? contract(input) : (contract ?? contractReply(input))
+      const finish = typeof contractFinish === 'function' ? contractFinish(input) : contractFinish
+      yield* answerTurn(text, finish)
+      return
+    }
+    yield* userStream(req)
   }
 
   const ctx = {
@@ -250,11 +343,15 @@ function harness({ reply, goal = makeGoal(), events = makeEvents(), config = {} 
       async prepareCall(request) {
         state.routes.push(request?.provider)
         if (request?.provider === 'dead') throw new Error('route is gone')
-        return { config: { provider: request.provider, model: request.model }, stream: answerStream }
+        return { config: { provider: request.provider, model: request.model }, stream: guardedStream }
       },
-      stream: answerStream,
     },
   }
+  Object.defineProperty(ctx.llm, 'stream', {
+    configurable: true,
+    get() { return guardedStream },
+    set(fn) { userStream = fn },
+  })
 
   mod.apply(ctx, { provider: 'fake', model: 'fake', ...config })
 
@@ -268,6 +365,151 @@ async function runTurn(h, event = { type: 'turn/end', data: { turn: 1, reason: {
 }
 
 const verbs = calls => calls.filter(([name]) => name !== 'warn').map(([name]) => name)
+
+test('a create_goal objective is rebuilt from the user message, not the model summary', async () => {
+  const events = [
+    { seq: 1, type: 'user/message', data: { turn: 1, source: { kind: 'user' }, message: { content: [{ type: 'text', text: '把结果写入 omega.txt，读回验证' }] } } },
+    { seq: 2, type: 'turn/start', data: { turn: 1 } },
+    { seq: 3, type: 'goal/change', data: { kind: 'goal/change', operation: 'create', goal: { id: 'goal-1', revision: 1, objective: '写文件并验证' } } },
+    { seq: 4, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '收到' }] } } },
+    { seq: 5, type: 'turn/end', data: { turn: 1, reason: { kind: 'stop' } } },
+  ]
+  const h = harness({ events, goal: makeGoal({ revision: 2, objective: '写文件并验证' }) })
+  const change = {
+    kind: 'goal/change',
+    operation: 'create',
+    goal: { id: 'goal-1', revision: 2, objective: '写文件并验证' },
+  }
+  for (const listener of h.presented['goal/changed'] ?? []) await listener({ agent: h.agent, change })
+
+  const edit = h.calls.find(([name]) => name === 'edit')
+  assert.ok(edit, 'the create objective is rewritten')
+  const parsed = parseObjective(edit[1])
+  assert.equal(parsed.anchor, '把结果写入 omega.txt，读回验证')
+  assert.equal(parsed.brief, '写文件并验证')
+  assert.match(edit[1], /【锚点】/)
+  assert.match(edit[1], /【目标说明】/)
+})
+
+test('the verifier sees the user anchor, the brief and the frozen contract', async () => {
+  const anchor = '在 goal-final.txt 写入 omega，读回验证'
+  const events = [
+    { seq: 1, type: 'user/message', data: { turn: 1, source: { kind: 'user' }, message: { content: [{ type: 'text', text: anchor }] } } },
+    { seq: 2, type: 'goal/change', data: { kind: 'goal/change', operation: 'create', goal: { id: 'goal-1', revision: 1, objective: anchor } } },
+    { seq: 3, type: 'turn/start', data: { turn: 1 } },
+    { seq: 4, type: 'user/message', data: { turn: 1, source: { kind: 'goal', round: 1 }, message: { content: [{ type: 'text', text: 'go' }] } } },
+    { seq: 5, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '写好了' }] } } },
+    { seq: 6, type: 'turn/end', data: { turn: 1, reason: { kind: 'stop' } } },
+  ]
+  const h = harness({
+    events,
+    goal: makeGoal({
+      objective: composeObjective({ anchor, brief: '模型把任务解释成写文件并读回', focus: '写文件', acceptance: [] }, 2000),
+    }),
+    reply: JSON.stringify({ passed: true, reason: '文件内容正确', anchorHits: [anchor] }),
+  })
+  await runTurn(h)
+  assert.ok(h.state.input.includes(`锚点（用户最初的目标，逐字不可改写）：\n${anchor}`))
+  assert.ok(h.state.input.includes('模型把任务解释成写文件并读回'))
+  assert.ok(h.state.input.includes('目标合同'))
+  assert.ok(h.state.input.includes('c1'))
+})
+
+test('a contract gap regenerates the contract once, then the verdict is judged against it', async () => {
+  const anchor = '在 goal-final.txt 写入 omega，读回验证，全部完成后回答 done'
+  const events = [
+    { seq: 1, type: 'user/message', data: { turn: 1, source: { kind: 'user' }, message: { content: [{ type: 'text', text: anchor }] } } },
+    { seq: 2, type: 'goal/change', data: { kind: 'goal/change', operation: 'create', goal: { id: 'goal-1', revision: 1, objective: anchor } } },
+    { seq: 3, type: 'turn/start', data: { turn: 1 } },
+    { seq: 4, type: 'user/message', data: { turn: 1, source: { kind: 'goal', round: 1 }, message: { content: [{ type: 'text', text: 'go' }] } } },
+    { seq: 5, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '写好了并读回' }] } } },
+    { seq: 6, type: 'turn/end', data: { turn: 1, reason: { kind: 'stop' } } },
+  ]
+  let contracts = 0
+  let verdicts = 0
+  const h = harness({
+    events,
+    goal: makeGoal({ objective: composeObjective({ anchor, focus: '写文件', acceptance: [] }, 2000) }),
+    contract: (input) => {
+      contracts += 1
+      return contracts === 1 ? contractReply(input) : contractWith(input, ['c1', 'c2'])
+    },
+    reply: () => {
+      verdicts += 1
+      if (verdicts === 1) {
+        return JSON.stringify({ contractGap: { quote: '全部完成后回答 done', statement: '合同漏了最终回答', evidenceNeeded: '最终回复' } })
+      }
+      return JSON.stringify({
+        passed: true,
+        reason: '文件写入并读回，最终回答 done',
+        anchorHits: [anchor],
+        criteria: [
+          { id: 'c1', status: 'met', statement: '写入并读回', critical: true },
+          { id: 'c2', status: 'met', statement: '最终回答 done', critical: true },
+        ],
+      })
+    },
+  })
+  await runTurn(h)
+  assert.equal(contracts, 2, 'the contract is rebuilt once')
+  assert.equal(verdicts, 2, 'the gap is not counted as a verdict')
+  assert.deepEqual(verbs(h.calls), ['disarm', 'edit', 'complete'])
+  assert.equal(h.state.goal.phase, 'complete')
+})
+
+test('a contract cut off by the token ceiling is retried before the goal is parked', async () => {
+  let contracts = 0
+  const h = harness({
+    contract: (input) => {
+      contracts += 1
+      // First reply is a partial JSON body, exactly what a reasoning route
+      // leaves behind when its budget runs out mid-object.
+      return contracts === 1 ? '{"version":1,"goalReading":"' : contractReply(input)
+    },
+    contractFinish: () => (contracts === 1 ? 'max-tokens' : 'stop'),
+    reply: '{"anchorHits":["12 个指标全部接上真实数据源"],"passed":true,"reason":"ok","criteria":[{"id":"c1","status":"met"}],"left":[]}',
+  })
+  await runTurn(h)
+  assert.equal(contracts, 2, 'the same route is asked again with the host ceiling')
+  assert.equal(h.state.goal.phase, 'complete', 'the retried contract is accepted')
+})
+
+test('a contract gap is repaired at most once per anchor', async () => {
+  let contractCalls = 0
+  const grown = JSON.parse(contractReply(ANCHOR))
+  grown.goalId = 'goal-1'
+  grown.anchorHash = anchorHash([{ text: ANCHOR }])
+  grown.revision = 2
+  grown.history = [{ revision: 1 }]
+  const h = harness({
+    preloadContract: grown,
+    contract: () => {
+      contractCalls += 1
+      return contractReply(ANCHOR)
+    },
+    reply: JSON.stringify({ contractGap: { quote: ANCHOR, statement: '又漏了一条', evidenceNeeded: '证据' } }),
+  })
+  await runTurn(h)
+  assert.equal(contractCalls, 0, 'a contract that already grew once is not grown again')
+  assert.equal(h.state.goal.phase, 'paused', 'the second gap parks the goal')
+})
+
+test('a blocking contract ambiguity parks before the verifier is ever asked', async () => {
+  const contract = JSON.stringify({
+    version: 1,
+    goalReading: ANCHOR,
+    doneDefinition: '按锚点完成',
+    requirements: [{ id: 'c1', quote: ANCHOR, statement: ANCHOR, evidenceNeeded: '证据', critical: true }],
+    ambiguities: [{ text: '12 个指标是否有统一口径', blocking: true, question: '请确认 12 个指标的口径' }],
+  })
+  const h = harness({ contract })
+  await runTurn(h)
+  assert.equal(h.state.input, '', 'the verifier must not be called')
+  assert.equal(h.state.goal.phase, 'paused')
+  assert.deepEqual(verbs(h.calls), ['disarm', 'edit', 'pause'])
+  const written = h.calls.find(([name]) => name === 'edit')[1]
+  assert.match(written, /请确认 12 个指标的口径/)
+})
 
 test('a passing verdict completes the goal and never asks for another round', async () => {
   const h = harness({ reply: '{"anchorHits":["12 个指标全部接上真实数据源"],"passed":true,"reason":"三个指标都指到了具体产物","nextFocus":""}' })
@@ -476,9 +718,10 @@ test('a dead configured route falls back to the model this session runs on', asy
 
   await runTurn(h)
 
-  // One try on the broken route, then the session's own model answers. The
-  // goal finishes; a stale setting must not turn into a parked goal.
-  assert.deepEqual(h.state.routes, ['dead', 'session-live'])
+  // One try on the broken route for the contract, one for the verdict; each
+  // falls back to the session's own model. The goal finishes; a stale setting
+  // must not turn into a parked goal.
+  assert.deepEqual(h.state.routes, ['dead', 'session-live', 'dead', 'session-live'])
   assert.deepEqual(verbs(h.calls), ['disarm', 'edit', 'complete'])
   assert.equal(h.calls.some(([verb, text]) => verb === 'warn' && /fell back/.test(text)), true)
   assert.equal(h.state.goal.phase, 'complete')
@@ -496,11 +739,11 @@ test('a route that hangs is abandoned on time, and the fallback gets its own ful
   })
 
   await runTurn(h, { type: 'turn/end', data: { turn: 1, reason: { kind: 'stop' } } })
-  await new Promise(resolve => setTimeout(resolve, 1500))
+  await new Promise(resolve => setTimeout(resolve, 2500))
 
-  // One attempt on the hanging route, then the session's model — which must
-  // not inherit the second already burned by the first.
-  assert.deepEqual(h.state.routes, ['hang', 'session-live'])
+  // One attempt on the hanging route for the contract, one for the verdict, then
+  // the session's model — which must not inherit the seconds already burned.
+  assert.deepEqual(h.state.routes, ['hang', 'hang', 'session-live'])
   assert.deepEqual(verbs(h.calls), ['disarm', 'edit', 'complete'])
 })
 
@@ -1129,6 +1372,7 @@ test('a focus that points at no unmet criterion cannot open a new round after al
 
 test('a pass that leaves a critical criterion unmet is re-read as a fail and keeps working', async () => {
   const h = harness({
+    contract: (input) => contractWith(input, ['c1', 'c2']),
     reply: JSON.stringify({
       passed: true,
       reason: '整体看起来不错',
