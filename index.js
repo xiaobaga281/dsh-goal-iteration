@@ -1546,7 +1546,9 @@ export function apply(ctx, config) {
             affectedArtifacts: [],
           }
         }
-        if (cfg.artifactCheck && auditError === '') saveManifest(session.id, audit.manifest, goalId)
+        // The sidecar was already saved only after a successful scan above;
+        // there is deliberately no second save here. A failed scan must leave
+        // the previous manifest exactly as it was.
         // A verdict that cites files which are not there is not evidence, it is
         // a sentence that sounds like evidence. Only absolute paths are checked:
         // a relative one resolves against the Host's working directory, which is

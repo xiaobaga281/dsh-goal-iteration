@@ -445,13 +445,14 @@ export function parkedObjective(text) {
 /**
  * Compose the objective written back into the goal.
  *
- * The cap is a hard ceiling on the whole document. Within it, the anchor is
- * written whole and is paid for first; acceptance, the focus and the verdict
- * are written whole too, and the ledger is the section that yields (overflow
- * entries collapse into one trailing line that still counts them). If the
- * anchor alone already exceeds the cap, the ceiling wins and the tail is cut:
- * that is the last-resort guard against an objective the Host cannot accept,
- * not the normal path.
+ * The cap budgets the document, but it is never a licence to shorten the
+ * anchor: that is the one thing the person said, and a silently cut anchor
+ * makes every later round audit a goal they never wrote. The anchor is paid
+ * for first and written whole. If it alone fills or exceeds the cap, the
+ * document is returned whole and the cap is exceeded; the Host's own limit is
+ * the only thing that may reject it. Within the cap, acceptance, the focus and
+ * the verdict are written whole too, and the ledger is the section that yields
+ * (overflow entries collapse into one trailing line that still counts them).
  */
 export function composeObjective({ anchor, carried, focus, acceptance, notice, verdict }, maxChars) {
   const list = (acceptance ?? []).filter(item => typeof item === 'string' && item.trim() !== '')
@@ -502,7 +503,13 @@ export function composeObjective({ anchor, carried, focus, acceptance, notice, v
   if (kept.length > 0) lines.push('', MARK.carried, ...kept)
   lines.push(...focusBlock, ...verdictBlock, ...acceptBlock)
   const text = lines.join('\n').trim()
-  return text.length > cap ? `${text.slice(0, cap).trimEnd()}…` : text
+  if (text.length <= cap) return text
+  // The anchor is the user's own text, not plugin-authored budget. If it
+  // already fills the cap, cutting the tail would still leave an anchor that
+  // ends mid-sentence; return the whole document and let the Host reject it
+  // rather than silently audit a different goal.
+  if (anchorText.length >= cap) return text
+  return `${text.slice(0, cap).trimEnd()}…`
 }
 
 /**

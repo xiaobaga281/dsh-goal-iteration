@@ -97,9 +97,17 @@ test('parseObjective tolerates a plain objective with no sections', () => {
   assert.deepEqual(parsed.acceptance, [])
 })
 
-test('composeObjective hard-caps the written text', () => {
-  const text = composeObjective({ anchor: 'x'.repeat(900), focus: 'y'.repeat(900) }, 300)
+test('composeObjective keeps the anchor whole even when it alone exceeds the cap', () => {
+  const anchor = 'x'.repeat(900)
+  const text = composeObjective({ anchor, focus: 'y'.repeat(900) }, 300)
+  assert.ok(text.length > 300)
+  assert.equal(parseObjective(text).anchor, anchor)
+})
+
+test('composeObjective caps optional text when the anchor fits', () => {
+  const text = composeObjective({ anchor: '锚点', focus: 'y'.repeat(900) }, 300)
   assert.ok(text.length <= 301)
+  assert.equal(parseObjective(text).anchor, '锚点')
 })
 
 test('findAnchor reads the first create and never a later edit', () => {

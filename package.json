@@ -1,6 +1,6 @@
 {
   "name": "dsh-goal-iteration",
-  "version": "2.28.4",
+  "version": "2.28.5",
   "description": "目标自迭代：以用户最初的锚点为不可改写基准，每轮把「这一轮的焦点」锐化到位，轮末由独立验证器对照锚点审计；通过才收工，未通过自动续轮。 · Goal self-iteration: the user's anchor stays verbatim, every round sharpens the focus, an independent verifier audits the round and either completes the goal or writes the next focus and continues.",
   "type": "module",
   "main": "./index.js",

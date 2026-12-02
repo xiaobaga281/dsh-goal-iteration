@@ -10,7 +10,7 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { shortHash } from '../artifacts.js'
+import { shortHash, loadManifest, saveManifest } from '../artifacts.js'
 
 // Tests must not append to the real decision trail in the user's ~/.dsh.
 process.env.DSH_GOAL_ITERATION_DIAG = '0'
@@ -917,6 +917,53 @@ test('the verifier input carries the anchor, the focus, the round and the eviden
   assert.ok(seen.includes('先接上 3 个核心指标'))
   assert.ok(seen.includes('第 1 / 8 轮'))
   assert.ok(seen.includes('接上了 revenue / users / churn 三个指标'))
+})
+
+test('a scan failure parks the pass and never overwrites the real sidecar', async () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'gi-scan-fail-'))
+  try {
+    writeFileSync(join(cwd, 'report.txt'), 'the real report')
+    const goalId = 'goal-scan-fail'
+    const events = artifactEvents(cwd).map((event) => event.type === 'goal/change'
+      ? { ...event, data: { ...event.data, goal: { ...event.data.goal, id: goalId } } }
+      : event)
+    // `scanArtifacts` is the only consumer of this event's `data` that runs
+    // before the verifier prompt. A one-shot getter makes the scan throw for
+    // the test while later evidence collection still reads a harmless call.
+    let reads = 0
+    const bomb = { seq: 3.2, type: 'tool/call' }
+    Object.defineProperty(bomb, 'data', {
+      get() {
+        reads += 1
+        if (reads === 1) throw new Error('scan boom')
+        return { name: 'bomb', arguments: '{}' }
+      },
+    })
+    events.push(bomb)
+    const before = [{
+      id: 'a1',
+      path: join(cwd, 'report.txt'),
+      kind: 'text',
+      hash: shortHash('the real report'),
+      size: 14,
+      status: 'fresh',
+      relevant: true,
+      readback: true,
+      round: 1,
+    }]
+    saveManifest('s1', before, goalId)
+    const h = harness({
+      goal: makeGoal({ id: goalId }),
+      events,
+      reply: '{"anchorHits":["12 个指标全部接上真实数据源"],"passed":true,"reason":"看起来都接上了"}',
+    })
+    await runTurn(h)
+    assert.equal(h.calls.some(([name]) => name === 'complete'), false, 'a failed scan cannot complete the goal')
+    assert.ok(h.calls.some(([name, message]) => name === 'warn' && String(message).includes('artifact scan failed')))
+    assert.deepEqual(loadManifest('s1', goalId), before, 'the previous sidecar must survive the failed scan')
+  } finally {
+    rmSync(cwd, { recursive: true, force: true })
+  }
 })
 
 test('a pass blocked only by an unread artifact gets one closure, never a new goal round', async () => {

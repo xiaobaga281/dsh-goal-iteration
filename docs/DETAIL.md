@@ -71,7 +71,7 @@ session append cannot reenter while another append is being published
 `MARK` 五段：`【锚点·逐字不改】` / `【上轮遗留】` / `【本轮焦点】` / `【上轮判决】` / `【验收】`。
 
 - `parseObjective` 按标记切分，找不到 `【锚点·逐字不改】` 就整段当锚点、其余为空（兼容裸目标和旧三段、四段）。`verdict` 段用 `parseVerdict` 反向读：首行查 `VERDICT` 表（通过 / 未通过 / 停机 / 验证器故障）得 kind，`[路由] ` 前缀行得 route，其余是 reason；读不出 kind 就当没有判决，不猜。
-- `composeObjective` **只有账本让位**：锚点、焦点（含 notice 行）、判决段、验收全文写入，账本按剩余空间逐条填，放不下的压成 `（另有 N 条未逐条列出：…）` 或空间不够时 `（另有 N 条未逐条列出，见会话日志）`。预留了短尾行的空间，所以合成结果不会超 cap；只有锚点本身超 cap 时才会触发最后的 `slice`。`composeVerdict` 把判决压成四行以内（`kind` / `对应锚点：a｜b`（超 `ANCHOR_LINE_MAX_CHARS = 80` 截 `…`）/ 理由（超 `VERDICT_MAX_CHARS = 200` 截断加 `…`，是先让位的那个）/ `[路由]`），它的长度计入 `fixed`，跟 notice 一样优先于账本。
+- `composeObjective` **锚点永不缩短**：锚点、焦点（含 notice 行）、判决段、验收先写入，账本按剩余空间逐条填，放不下的压成 `（另有 N 条未逐条列出：…）` 或空间不够时 `（另有 N 条未逐条列出，见会话日志）`。锚点未超 cap 时预留短尾行空间，可选尾部再按 cap 截断；锚点本身超 cap 时不做 `slice`，整份目标允许超预算，交宿主自己的上限裁决。`composeVerdict` 把判决压成四行以内（`kind` / `对应锚点：a｜b`（超 `ANCHOR_LINE_MAX_CHARS = 80` 截 `…`）/ 理由（超 `VERDICT_MAX_CHARS = 200` 截断加 `…`，是先让位的那个）/ `[路由]`），它的长度计入 `fixed`，跟 notice 一样优先于账本。
 - `notice` 是焦点段上方的一行：预算（剩 2 轮 / 最后一轮）或停滞 / 预算用尽。执行模型每轮通过宿主的 `<goal_round>` 读到它。
 - `findAnchor` 只认该 goal 首个 `create`，`edit` 事件里的锚点永远不读。
 - `unparkObjective(text, cap)` 是恢复时的归一化：认出焦点段开头的四种停机标记，`stalled` / `budget` 保留焦点（下一步本来就在），`stopped` / `error` 用账本当焦点（`逐条销账：…`），并且丢掉判决段——那一轮已经在对话流里显示过了。没有标记就原样返回（`changed: false`）。
