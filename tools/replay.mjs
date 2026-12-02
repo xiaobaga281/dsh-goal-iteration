@@ -28,7 +28,7 @@ const WORDS = {
  * Pull `resolveRow` out of the shipped bundle. It is the one decision the row
  * still makes, so the tool reads it from the source instead of copying it.
  */
-export function loadRowRule(pluginDir = join(HERE, '..')) {
+function loadRowRule(pluginDir = join(HERE, '..')) {
   const source = readFileSync(join(pluginDir, 'client.js'), 'utf8')
   const start = source.indexOf('const resolveRow = ')
   const end = source.indexOf('const Divider = memo(', start)

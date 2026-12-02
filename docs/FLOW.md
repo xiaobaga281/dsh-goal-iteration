@@ -45,7 +45,13 @@ turn N 结束
       回复必须同时满足：JSON 可解析、anchorHits 至少一条逐字出现在锚点里
       不满足 → 同一路由带着补充要求再问一次 → 仍不满足 → 视同验证器坏
   → 判决：
-     passed 且账本空      → goals.complete  → 目标收工，不再有下一轮
+     passed 且账本空、关键 criterion 全 met → goals.complete → 目标收工，不再有下一轮
+     passed 但 Host 门发现证据缺口（目标已达成） → 同快照一次 closure：
+        补读缺失文本产物 / 核对 artifactRefs / 重判同一目标
+        closure 成功 → goals.complete
+        closure 判定目标未达成 → 用其 criteria/ledger 走正常续轮或停机
+        closure 失败 / 超时 → park「目标已达成 · 证据待补」，不 resume、不占新轮
+        图片/二进制缺口 → park「目标已达成 · 待人工确认」
      未通过 + 有焦点      → goals.edit（改写 objective：锚点 + 账本 + 焦点[+预算提示] + 验收）
                             goals.resume（重新 arm）
                             → 驱动看到 revision 变化 → 再次 requestDrive
@@ -101,6 +107,8 @@ Continue working toward the objective in this same session. …
 | `goal/changed` | 事件 | 观察目标被谁改成了什么；也在这里改两件不属于自己的事：目标上限向配置的 `maxRounds` 跟进（`create` 必对齐；`resume` 时人调大了数字也在这里跟进），`resume` 时把目标里残留的停机标记归一化——两者合成同一笔 edit |
 
 `turn/end` 里还有两条必须遵守的：`reason.kind === 'aborted' | 'max-tokens' | 'error'` 时**不审计**（那不是我刚干完的活）；同一条 turn 只能审计一次。
+
+2.28.3 起，`turn/end` 只做同步预检并把验证登记为 pending；真正的启动点是 `agent/status` 的 `idle` 转换。插件用 `prepend` 先于 goal round driver 把 pending 交给 `agent.runMaintenance`，所以 `agent.whenIdle()` 会一直等到验证结束：headless runner 的 `whenIdle` → `sessions.flush` → `io.exit` 都排在验证之后，不再出现 `ctx.llm` / `ctx.goals` 的 `inactive context`。driver 同一次 idle 里的 `requestDrive` 看到目标已被 disarm，不会抢开下一轮；验证完成后 `resume` 才重新 arm。判决为 iterate 时，验证器会等到下一轮 goal message 进入 `inbox.nextTurn` 才结束 maintenance；随后 `runMaintenance` 的 wake latch 直接启动下一轮，headless 的 `whenIdle` 继续等待，不会在 `resume` 与 reservation 之间退出。
 
 ## 七、那一行该画在哪、什么时候画
 
@@ -169,7 +177,7 @@ Continue working toward the objective in this same session. …
 
 宿主不知道插件设的 `maxRounds`——2.20 起这个不对称被抹掉了：`create` 时插件把宿主的 `maxGoalRounds` 用 `goals.edit` 对齐成同一个 M（`edit` 对 `activation` 中性，不会把 armed 打成 disarmed），宿主注入的 `Round: 3/8` 与插件写进目标的「第 3 / 8 轮」从此是一个数。预算本身仍要写进**目标本身**：`composeObjective` 的 `notice` 行放在焦点上方，宿主每轮 `<goal_round>` 把目标全文念给执行模型。
 
-目标上限向配置跟进的规则（`budgetPatch`，2.23.1）：`create` 必对齐；之后每次 `resume` 与每次审计开头都比对一次，配置比目标上限大就抬上去；**永远不低于已用轮数**——宿主的 `resume` 在 `roundsStarted >= maxGoalRounds` 时活体和回放都抛，UI 又没有改上限的出口，压下去就再也点不动。反过来，用满停机时 `parkPatch` 会在同一笔 `edit` 里给目标留一轮余量（`roundsStarted + 1`，正常停机与验证器崩溃两条路径都走它），所以「预算用完」之后：把数字调大再点播放 → `resume` 时上限跟进、立刻按新预算续跑；不调数字直接点播放 → 恰好多跑一轮（`Round: 9/9`）再停；运行中调大 → 下一次审计开头先抬上限，再告诉验证器、再写目标提示，一轮里不会出现两个 M。停机期间宿主自己的目标条会显示 `8/9`，那一位就是留给播放键的余量。
+目标上限向配置跟进的规则（`budgetPatch`，2.28.2）：`create_goal` 显式给的 `max_goal_rounds` 优先保留；只有仍带宿主默认 `256` 的目标在 `create` 时对齐到配置；之后每次 `resume` 与每次审计开头都比对一次，配置比目标上限小就下压，但**永远不低于已用轮数**——宿主的 `resume` 在 `roundsStarted >= maxGoalRounds` 时活体和回放都抛，UI 又没有改上限的出口，压下去就再也点不动。配置比目标上限大时不再改写一个正在跑的小上限；只有这个插件因预算停机、人把数字调大后点播放，`resume` 才把上限抬到新配置。反过来，用满停机时 `parkPatch` 会在同一笔 `edit` 里给目标留一轮余量（`roundsStarted + 1`，正常停机与验证器崩溃两条路径都走它），所以「预算用完」之后：把数字调大再点播放 → `resume` 时上限跟进、立刻按新预算续跑；不调数字直接点播放 → 恰好多跑一轮（`Round: 9/9`）再停。停机期间宿主自己的目标条会显示 `8/9`，那一位就是留给播放键的余量。
 
 - 剩 2 轮：`（预算：还剩 2 轮（下一轮是第 N / M 轮），请开始收口，不要再铺新的面）`
 - 剩 1 轮：`（预算：下一轮是最后一轮（第 N / M 轮），本轮请收口，缺口如实写进自述）`
@@ -191,3 +199,4 @@ Continue working toward the objective in this same session. …
 以上四种都会在目标里留下**对应那一种**的停机标记。2.20 起恢复（`resume`）时插件认这些标记并把它们抹掉：`stalled` / `budget` 的焦点本来就是下一步，原样留下；`stopped` / `error` 没有可信的下一步，就把账本变成焦点（`逐条销账：…`，让人接手时知道第一件事是逐条处理这些）。人自己改写的目标没有标记，恢复时一个字都不动。
 
 `block` 只在一种情况下出现：执行模型自己调 `update_goal blocked`。那是它的诚实信号，插件不审计那一轮，前端画红色「目标受阻」。
+

@@ -133,7 +133,6 @@ test('a round is folded from the message that opens it, and closed by its turn',
 })
 
 test('landed belongs to the round whose own audit rewrote the objective', () => {
-  const objective = composeObjective({ anchor: ANCHOR, focus: '先接上 3 个核心指标' }, 2000)
   const next = composeObjective({ anchor: ANCHOR, focus: '接上剩下 9 个指标' }, 2000)
   const state = foldAll([
     goalChange('create', ANCHOR),
@@ -473,6 +472,11 @@ test('a new goal carries the configured round budget, so Round: n/M and the obje
   const same = harness({ goal: goalOf({ maxGoalRounds: 8, revision: 1 }) })
   await emitAll(same, 'goal/changed', { agent: { session: same.session }, change: { operation: 'create', goal: same.state.goal } })
   assert.deepEqual(same.calls.filter(([name]) => name === 'edit'), [])
+  // An explicit ceiling smaller than the configured default is the caller's
+  // contract, not a stale host default; it must survive creation.
+  const explicit = harness({ goal: goalOf({ maxGoalRounds: 4, revision: 1 }) })
+  await emitAll(explicit, 'goal/changed', { agent: { session: explicit.session }, change: { operation: 'create', goal: explicit.state.goal } })
+  assert.deepEqual(explicit.calls.filter(([name]) => name === 'edit'), [])
   // A clear says nothing about a budget.
   const cleared = harness({ goal: { ...goalOf(), phase: 'complete' } })
   await emitAll(cleared, 'goal/changed', { agent: { session: cleared.session }, change: { operation: 'clear', cleared: { id: GOAL, revision: 9 } } })
@@ -557,9 +561,10 @@ test('a budget raised while parked is written on resume, in the same edit as the
 
 test('a budget raised while the goal runs takes effect at the next audit, before the verifier is told', async () => {
   const objective = composeObjective({ anchor: ANCHOR, focus: '先接上 3 个核心指标' }, 2000)
-  // Round 8 of 8 would park on budget; the person raised it to 10 in between.
+  // A goal still carrying the host default follows the budget the person
+  // raised; an explicit smaller ceiling is handled by the create test above.
   const h = harness({
-    goal: goalOf({ objective, revision: 2, roundsStarted: 8, maxGoalRounds: 8 }),
+    goal: goalOf({ objective, revision: 2, roundsStarted: 8, maxGoalRounds: 256 }),
     events: [],
     projection: projectionOf(8, 9, objective),
     config: { maxRounds: 10 },

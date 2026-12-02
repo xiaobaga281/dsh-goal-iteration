@@ -36,7 +36,7 @@
 import { createRequire } from 'node:module'
 import { appendFileSync, existsSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { join } from 'node:path'
 import {
   artifactSection,
   gateVerdict,
@@ -75,6 +75,7 @@ import {
   routeStillBroken,
   goalHistory,
   detectStall,
+  parkedObjective,
   PARK,
   emptyRounds,
   foldRounds,
@@ -680,6 +681,73 @@ export function apply(ctx, config) {
   function unsee(session, key) {
     verified.get(session)?.delete(key)
   }
+
+  /** Wait until the goal round driver has queued the next round, if it is going to. */
+  async function waitForQueuedGoalRound(agent, timeoutMs = 2000) {
+    if (agent.inbox === undefined) return false
+    const queued = () => agent.inbox.nextTurn.some(message => message?.source?.kind === 'goal')
+    if (queued()) return true
+    const deadline = Date.now() + timeoutMs
+    while (Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 10))
+      if (queued()) return true
+    }
+    return false
+  }
+
+  /**
+   * Verifications that finished their synchronous prelude at `turn/end` and
+   * are waiting for the agent's true idle phase. The host's `runMaintenance`
+   * is the only hook that keeps `agent.whenIdle()` pending for work which is
+   * not another turn: a one-shot headless runner exits as soon as `whenIdle`
+   * resolves, so a bare fire-and-forget verifier loses its `llm` / `goals`
+   * services to `inactive context`. Maintenance keeps the session alive until
+   * the verdict lands, while the public status stays `idle`.
+   */
+  const pendingVerifications = new WeakMap()
+
+  /** Start one pending verification as a maintenance task, or leave it for the next idle transition. */
+  function startPendingVerification(agent) {
+    const pending = pendingVerifications.get(agent)
+    if (pending === undefined || pending.started) return
+    if (agent.id !== undefined && ctx.agents.get(agent.id) !== agent) {
+      pendingVerifications.delete(agent)
+      return
+    }
+    pending.started = true
+    const finish = () => pendingVerifications.delete(agent)
+    const fail = (error) => {
+      finish()
+      warn(`verification maintenance failed for agent "${agent.id ?? '?'}": ${error?.message ?? error}`)
+    }
+    if (typeof agent.runMaintenance !== 'function') {
+      // Older hosts and the test harness have no maintenance phase; preserve
+      // the old fire-and-forget path instead of dropping the audit.
+      finish()
+      void pending.run().catch(fail)
+      return
+    }
+    try {
+      void agent.runMaintenance(async () => {
+        try {
+          await pending.run()
+        } finally {
+          finish()
+        }
+      }).catch(fail)
+    } catch {
+      // Another maintenance task or the turn driver still owns the agent.
+      // `agent/status` will call us again at the next idle transition; the
+      // whenIdle fallback covers a host that does not emit that event.
+      pending.started = false
+      const retry = () => {
+        if (pendingVerifications.get(agent) === pending) startPendingVerification(agent)
+      }
+      if (typeof agent.whenIdle === 'function') void agent.whenIdle().then(retry, retry)
+      else setTimeout(retry, 25)
+    }
+  }
+
   /** Whether the configured route is currently remembered as broken. */
   function routeBroken(key, now = Date.now()) {
     const entry = brokenRoutes.get(key)
@@ -755,26 +823,37 @@ export function apply(ctx, config) {
   }), 'goal-iteration: completion guard')
 
   // ---- the goal's round budget ------------------------------------------------
+  /** The host's ceiling when `create_goal` omitted `max_goal_rounds`. */
+  const HOST_DEFAULT_MAX_ROUNDS = 256
+
   /**
    * The goal carries its own round ceiling (`maxGoalRounds`), and the host
-   * prints `Round: n/M` from it. The objective carries the same budget as
-   * prose; letting the two come from different numbers made every round read
-   * "8 of 256" next to a note about eight rounds. So the goal's ceiling follows
-   * the configured budget — with one limit: never below what the goal has
-   * already spent.
+   * prints `Round: n/M` from it. The configured `maxRounds` is the default for
+   * goals that still carry the host default, and a ceiling for goals that ask
+   * for more — it is not a floor that overwrites a smaller explicit value.
    *
-   * The limit is the host's, not a taste. `resume` is refused while
-   * `roundsStarted >= maxGoalRounds`, live and again in replay, and nothing in
-   * the UI can raise the ceiling; a goal whose ceiling came down under its
-   * spend could never be played again. A budget raised mid-run is picked up at
-   * the next audit or resume, whichever comes first; a budget lowered below
-   * the spend leaves the ceiling where it is.
+   * `create_goal` may pass `max_goal_rounds: 4`; that is the caller's contract
+   * and survives the audit. A goal with the host default (256) is aligned to
+   * the configured budget, and a configuration lowered below a goal's own
+   * ceiling still takes effect (but never below what the goal already spent:
+   * the host refuses `resume` at `roundsStarted >= maxGoalRounds`).
+   *
+   * The one exception is a goal this plugin parked for budget and the person
+   * then raised the configured budget: `resume` lifts the ceiling so play is
+   * admitted at the new number. That is recovery, not a silent rewrite of a
+   * running goal's explicit budget.
    */
-  function budgetPatch(goal, cfg) {
+  function budgetPatch(goal, cfg, operation = 'audit') {
     const own = Number(goal.maxGoalRounds)
     const spent = Number(goal.roundsStarted)
-    if (own === cfg.maxRounds || !(cfg.maxRounds > spent)) return {}
-    return { maxGoalRounds: cfg.maxRounds }
+    if (!(cfg.maxRounds > spent)) return {}
+    if (own === cfg.maxRounds) return {}
+    if (own === HOST_DEFAULT_MAX_ROUNDS) return { maxGoalRounds: cfg.maxRounds }
+    if (cfg.maxRounds < own) return { maxGoalRounds: cfg.maxRounds }
+    if (operation === 'resume' && parkedObjective(String(goal.objective ?? '')).kind === 'budget') {
+      return { maxGoalRounds: cfg.maxRounds }
+    }
+    return {}
   }
 
   /**
@@ -830,7 +909,7 @@ export function apply(ctx, config) {
     const operation = change.operation
     if (operation !== 'create' && operation !== 'resume') return
     const cfg = currentConfig()
-    const patch = budgetPatch(goal, cfg)
+    const patch = budgetPatch(goal, cfg, operation)
     let kind = ''
     if (operation === 'resume') {
       const unparks = unparkObjective(String(goal.objective ?? ''), cfg.maxObjectiveChars)
@@ -868,6 +947,34 @@ export function apply(ctx, config) {
   }
 
   /**
+   * Park a goal that the verifier judged MET, but whose current snapshot cannot
+   * prove yet. This is deliberately not an iteration: no nextFocus, no resume,
+   * no new goal round. The person sees a finished target with the exact proof
+   * gap, and can add evidence / confirm a visual instead of watching the same
+   * audit burn another round.
+   */
+  function parkEvidenceGap(agent, goalId, expectedRevision, verdict, anchor, acceptance, round, auditedTurn, route, label, gate) {
+    const problems = Array.isArray(gate?.problems) ? gate.problems : []
+    const detail = problems.map(item => item.message).slice(0, 4).join('；')
+    const reason = `${label}${detail === '' ? '' : `：${detail}`}${verdict.reason === '' ? '' : `。${verdict.reason}`}`
+    const parked = {
+      ...verdict,
+      passed: false,
+      outcome: 'MET',
+      nextFocus: '',
+      nextFocusCriterion: '',
+      left: [],
+      leftSpecified: true,
+      ledgerItems: [],
+      ledgerSpecified: true,
+      reason,
+      auditNotice: `（${label}${detail === '' ? '' : `：${detail}`}；不再开新轮，补证据或确认后按播放继续）`,
+      auditFocus: '目标已达成；先补证据或人工确认，不重新铺开工作。',
+    }
+    return applyVerdict(agent, goalId, expectedRevision, parked, anchor, [], acceptance, round, auditedTurn, route)
+  }
+
+  /**
    * Write one verdict back into the live goal, CAS-checked against its id and
    * revision. `route` is the verifier that answered, written into the objective
    * next to the reason: the person reading the row can then tell a strict audit
@@ -898,15 +1005,40 @@ export function apply(ctx, config) {
     // at all — what the goal already carried. An explicit empty `left` is a
     // resolution, not an omission: otherwise a verifier that closes every
     // carried item could never let the goal pass.
-    const nextCarried = verdict.leftSpecified === true ? verdict.left : carried
+    //
+    // 2.28: when the verdict carries `criteria` + `ledger`, a ledger item bound
+    // to a met criterion is closed by the Host, not by the verifier remembering
+    // to restate `left: []`. That removes the "old ledger blocks a finished
+    // goal" round without weakening the ledger for unbound work.
+    const criteria = Array.isArray(verdict.criteria) ? verdict.criteria : []
+    const metCriteria = new Set(criteria.filter(item => item.status === 'met').map(item => item.id))
+    const structuredLedger = verdict.ledgerSpecified === true && Array.isArray(verdict.ledgerItems)
+    const structuredCarried = structuredLedger
+      ? verdict.ledgerItems
+        .filter(item => item.blocking !== false)
+        .filter(item => !(item.criterionId !== '' && metCriteria.has(item.criterionId)))
+        .map(item => item.text)
+      : []
+    const nextCarried = structuredLedger
+      // `ledger` is authoritative, but a contradictory `left` still names work:
+      // keep both rather than letting one field silently erase the other.
+      ? [...new Set([...structuredCarried, ...(verdict.leftSpecified === true ? verdict.left : [])])]
+      : (verdict.leftSpecified === true ? verdict.left : carried)
     const nextAcceptance = verdict.acceptance.length > 0 ? verdict.acceptance : acceptance
-    // "left must be empty to pass" is written in the prompt; this makes it true
-    // whatever the model does. A pass with open items is re-read as a fail.
-    const effective = verdict.passed && nextCarried.length > 0
+    const allCriticalMet = criteria.length > 0
+      && !criteria.some(item => item.critical !== false && item.status !== 'met')
+    // A pass with open items is still re-read as a fail. But a focus that
+    // points at no unmet criterion is a perfectionist "one more polish", not a
+    // next round: drop it and park instead of spending a round on it.
+    const unmetIds = new Set(criteria.filter(item => item.status !== 'met').map(item => item.id))
+    const criticalUnmet = criteria.filter(item => item.critical !== false && item.status !== 'met')
+    const focusBound = verdict.nextFocusCriterion === ''
+      || (criteria.length > 0 && unmetIds.has(verdict.nextFocusCriterion))
+    const effective = verdict.passed && (nextCarried.length > 0 || criticalUnmet.length > 0)
       ? {
         ...verdict,
         passed: false,
-        reason: `${verdict.reason}（账本仍有 ${nextCarried.length} 项未结，不允许通过）`.trim(),
+        reason: `${verdict.reason}（${nextCarried.length > 0 ? `账本仍有 ${nextCarried.length} 项未结` : `有 ${criticalUnmet.length} 条关键验收未成立`}，不允许通过）`.trim(),
       }
       : verdict
 
@@ -956,25 +1088,31 @@ export function apply(ctx, config) {
     // focus turns "one more round of closing out" into "paused again", which the
     // person then has to resume by hand — round after round. The ledger is the
     // fallback focus, because closing it is exactly the work that is left.
-    const effectiveFocus = effective.nextFocus !== ''
+    const effectiveFocus = effective.nextFocus !== '' && focusBound && !allCriticalMet
       ? effective.nextFocus
-      : (nextCarried.length > 0
+      : (nextCarried.length > 0 && !allCriticalMet
         ? `逐条销账：${nextCarried.slice(0, 6).join('；')}`
-        : '')
+        : (criticalUnmet.length > 0
+          ? `逐条补齐：${criticalUnmet.slice(0, 6).map(item => item.statement || item.id).join('；')}`
+          : ''))
     const stopped = effectiveFocus === ''
       ? 'no next focus'
       : (round >= roundCap(current, cfg)
         ? 'budget reached'
         : (stall.stalled ? 'stalled' : ''))
     if (stopped !== '') {
-      const notice = stopped === 'stalled'
-        ? `${PARK.stalled}账本已连续 ${cfg.stallRounds} 轮无变化，前几轮的焦点一项都没推进，需人决定方向）`
-        : stopped === 'budget reached'
-          ? `${PARK.budget}已用满 ${roundCap(current, cfg)} 轮，停在这里等人接手）`
-          : ''
-      const focus = stopped === 'no next focus'
-        ? `${PARK.stopped}上面这些就是要接着做的）`
-        : effectiveFocus
+      const notice = typeof effective.auditNotice === 'string' && effective.auditNotice !== ''
+        ? effective.auditNotice
+        : (stopped === 'stalled'
+          ? `${PARK.stalled}账本已连续 ${cfg.stallRounds} 轮无变化，前几轮的焦点一项都没推进，需人决定方向）`
+          : stopped === 'budget reached'
+            ? `${PARK.budget}已用满 ${roundCap(current, cfg)} 轮，停在这里等人接手）`
+            : '')
+      const focus = typeof effective.auditFocus === 'string' && effective.auditFocus !== ''
+        ? effective.auditFocus
+        : (stopped === 'no next focus'
+          ? `${PARK.stopped}上面这些就是要接着做的）`
+          : effectiveFocus)
       try {
         const objective = composeObjective(
           {
@@ -1075,7 +1213,7 @@ export function apply(ctx, config) {
     // this audit on — before the verifier is told the ceiling and before the
     // objective's own budget note is written, so the host's `Round: n/M` and
     // the note never disagree within one round.
-    const budget = budgetPatch(goal, cfg)
+    const budget = budgetPatch(goal, cfg, 'audit')
     if (budget.maxGoalRounds !== undefined) {
       const fresh = editGoal(agent, goal, budget)
       if (fresh !== undefined) {
@@ -1143,7 +1281,7 @@ export function apply(ctx, config) {
     const acceptance = current.acceptance
     trace({ step: 'verify-start', turn, auditedTurn, round, goalId, revision: expectedRevision })
 
-    ;(async () => {
+    const run = async () => {
       let usedRoute = ''
       try {
         // Let the round's own writes become durable first: a verdict has to be
@@ -1315,7 +1453,13 @@ export function apply(ctx, config) {
               : audit.manifest.filter(item => item.relevant
                 && (item.kind === 'text' || item.kind === 'html' || item.kind === 'document')
                 && !toolkit.readIds.has(item.id))
-            if (unread.length > 0 && readRetried === false) {
+            // When the verdict already says the goal is met, the Host gate plus
+            // one closure owns the proof gap. Re-asking here would spend the
+            // same tokens twice before that closure even starts.
+            const gateWillClose = cfg.artifactCheck
+              && parsed !== undefined
+              && normalizeVerdict(parsed).passed === true
+            if (unread.length > 0 && readRetried === false && !gateWillClose) {
               readRetried = true
               readRetryNote = `\n\n【补充要求】你还没有读取本轮相关产物：${unread.map(item => `${item.id}（${item.path}）`).join('、')}。请先逐个调用 read_artifact 读到正文，再给最终判决；只 list_artifacts 不算审查。`
               trace({
@@ -1356,37 +1500,52 @@ export function apply(ctx, config) {
         // a paraphrase is dropped here, after having served its purpose above.
         const parsed = normalizeVerdict(extractJson(text))
         const quoted = { ...parsed, anchorHits: quoteAnchor(parsed.anchorHits, anchor) }
+        // Semantic MET is stricter than `passed:true`: a verifier that still
+        // leaves a carried ledger item or a critical criterion open has not
+        // actually met the goal. That case must go through the normal ledger
+        // path, not the evidence closure, or parking it would erase the work.
+        const quotedMet = new Set(
+          (Array.isArray(quoted.criteria) ? quoted.criteria : [])
+            .filter(item => item.status === 'met')
+            .map(item => item.id),
+        )
+        const quotedOpen = quoted.ledgerSpecified === true
+          ? [...new Set([
+            ...quoted.ledgerItems
+              .filter(item => item.blocking !== false)
+              .filter(item => !(item.criterionId !== '' && quotedMet.has(item.criterionId)))
+              .map(item => item.text),
+            ...(quoted.leftSpecified === true ? quoted.left : []),
+          ])]
+          : (quoted.leftSpecified === true ? quoted.left : carried)
+        const quotedCriticalUnmet = (Array.isArray(quoted.criteria) ? quoted.criteria : [])
+          .filter(item => item.critical !== false && item.status !== 'met')
+        const semanticMet = quoted.passed === true
+          && quotedOpen.length === 0
+          && quotedCriticalUnmet.length === 0
         // The Host gate, not the prompt, is what makes a pass mean "the current
         // artifact state supports it". A write with no read-back, a changed or
         // deleted tracked file, or a missing artifactRef stops the pass here.
         const verdict = cfg.artifactCheck
           ? gateVerdict(quoted, { manifest: audit.manifest, writes: audit.writes, verifierReads: toolkit?.readIds })
           : quoted
-        // A pass the gate refused only because the verifier skipped some
-        // relevant files must not park the goal: the next round has one clear
-        // job — read every one of them, then decide again.
-        if (cfg.artifactCheck && quoted.passed === true && verdict.passed === false && toolkit !== undefined) {
-          const unread = audit.manifest.filter(item => item.relevant
-            && (item.kind === 'text' || item.kind === 'html' || item.kind === 'document')
-            && !toolkit.readIds.has(item.id))
-          if (unread.length > 0 && String(verdict.nextFocus ?? '').trim() === '') {
-            verdict.nextFocus = `逐个 read_artifact 读取相关产物后再判决：${unread.map(item => `${item.id}（${item.path}）`).join('、')}`
-          }
-        }
         // A scan that could not run cannot prove the artifacts are current. Do
         // not turn that into a pass, and do not save the empty manifest over the
         // real one: the next round needs the history this one failed to read.
         if (cfg.artifactCheck && auditError !== '' && verdict.passed === true) {
           verdict.passed = false
           verdict.reason = `${verdict.reason}${verdict.reason === '' ? '' : ' '}（产物检查：本轮产物扫描失败，无法确认当前状态）`
-        }
-        if (verdict.passed !== quoted.passed) {
-          trace({
-            step: 'artifact-gate',
-            turn,
-            round,
-            reason: verdict.reason.slice(-200),
-          })
+          verdict.gate = {
+            ok: false,
+            failureClass: 'EVIDENCE_GAP',
+            blocking: true,
+            repairable: false,
+            allowPass: false,
+            outcomeMet: true,
+            review: false,
+            problems: [{ code: 'SCAN_ERROR', message: '本轮产物扫描失败，无法确认当前状态' }],
+            affectedArtifacts: [],
+          }
         }
         if (cfg.artifactCheck && auditError === '') saveManifest(session.id, audit.manifest, goalId)
         // A verdict that cites files which are not there is not evidence, it is
@@ -1396,13 +1555,179 @@ export function apply(ctx, config) {
         const citations = verifyCitedPaths(verdict.reason, existsSync)
         const cited = citations.missing.length === 0
           ? verdict
-          : { ...verdict, passed: false, reason: citations.reason }
+          : {
+            ...verdict,
+            passed: false,
+            reason: citations.reason,
+            gate: {
+              ...(verdict.gate ?? {}),
+              ok: false,
+              failureClass: 'EVIDENCE_GAP',
+              blocking: true,
+              repairable: true,
+              allowPass: false,
+              outcomeMet: true,
+              review: false,
+              problems: [
+                ...(verdict.gate?.problems ?? []),
+                { code: 'CITED_PATH_MISSING', message: `判决引用的路径不存在：${citations.missing.slice(0, 4).join('、')}` },
+              ],
+              affectedArtifacts: verdict.gate?.affectedArtifacts ?? [],
+            },
+          }
         if (citations.missing.length > 0) {
           trace({ step: 'cited-path-missing', turn, round, missing: citations.missing.slice(0, 6) })
         }
-        const outcome = applyVerdict(agent, goalId, expectedRevision, cited, anchor, carried, acceptance, round, auditedTurn, usedRoute)
-        trace({ step: 'verdict', turn, round, passed: cited.passed, anchorHits: cited.anchorHits, outcome })
+        // A pass the gate refused is not automatically "goal not met". In 2.28
+        // the verifier's semantic pass is kept separate: a repairable evidence
+        // gap gets exactly one closure pass on the same snapshot; it never
+        // becomes a new goal round. A visual-only gap goes to human review; a
+        // non-repairable gap parks with the exact proof that is missing.
+        const gate = cited.gate ?? (semanticMet && cited.passed === false
+          ? {
+            ok: false,
+            failureClass: 'EVIDENCE_GAP',
+            blocking: true,
+            repairable: false,
+            allowPass: false,
+            outcomeMet: true,
+            review: false,
+            problems: [{ code: 'GATE_UNCLASSIFIED', message: cited.reason }],
+            affectedArtifacts: [],
+          }
+          : undefined)
+        let finalVerdict = cited
+        let finalRoute = usedRoute
+        if (cfg.artifactCheck && semanticMet && cited.passed === false && gate !== undefined) {
+          const label = gate.review === true || gate.failureClass === 'UNREADABLE_VISUAL'
+            ? '目标已达成 · 待人工确认'
+            : '目标已达成 · 证据待补'
+          if (gate.repairable === true && gate.review !== true) {
+            const closureToolkit = cfg.artifactTools && audit.manifest.length > 0
+              ? createArtifactToolkit({ manifest: audit.manifest, root: workspace, cfg, round: round === 0 ? 1 : round, trace })
+              : undefined
+            const detail = gate.problems.map(item => `- ${item.message}`).join('\n')
+            const closureInput = `${input}\n\n【收口】你上一轮已经判定目标满足（passed=true），但 Host 的产物闸门发现以下证据缺口：\n${detail}\n\n这不是新的工作轮次。只允许做三件事：\n1. 用 read_artifact 读取上面点名的缺失文本产物；\n2. 核对 artifactRefs 的 id 与当前 hash；\n3. 对同一个目标重新给出最终判决。\n不要提出新工作、不要扩大范围、不要写文件、不要重写验收清单。\n如果补读后目标仍成立，passed=true，left 必须是空数组；如果发现目标其实不成立，passed=false 并在 reason 说明哪条验收不成立。\n输出与上一轮相同的 JSON。`
+            const closureController = new AbortController()
+            const closureTimeout = attemptTimeoutMs(cfg, closureInput.length)
+            const closureTimer = setTimeout(() => closureController.abort(), closureTimeout)
+            try {
+              const reply = await callVerifier(ctx, used, cfg, closureInput, closureController.signal, closureToolkit)
+              if (closureController.signal.aborted) throw new Error(`closure timed out after ${closureTimeout}ms`)
+              const closedRaw = normalizeVerdict(extractJson(reply.text))
+              if (closedRaw.anchorHits.length === 0) throw new Error('closure quoted no clause of the anchor')
+              const closed = { ...closedRaw, anchorHits: quoteAnchor(closedRaw.anchorHits, anchor) }
+              // The closure finishes the proof the first pass started; a read
+              // already performed by that pass stays valid evidence. Without
+              // the union, the closure re-reads some artifacts, the original
+              // pass's reads look missing, and a repairable gap parks forever.
+              const closureReadIds = new Set([
+                ...(toolkit?.readIds ?? []),
+                ...(closureToolkit?.readIds ?? []),
+              ])
+              const closedGate = cfg.artifactCheck
+                ? gateVerdict(closed, { manifest: audit.manifest, writes: audit.writes, verifierReads: closureReadIds })
+                : closed
+              // The closure may answer "actually, the target is not met". That
+              // is a semantic fail, not a proof gap: keep its ledger/criteria
+              // and let the normal verdict path decide, instead of parking it
+              // as MET and erasing the work it just named.
+              const closedMet = new Set(
+                (Array.isArray(closedRaw.criteria) ? closedRaw.criteria : [])
+                  .filter(item => item.status === 'met')
+                  .map(item => item.id),
+              )
+              const closedOpen = closedRaw.ledgerSpecified === true
+                ? [...new Set([
+                  ...closedRaw.ledgerItems
+                    .filter(item => item.blocking !== false)
+                    .filter(item => !(item.criterionId !== '' && closedMet.has(item.criterionId)))
+                    .map(item => item.text),
+                  ...(closedRaw.leftSpecified === true ? closedRaw.left : []),
+                ])]
+                : (closedRaw.leftSpecified === true ? closedRaw.left : carried)
+              const closedCriticalUnmet = (Array.isArray(closedRaw.criteria) ? closedRaw.criteria : [])
+                .filter(item => item.critical !== false && item.status !== 'met')
+              const closureSemanticMet = closedRaw.passed === true
+                && closedOpen.length === 0
+                && closedCriticalUnmet.length === 0
+              // A closure that explicitly leaves work open is not a pass. An
+              // omitted `left` after a semantically MET closure is treated as
+              // empty: the closure's job is to finish the proof, not to reopen
+              // the ledger. A semantic fail keeps whatever it returned.
+              if (closureSemanticMet && closedGate.passed === true && closedGate.leftSpecified !== true) {
+                closedGate.left = []
+                closedGate.leftSpecified = true
+              }
+              const closureOk = closureSemanticMet
+                && closedGate.passed === true
+                && closedGate.left.length === 0
+                && closedGate.gate?.review !== true
+              trace({
+                step: 'closure',
+                turn,
+                round,
+                ok: closureOk,
+                semanticMet: closureSemanticMet,
+                failureClass: gate.failureClass,
+                problems: gate.problems.map(item => item.code),
+                readIds: [...closureReadIds],
+              })
+              if (closureOk) {
+                finalVerdict = closedGate
+                finalRoute = `${usedRoute} +closure`
+              } else if (!closureSemanticMet) {
+                // The closure found the target itself unmet. Do not park it as
+                // "已达成"; carry its verdict into applyVerdict so its ledger
+                // and criteria become the next focus (or a visible stop).
+                finalVerdict = closedGate
+                finalRoute = `${usedRoute} +closure-reject`
+                trace({ step: 'closure-reject', turn, round, reason: closedGate.reason })
+              } else {
+                const closedLabel = closedGate.gate?.review === true || closedGate.gate?.failureClass === 'UNREADABLE_VISUAL'
+                  ? '目标已达成 · 待人工确认'
+                  : '目标已达成 · 证据待补'
+                const parked = parkEvidenceGap(agent, goalId, expectedRevision, closedGate, anchor, acceptance, round, auditedTurn, usedRoute, closedLabel, closedGate.gate ?? gate)
+                trace({ step: 'closure-parked', turn, round, outcome: parked })
+                warn(parked)
+                return
+              }
+            } catch (closureError) {
+              const reason = String(closureError?.message ?? closureError).slice(0, 200)
+              trace({ step: 'closure-failed', turn, round, reason })
+              const parked = parkEvidenceGap(agent, goalId, expectedRevision, cited, anchor, acceptance, round, auditedTurn, usedRoute, label, gate)
+              warn(`${parked}（收口失败：${reason}）`)
+              return
+            } finally {
+              clearTimeout(closureTimer)
+            }
+          } else {
+            const parked = parkEvidenceGap(agent, goalId, expectedRevision, cited, anchor, acceptance, round, auditedTurn, usedRoute, label, gate)
+            trace({
+              step: 'gate-parked',
+              turn,
+              round,
+              failureClass: gate.failureClass,
+              repairable: gate.repairable,
+              problems: gate.problems.map(item => item.code),
+              outcome: parked,
+            })
+            warn(parked)
+            return
+          }
+        }
+        if (cfg.artifactCheck && auditError !== '') saveManifest(session.id, audit.manifest, goalId)
+        const outcome = applyVerdict(agent, goalId, expectedRevision, finalVerdict, anchor, carried, acceptance, round, auditedTurn, finalRoute)
+        trace({ step: 'verdict', turn, round, passed: finalVerdict.passed, anchorHits: finalVerdict.anchorHits, outcome })
         warn(outcome)
+        // An iterating verdict resumes the goal. The round driver reserves the
+        // next round from a `goal/changed` listener, asynchronously; prevent a
+        // one-shot headless runner from calling `io.exit` in the gap between
+        // the resume and that reservation. Once the round is queued, the
+        // maintenance wake latch starts it before `whenIdle()` resolves.
+        if (/\biterate\b/.test(outcome) && !(await waitForQueuedGoalRound(agent))) {
+          trace({ step: 'round-wait-timeout', turn, round })
+        }
       } catch (error) {
         // A broken verifier cannot confirm anything, and leaving the goal
         // disarmed-but-active hides that from the person: it reads "in progress"
@@ -1443,10 +1768,22 @@ export function apply(ctx, config) {
           warn(`could not park the goal after verifier failure: ${pauseError?.message ?? pauseError}`)
         }
       }
-    })()
+    }
+
+    // Headless must keep the agent alive after its last turn: run the verifier
+    // as a maintenance task so `agent.whenIdle()` stays pending until the
+    // verdict has landed. In web/SDK hosts the same path simply runs it after
+    // the turn's idle transition, before any goal round is reserved.
+    pendingVerifications.set(agent, { turn, run, started: false })
+    startPendingVerification(agent)
   }
 
   ctx.effect(() => {
+    // Claim the idle transition before the goal round driver can reserve the
+    // next round: the verifier must land before the executor starts again.
+    const offIdle = ctx.on('agent/status', ({ agent, status }) => {
+      if (status === 'idle') startPendingVerification(agent)
+    }, { prepend: true })
     const off = ctx.on('session/event', (session, event) => {
       if (event.type !== 'turn/end') return
       const turn = event.data?.turn
@@ -1473,11 +1810,13 @@ export function apply(ctx, config) {
       }
     })
     const offDisposed = ctx.on('agent/disposed', ({ agent }) => {
+      pendingVerifications.delete(agent)
       verified.delete(agent.session)
       disarmAuthority(agent)
     })
     const offCreated = ctx.on('agent/created', ({ agent }) => armAuthority(agent))
     return () => {
+      offIdle()
       off()
       offGoal()
       offDisposed()

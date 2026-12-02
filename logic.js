@@ -81,10 +81,14 @@ export const DEFAULT_VERIFIER_SYSTEM = [
   '',
   '第二步，判 passed。仅当锚点每一项都能在证据里指到具体产物、TODO 没有未完成项、被移除的待办为空、且 left 为空。',
   '证据缺失、含糊、或是「已完成/已通过」这类自述，一律不算成立。',
+  'passed 只回答「锚点的目标是否已经满足」，不回答「你是不是读完了所有产物」。',
+  '如果你判断目标已经满足，但还有相关产物没读全，不要把 passed 改成 false——给 passed:true，并在 missing 里写「证据缺口：未读 a3」；Host 会做一次收口，不会开新轮。',
+  '只有目标本身不满足时才给 passed:false；没读全不是目标未完成。',
   '对写文件类工作，「产物现状」才是当前事实：状态为 stale（本轮之外被改动）、missing（已删除）、unreadable（无法读取）、unchecked（无法对账）的产物不能算完成；',
   '写入之后没有回读、没有测试/渲染/命令结果，也不能算完成——写入参数只说明写了什么，不说明磁盘上现在是什么。',
   '可以通过 list_artifacts / read_artifact 只读工具核对清单里的文本/HTML/DOCX 产物；它们只能看清单内、工作区内、非密钥、非二进制的文件（DOCX 例外：抽取正文）。',
-  '判 passed 之前，必须对【产物现状】里每个 relevant 的 text/html/docx 产物逐个调用 read_artifact 读到正文；只 list、只看摘要或只凭执行模型的回读自述都不算审查。没有逐个读过，不得判 passed。',
+  '判 passed 之前，尽量对【产物现状】里每个 relevant 的 text/html/docx 产物逐个调用 read_artifact 读到正文；如果确实读不到，passed 仍按目标是否满足来判，证据缺口写进 missing，由 Host 收口。',
+  'passed:true 只用于锚点目标本身已满足：只要还有未结账本项、或关键 criterion 尚未 met，passed 必须为 false；只有“目标已满足、仅产物证据没读全”才可 true，由 Host 做一次性收口。',
   '判 passed:false 也要先读相关产物；reason 必须引用你实际读到的正文内容，或明确指出哪一条验收在正文里不成立。不得只凭“清单没有 id/hash/状态”判内容失败——那是审计链未覆盖，不是故事或文档内容的结论。',
   'passed 为 true 时必须用 artifactRefs 引用你实际核验过的相关产物：id 来自产物现状，hash 写该行记录的完整 hash。',
   'evidence 里引用的文件路径必须真实存在：运行时会核验你写进 reason 的每一条绝对路径，指向不存在的路径直接判未通过。',
@@ -110,7 +114,8 @@ export const DEFAULT_VERIFIER_SYSTEM = [
   '不得删掉尚未成立的条目，也不得换成一套无关的标准。',
   '',
   '只输出严格 JSON，不要 markdown，不要解释：',
-  '{"passed":true或false,"reason":"判定理由，指到具体证据","anchorHits":["逐字引用的锚点片段"],"left":["本轮结束后仍未完成的事"],"nextFocus":"下一轮焦点，或空字符串","acceptance":["完整验收清单"],"missing":["仍未成立的锚点要求"],"artifactRefs":[{"id":"产物现状里的 id","hash":"该行记录的 hash"}]}',
+  '{"passed":true或false,"outcome":"MET或UNMET或UNKNOWN","reason":"判定理由，指到具体证据","anchorHits":["逐字引用的锚点片段"],"criteria":[{"id":"c1","statement":"验收条件","status":"met或unmet或unknown","critical":true}],"ledger":[{"text":"仍未完成的事","criterionId":"c1","blocking":true}],"left":["本轮结束后仍未完成的事"],"nextFocus":{"criterionId":"c1","instruction":"下一轮焦点，或空字符串"},"acceptance":["完整验收清单"],"missing":["仍未成立的锚点要求"],"artifactRefs":[{"id":"产物现状里的 id","hash":"该行记录的 hash"}]}',
+  'criteria 和 ledger 可选：有明确验收项时给出，Host 会用它把账本绑定到具体 criterion；没有就继续用 left / nextFocus 字符串。',
 ].join('\n')
 
 /** Fully resolved config. */
@@ -730,8 +735,43 @@ export function normalizeVerdict(raw) {
   const strings = (value, cap) => Array.isArray(value)
     ? value.filter(item => typeof item === 'string' && item.trim() !== '').map(item => item.trim()).slice(0, cap)
     : []
+  const nextFocusRaw = v.nextFocus
+  const nextFocus = typeof nextFocusRaw === 'string'
+    ? nextFocusRaw.trim()
+    : (nextFocusRaw !== null && typeof nextFocusRaw === 'object' && typeof nextFocusRaw.instruction === 'string'
+      ? nextFocusRaw.instruction.trim()
+      : '')
+  const nextFocusCriterion = nextFocusRaw !== null && typeof nextFocusRaw === 'object'
+    && typeof nextFocusRaw.criterionId === 'string'
+    ? nextFocusRaw.criterionId.trim()
+    : ''
+  // 2.28: a verdict may carry an explicit contract. It is optional so old
+  // verifier prompts and old goals keep working; when present, it gives the
+  // Host a stable criterion id to bind the ledger and the next focus to.
+  const criteria = Array.isArray(v.criteria)
+    ? v.criteria.filter(item => item !== null && typeof item === 'object')
+      .map((item, index) => ({
+        id: typeof item.id === 'string' && item.id.trim() !== '' ? item.id.trim() : `c${index + 1}`,
+        statement: typeof item.statement === 'string' ? item.statement.trim() : '',
+        status: item.status === 'met' || item.status === 'unmet' || item.status === 'unknown' ? item.status : 'unknown',
+        critical: item.critical !== false,
+      })).slice(0, 12)
+    : []
+  const ledgerItems = Array.isArray(v.ledger)
+    ? v.ledger.filter(item => item !== null && typeof item === 'object' && typeof item.text === 'string' && item.text.trim() !== '')
+      .map(item => ({
+        text: item.text.trim(),
+        criterionId: typeof item.criterionId === 'string' ? item.criterionId.trim() : '',
+        blocking: item.blocking !== false,
+      })).slice(0, LEDGER_CAP)
+    : []
   return {
     passed: v.passed === true,
+    // The semantic result, separate from the Host proof gate. `UNKNOWN` is not
+    // a failure: it means the verifier could not decide from this snapshot.
+    outcome: v.outcome === 'MET' || v.outcome === 'UNMET' || v.outcome === 'UNKNOWN'
+      ? v.outcome
+      : (v.passed === true ? 'MET' : 'UNMET'),
     reason: typeof v.reason === 'string' ? v.reason.trim() : '',
     // Which of the user's words this round was checked against. Kept as the
     // model wrote them; `quoteAnchor` is what decides whether they are quotes.
@@ -741,7 +781,11 @@ export function normalizeVerdict(raw) {
     // forward only when the verifier did not write the field at all; otherwise
     // a verifier that explicitly closes every carried item could never pass.
     leftSpecified: Object.hasOwn(v, 'left') && Array.isArray(v.left),
-    nextFocus: typeof v.nextFocus === 'string' ? v.nextFocus.trim() : '',
+    criteria,
+    ledgerItems,
+    ledgerSpecified: Object.hasOwn(v, 'ledger') && Array.isArray(v.ledger),
+    nextFocus,
+    nextFocusCriterion,
     acceptance: strings(v.acceptance, 6),
     missing: strings(v.missing, LEDGER_CAP),
     // What the verdict actually inspected on disk. The id is required; the

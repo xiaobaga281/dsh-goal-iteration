@@ -2,6 +2,84 @@
 
 从 2.18.2 起记（更早的版本没有留记录）。格式：版本 — 一句话；下面按「修复 / 改动 / 卫生」列。
 
+## 2.28.3 — headless 轮末验证改 maintenance，消除 inactive context
+
+2.28.0/2.28.2 的 `dsh headless` 一次性运行里，`turn/end` 后启动的 fire-and-forget 验证器会在进程退出后访问 `ctx.llm` / `ctx.goals`，报 `cannot get required service ... in inactive context`。2.27 的 active context 寿命窗口约 5.4 秒，2.28 验证器更重时直接掉出；同一时期 web/SDK 长驻进程能通过，问题集中在 headless runner 的退出生命周期。
+
+**修复**
+
+- `maybeVerify` 不再直接启动异步 IIFE：同步预检完成后把验证登记为 pending，由 `agent/status` 的 idle 转换（`prepend`）在 agent 真正空闲时用 `agent.runMaintenance` 启动。maintenance 会让 `agent.whenIdle()` 继续等待，headless 的 `whenIdle` 循环、`sessions.flush`、`io.exit` 因此都会等验证结束；web/SDK 走同一路径，验证先于下一轮 reservation。
+- 如果 idle 转换被其他 maintenance 占住，pending 保留，在该 maintenance 的 `whenIdle` 结束或下一次 idle 时重试；`agent/disposed` 清理 pending，避免对已销毁 agent 无限重试。
+- 判决为 iterate 后，验证器在 maintenance 内等到 round driver 把下一轮 goal message 放进 `inbox.nextTurn` 再返回；否则 headless 会在 `resume` 与 reservation 之间的空隙退出，第一轮判决虽已落地，第二轮却永远不跑。
+- 新增回归用例「a running agent defers its verdict to maintenance at the idle transition」：`turn/end` 时 agent 仍 running，不启动验证；idle 转换才启动 maintenance，判决完整落地。新增「an iterating verdict waits for the next goal round to enter the inbox」：判决 iterate 后 maintenance 必须等下一轮进 inbox 才结束。
+
+**实机**
+
+- headless probe（flash）：`session-6e3e157c-ffd9-4329-8bdf-38a68b81ffef`，`verify-start` → `verdict` 约 3.1 秒，`passed:true`，目标完成。
+- headless probe（reasoner，另在 probe 副本注入 8 秒验证延迟以跨过旧 5 秒窗口）：`session-56b8da42-498c-442e-b31c-806d9e201c25`，`verify-start` 23:37:48.627 → `verdict` 23:37:59.834，11.2 秒，目标完成，进程 `EXIT=0`；旧实现会在窗口外报 `inactive context`。延迟只存在于临时 probe 副本，源码与交付包未包含。
+- headless probe 多轮：`session-ac4e9fad-5a33-4b45-9cd7-472dddd80966`，第 1 轮验证 23:41:19.800 → 23:41:27.303（7.5 秒，已越过旧 5 秒窗口）判未通过并 iterate；第 2 轮在 23:41:33.941 自动开始，验证 8.3 秒后 `passed:true`，目标完成，进程 `EXIT=0`。
+- 全套 161 条测试通过（`npm test`），`npm run replay` 通过。
+
+**卫生**
+
+- 发布前清理：移除 `index.js` 未使用的 `resolve` 导入、测试里三个未使用变量、`tools/replay.mjs` 中无人引用的 `loadRowRule` 导出；`.gitignore` 补 `*.tgz`；删除 2.28.1/2.28.2 旧包。
+- 宣传图与 README 统一到 2.28.3 / 161 条测试：图内版本号与测试数、`promo/README.md`、四张 PNG 全部重渲染，README 的固定版本 CDN 链接同步指向 `@2.28.3`。
+
+## 2.28.2 — shell 产物取证与显式轮次上限
+
+2.28.1 之后的两条边界项：shell 写文件时如果只输出 `written`、不在 stdout 点名路径，产物不会进 manifest；`create_goal` 显式传 `max_goal_rounds: 4` 时会被 profile 的 `maxRounds: 8` 立刻改写。
+
+**修复**
+
+- `collectObserved` 对成功的 shell 结果新增一条来源：命令本身是 PowerShell 写入器（`Set-Content` / `Add-Content` / `Out-File` / `New-Item` / `Copy-Item` 等）时，从命令文本里提取它点名的文件，作为 observed 候选。候选仍不是 `writes`，必须由验证器 `read_artifact` 回读才能过闸；静默 shell 不再漏出产物清单。
+- `pathsInCommand` 增加裸相对文件名识别（`Set-Content -Path c1.txt` 这种没有分隔符的形式），只接受可识别的文件扩展名，不会把 `budget-one` 之类的值当路径。
+- `budgetPatch` 的语义改为「显式值优先、配置做默认与上限」：`create_goal` 显式给的 `max_goal_rounds` 保留，不再被 `cfg.maxRounds` 覆盖；宿主默认 256 仍对齐到配置；配置调低仍可下压但永远不低于已用轮数；预算停机后调大再 `resume`，才会把上限抬到新配置。
+- 新增回归用例：静默 shell 写入 `Set-Content -Path silent.txt` 仍进入 manifest 且状态为 `unchecked`；显式 `maxGoalRounds: 4` 在 `create` 时不被配置 8 改写。
+
+**实机**
+
+- 真实 DSH web（`dsh-goal-228-web`，`maxArtifactToolCalls: 3`）显式 4 轮目标：`goal/change` 的 create / edit / complete 三个版本都是 `maxGoalRounds: 4`，没有 `budget-synced`。
+- 同一运行时的静默 shell 目标：`pwsh` 只执行 `Set-Content -Path c1.txt ...; 'written'`，`artifact-scan` 记录 `writes:0, artifacts:1`；验证器 `read_artifact` 读到正文本，判 `passed:true`，目标完成。
+- 全套 159 条测试通过（`npm test`）。
+
+## 2.28.1 — 实机 closure 保留首轮审计已读产物
+
+2.28.0 的真实 DSH web 验证暴露：closure 的 `gateVerdict` 只拿到 closure 自己工具的 `readIds`，首轮审计已经读过的产物会被当成未读；多产物目标因此反复 park 在「证据待补」，closure 成功路径走不到。
+
+**修复**
+
+- closure 的证据门改为合并集合：首轮审计 `toolkit.readIds` ∪ closure `closureToolkit.readIds`。首轮已读的产物继续算证据，closure 只需补读真正缺失的部分。
+- `closure` 诊断的 `readIds` 同步记录合并后的集合，不再只显示 closure 自己读过的 id。
+- 新增回归用例「a closure keeps the reads the first audit already proved」：两产物目标，首轮审计读 a1，closure 只补读 a2，必须完成且不 `resume`。
+
+**实机**
+
+- 真实 DSH web 运行时（`dsh-goal-228-web` profile，`maxArtifactToolCalls: 3`）四产物目标：首轮审计读 a1/a2/a3，closure 补读 a4/a1/a2；合并后 `closure ok:true`，goal `phase:complete`，`roundsStarted:0`，事件只有 `turn/start:1`，没有第二轮。
+- 全套 158 条测试通过（`npm test`）。
+
+## 2.28.0 — 双通道收口：目标达成与证据合规分开判
+
+2.27 的 `passed` 同时承担了三件事：目标是否达成、产物证据是否充分、流程是否合规。结果是「目标已经做完，只差一次产物补读」也会被当成未完成，写 `nextFocus` + `resume`，白开一轮；账本/验收漂移又把这类轮次拖到预算耗尽。2.28 把判决拆成三层：语义 `outcome`、证据 `proof`、流程 `process`。只有语义 `UNMET` 才允许新开 goal round；`MET + EVIDENCE_GAP` 只做一次同快照 closure。
+
+**修复**
+
+- `gateVerdict` 返回结构化 `gate`：`failureClass`（`NONE` / `EVIDENCE_GAP` / `PROCESS_GAP` / `UNREADABLE_VISUAL`）、`blocking`、`repairable`、`allowPass`、`outcomeMet`、`review`、`problems[]`、`affectedArtifacts[]`。旧的 `passed:false` 与中文 `reason` 保留，旧调用不受影响。
+- 新增问题码：`WRITE_NOT_TRACKED`、`WRITE_NO_READBACK`、`ARTIFACT_MISSING`、`ARTIFACT_UNREADABLE`、`ARTIFACT_UNREADABLE_VISUAL`、`ARTIFACT_STALE`、`ARTIFACT_UNCHECKED`、`ARTIFACT_NO_READBACK`、`VERIFIER_NOT_READ`、`REFS_MISSING`、`REF_UNKNOWN`、`REF_UNREADABLE`、`REF_UNREADABLE_VISUAL`、`REF_HASH_MISMATCH`、`REF_NOT_FRESH`、`REF_NOT_RELEVANT`。
+- **目标已达成、仅证据不足**：`maybeVerify` 在 `passed:true` 被 gate 拒绝后，只允许一次 `CLOSE_EVIDENCE`。closure 复用同一个 `input`、同一份 manifest 和新的只读工具包，只允许补读缺失产物、核对 `artifactRefs`、对同一目标重判；不写文件、不改验收、不提出新工作。closure 成功直接完成；失败/超时则 park「目标已达成 · 证据待补」，不 `resume`、不占新 goal round。
+- **视觉/二进制缺口**：图片、二进制或 `REF_UNREADABLE_VISUAL` 归 `UNREADABLE_VISUAL`，直接 park「目标已达成 · 待人工确认」；只要存在一个视觉缺口，即使同时缺 `artifactRefs` 也走人工复核，不混成普通证据缺口。
+- **未结账本/关键验收不得被收口抹掉**：`semanticMet` 要求 `passed:true` 且没有未结账本项、没有未 met 的关键 criterion；否则走正常账本路径。`parkEvidenceGap` 只在真正的语义 MET 上使用，不会把旧账清空。
+- `applyVerdict` 支持结构化 `criteria` / `ledger`：绑定到已 `met` criterion 的账本项由 Host 自动销账；`ledger` 与 `left` 同时出现时取并集，不让一个字段静默抹掉另一个；全部关键 criterion 已 met 时不再接受新的迭代焦点。
+- `nextFocus` 支持对象 `{criterionId, instruction}`；焦点指向的 criterion 不在未满足集合时丢弃，避免「再润色一下」空轮。关键 criterion 未 met 且验证器没给焦点时，用 criterion 原文作为下一轮焦点，不再直接停死。
+- `unchecked` 旧产物可由 closure 的 `read_artifact` 证明：`readIds` 视为已读，hash 用当前文件，`REF_NOT_FRESH` 不再拦；`ARTIFACT_STALE` 仍保守 park（文件被外部改过，不能用一次读假装没发生）。
+- 验证器已经 `passed:true` 时，不再先做一次「未读产物」重问再进 closure：`gateWillClose` 直接把证据缺口交给 Host 的收口通道，少一次同义调用。
+- `DEFAULT_VERIFIER_SYSTEM` 明确 `passed` 只回答锚点目标是否满足；目标已满足但产物没读全时仍给 `passed:true`，证据缺口写 `missing`，由 Host 收口；有未结账本或关键 criterion 未 met 时必须 `passed:false`。
+- 新增 `closure` / `closure-failed` / `closure-parked` / `gate-parked` 诊断；`gate-parked` 带 `failureClass`、`repairable` 和问题码，便于区分「目标没做完」与「证据没补齐」。
+
+**测试**
+
+- 新增 11 条收口与语义门用例：通过但未读产物 → 一次 closure 后完成、无 `resume`；closure 仍不读 → park 且不新开轮；视觉缺口 → 人工确认且不调用 closure；结构化账本绑定 met criterion → 自动销账完成；焦点指向已 met criterion → 不开新轮；关键 criterion 未 met 的 `passed:true` → 改判并继续；未结账本 + 证据缺口 → 保留账本、不被 park 抹掉；`unchecked` 旧产物经 closure 读取可通过；视觉缺口 + 缺 `artifactRefs` 仍归人工复核；closure 补读后判定目标未达成 → 走正常续轮，不 park 成「已达成」；closure 省略旧账本 → 旧账仍保留，不能完成。
+- 全套 157 条测试通过（`npm test`）。
+
 ## 2.27.1 — 宣传图进入发布物
 
 - 四张 3200×1800 宣传图（主视觉 / 机制 / 前端 / 为什么）与 `promo/README.md` 纳入 npm `files`。
@@ -205,3 +283,5 @@
 ## 2.18.2 — 分隔行落点
 
 - 根因：`ConversationViewNode` 缺 `anchorSeq`（NaN 排序）和 `groupTree`（被折进过程成员）。修复：`anchorSeq: turn/end.seq + 0.2`、`groupTree: 'turn'`；`contextSnapshot` 没有 `startSeq`，seq 从 `context.start.event.seq` 取。真实 DSH 窗口操控屏幕验证通过。
+
+

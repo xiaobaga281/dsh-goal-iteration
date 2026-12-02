@@ -4,7 +4,7 @@
  */
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -127,6 +127,25 @@ test('a successful shell result that names an output is observed without a write
     assert.deepEqual(observed.map(item => item.path), [file])
     const scan = scanArtifacts({ events, turn: 3, root, previous: [], round: 1 })
     assert.ok(scan.manifest.some(item => item.path === file))
+  } finally { done() }
+})
+
+test('a silent shell writer is observed from the path named in its command', () => {
+  const { root, done } = workspace()
+  try {
+    const file = join(root, 'silent.txt')
+    writeFileSync(file, 'written by shell')
+    const events = eventsOf([
+      { name: 'pwsh', args: { command: "Set-Content -Path silent.txt -Value 'written by shell'" }, id: 's2' },
+    ], [
+      { id: 's2', text: 'written\n', exitCode: 0 },
+    ])
+    const observed = collectObserved(events, 3, root)
+    assert.deepEqual(observed.map(item => item.path), [file])
+    const scan = scanArtifacts({ events, turn: 3, root, previous: [], round: 1 })
+    const entry = scan.manifest.find(item => item.path === file)
+    assert.ok(entry, 'silent shell output must enter the manifest')
+    assert.equal(entry.status, 'unchecked')
   } finally { done() }
 })
 
@@ -516,7 +535,7 @@ test('only a real runner counts as a verification command', () => {
 })
 
 test('a shell call with no result or a non-zero exit is not a successful check', () => {
-  const { root, done } = workspace()
+  const { done } = workspace()
   try {
     assert.deepEqual(collectChecks(eventsOf([{ name: 'bash', args: { command: 'npm test' }, id: 'missing' }]), 3), [])
     const failed = collectChecks(eventsOf(
@@ -694,4 +713,52 @@ test('normalizeVerdict keeps only well-formed artifact refs, and config exposes 
   assert.equal(cfg.artifactTools, true)
   assert.ok(cfg.maxArtifacts >= 1)
   assert.ok(cfg.writeTools.includes('write'))
+})
+
+test('a closure read proves an unchecked old entry, hash and freshness included', () => {
+  const w = workspace()
+  try {
+    const path = join(w.root, 'old.txt')
+    writeFileSync(path, 'current bytes')
+    const hash = shortHash(readFileSync(path))
+    const verdict = {
+      passed: true,
+      reason: '收口时读过',
+      artifactRefs: [{ id: 'a1', hash }],
+    }
+    const gated = gateVerdict(verdict, {
+      manifest: [{
+        id: 'a1', path, kind: 'text', status: 'unchecked', hash: undefined,
+        readback: false, relevant: true,
+      }],
+      writes: [],
+      verifierReads: new Set(['a1']),
+    })
+    assert.equal(gated.passed, true)
+    assert.equal(gated.gate.ok, true)
+  } finally {
+    w.done()
+  }
+})
+
+test('a visual artifact is a human review even when artifactRefs is missing', () => {
+  const w = workspace()
+  try {
+    const path = join(w.root, 'poster.png')
+    writeFileSync(path, Buffer.from([0x89, 0x50, 0x4e, 0x47]))
+    const gated = gateVerdict({ passed: true, reason: 'looks done' }, {
+      manifest: [{
+        id: 'a1', path, kind: 'image', status: 'unreadable',
+        hash: shortHash(readFileSync(path)), readback: true, relevant: true,
+      }],
+      writes: [],
+      verifierReads: new Set(),
+    })
+    assert.equal(gated.passed, false)
+    assert.equal(gated.gate.failureClass, 'UNREADABLE_VISUAL')
+    assert.equal(gated.gate.review, true)
+    assert.equal(gated.gate.repairable, false)
+  } finally {
+    w.done()
+  }
 })

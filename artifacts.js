@@ -61,6 +61,19 @@ function isReadCommand(command) {
 }
 
 /**
+ * A command that names its output path in the command itself. Shell writes are
+ * opaque when the script hides the path, but the common PowerShell writers do
+ * name it; those files are observation candidates even when stdout says only
+ * "written". They still need a read-back before they can support a verdict.
+ */
+function isWriteCommand(command) {
+  const text = String(command ?? '').toLowerCase()
+  const at = '(?:^|&&|\\|\\||;|\\n)'
+  const writers = new RegExp(`${at}\\s*(?:set-content|add-content|out-file|new-item|copy-item|move-item|rename-item|tee|touch|mkdir|md|ni|sc|ac|cp|mv|ren)\\b`)
+  return writers.test(text)
+}
+
+/**
  * A command that actually runs a check. `echo test` is not a verification: a
  * bare word match would let a round print the word and call it a test run.
  */
@@ -282,6 +295,10 @@ function pathsInCommand(command) {
     /(?<![\w:/])\/(?:[^\s"'`<>|，。；、）】()（）]+\/)*[^\s"'`<>|，。；、）】()（）]+/g,
     /(?<![\w:/])\.{0,2}[A-Za-z0-9_.-]+[\\/][^\s"'`<>|，。；、）】()（）]+/g,
     /(?<![\w:/])\.{1,2}[\\/][^\s"'`<>|，。；、）】()（）]+/g,
+    // A bare relative filename has no separator, so the patterns above miss
+    // `Set-Content -Path b1.txt`. Only extensions we can recognize as files
+    // are taken; a flag or a value like `budget-one` never matches.
+    /(?<![\w:/.-])[A-Za-z0-9_.-]+\.(?:txt|md|markdown|json|jsonl|csv|tsv|html?|css|js|mjs|cjs|ts|tsx|jsx|py|ps1|sh|ya?ml|toml|ini|log|xml|sql|docx|xlsx|pptx|pdf|png|jpe?g|webp|gif|svg)(?=$|[\s"'`;,)\]])/gi,
   ]
   for (const pattern of patterns) {
     for (const match of raw.matchAll(pattern)) out.push(match[0].replace(/[.,;:]+$/, ''))
@@ -373,6 +390,11 @@ export function collectObserved(events, turn, root, opts = {}) {
     if (shellTools.has(name) && message !== undefined && message !== null) {
       raw.push(...pathsOfCall(name, event.data?.arguments))
       raw.push(...pathsInCommand(textOfMessage(message)))
+      // A writer that prints only "written" still named its target in the
+      // command. Treat that path as observed, not as a write: the pass gate
+      // must still see a read-back before it can certify the file.
+      const command = commandOf(event.data?.arguments)
+      if (isWriteCommand(command)) raw.push(...pathsInCommand(command))
     }
     for (const item of raw) {
       const path = resolveArtifactPath(root, item)
@@ -743,57 +765,133 @@ export function gateVerdict(verdict, { manifest, writes, verifierReads }) {
     if (!liveCache.has(key)) liveCache.set(key, snapshotFile(path))
     return liveCache.get(key)
   }
+  /**
+   * Every gate refusal carries a class, not just prose. The caller can then
+   * tell "the goal is not done" (never this gate's business) from "the goal is
+   * done but this snapshot cannot prove it yet" (one closure, no new round).
+   */
+  const add = (code, message, extra = {}) => {
+    problems.push({ code, message, ...extra })
+  }
+  const isVisual = item => item !== undefined && (item.kind === 'image' || item.kind === 'binary')
   for (const write of Array.isArray(writes) ? writes : []) {
     const item = byPath.get(write.path.toLowerCase())
     if (item === undefined) {
-      problems.push(`写入 ${basename(write.path)} 没有被纳入产物清单，无法核验`)
-    } else if (item.readback !== true) {
-      problems.push(`写入 ${basename(write.path)} 后没有回读或验证结果`)
+      add('WRITE_NOT_TRACKED', `写入 ${basename(write.path)} 没有被纳入产物清单，无法核验`, { artifactPath: write.path })
+    } else if (item.readback !== true && !readIds.has(item.id)) {
+      add('WRITE_NO_READBACK', `写入 ${basename(write.path)} 后没有回读或验证结果`, { artifactId: item.id, artifactPath: item.path, kind: item.kind })
     }
   }
   for (const item of list.filter(entry => entry.relevant)) {
     // The scan happened before the model answered. Re-hash at the gate so a
     // file changed in that window cannot be signed off on the older bytes.
     const live = liveOf(item.path)
-    if (live === undefined || item.status === 'missing') problems.push(`${basename(item.path)} 已不存在（missing）`)
-    else if (live.hash === undefined || item.status === 'unreadable') problems.push(`${basename(item.path)} 无法核验（unreadable）`)
-    else if (item.status === 'stale' || (item.hash !== undefined && item.hash !== live.hash)) problems.push(`${basename(item.path)} 的内容已变化（stale），必须重新回读`)
-    else if (item.status === 'unchecked') problems.push(`${basename(item.path)} 尚未回读（unchecked）`)
-    else if (item.readback !== true) problems.push(`${basename(item.path)} 还没有回读或验证结果`)
+    if (live === undefined || item.status === 'missing') {
+      add('ARTIFACT_MISSING', `${basename(item.path)} 已不存在（missing）`, { artifactId: item.id, artifactPath: item.path, kind: item.kind })
+    } else if (live.hash === undefined || item.status === 'unreadable') {
+      if (isVisual(item)) {
+        add('ARTIFACT_UNREADABLE_VISUAL', `${basename(item.path)} 是图片/二进制，当前没有视觉核验通道（unreadable）`, { artifactId: item.id, artifactPath: item.path, kind: item.kind })
+      } else {
+        add('ARTIFACT_UNREADABLE', `${basename(item.path)} 无法核验（unreadable）`, { artifactId: item.id, artifactPath: item.path, kind: item.kind })
+      }
+    } else if (item.status === 'stale' || (item.hash !== undefined && item.hash !== live.hash)) {
+      add('ARTIFACT_STALE', `${basename(item.path)} 的内容已变化（stale），必须重新回读`, { artifactId: item.id, artifactPath: item.path, kind: item.kind })
+    } else if (item.status === 'unchecked') {
+      // An old entry with no hash is proved by the verifier reading it now:
+      // `readIds` is the Host's record that the current bytes were opened.
+      if (!readIds.has(item.id)) {
+        add('ARTIFACT_UNCHECKED', `${basename(item.path)} 尚未回读（unchecked）`, { artifactId: item.id, artifactPath: item.path, kind: item.kind })
+      }
+    } else if (item.readback !== true && !readIds.has(item.id)) {
+      add('ARTIFACT_NO_READBACK', `${basename(item.path)} 还没有回读或验证结果`, { artifactId: item.id, artifactPath: item.path, kind: item.kind })
+    }
   }
   const refs = Array.isArray(verdict.artifactRefs) ? verdict.artifactRefs : []
   const relevant = list.filter(entry => entry.relevant)
   if (verifierReads !== undefined) {
     for (const item of relevant) {
       if ((item.kind === 'text' || item.kind === 'html' || item.kind === 'document') && !readIds.has(item.id)) {
-        problems.push(`产物 ${item.id}（${basename(item.path)}）尚未由验证器读取正文`)
+        add('VERIFIER_NOT_READ', `产物 ${item.id}（${basename(item.path)}）尚未由验证器读取正文`, { artifactId: item.id, artifactPath: item.path, kind: item.kind })
       }
     }
   }
   if (relevant.length > 0) {
-    if (refs.length === 0) problems.push('判决没有 artifactRefs，未能标注本轮核验过的产物')
+    if (refs.length === 0) add('REFS_MISSING', '判决没有 artifactRefs，未能标注本轮核验过的产物')
     let citedRelevant = false
     for (const ref of refs) {
       const item = list.find(entry => entry.id === ref.id)
-      if (item === undefined) problems.push(`artifactRefs 引用了不存在的产物 ${ref.id}`)
-      else {
+      if (item === undefined) {
+        add('REF_UNKNOWN', `artifactRefs 引用了不存在的产物 ${ref.id}`, { artifactId: ref.id })
+      } else {
         const live = liveOf(item.path)
-        if (live === undefined || live.hash === undefined) problems.push(`${item.id} 无法核验（unreadable）`)
-        else if (!hashMatches(ref.hash, live.hash) || item.hash !== live.hash) problems.push(`${item.id} 的哈希与当前文件不一致`)
-        else if (item.status !== 'fresh') problems.push(`${item.id} 当前状态是 ${item.status}，不能据此通过`)
-        else if (item.relevant) citedRelevant = true
+        if (live === undefined || live.hash === undefined) {
+          if (isVisual(item)) {
+            add('REF_UNREADABLE_VISUAL', `${item.id} 是图片/二进制，当前没有视觉核验通道`, { artifactId: item.id, artifactPath: item.path, kind: item.kind })
+          } else {
+            add('REF_UNREADABLE', `${item.id} 无法核验（unreadable）`, { artifactId: item.id, artifactPath: item.path, kind: item.kind })
+          }
+        } else if (!hashMatches(ref.hash, live.hash) || (item.hash !== undefined && item.hash !== live.hash)) {
+          add('REF_HASH_MISMATCH', `${item.id} 的哈希与当前文件不一致`, { artifactId: item.id, artifactPath: item.path, kind: item.kind })
+        } else if (item.status !== 'fresh' && !readIds.has(item.id)) {
+          add('REF_NOT_FRESH', `${item.id} 当前状态是 ${item.status}，不能据此通过`, { artifactId: item.id, artifactPath: item.path, kind: item.kind })
+        } else if (item.relevant) citedRelevant = true
       }
     }
     // A ref to an unrelated file is a signature on the wrong page. At least one
     // cited artifact has to be one of the files this goal is actually about.
-    if (refs.length > 0 && !citedRelevant) problems.push('artifactRefs 没有引用任何与本目标相关的产物')
+    if (refs.length > 0 && !citedRelevant) add('REF_NOT_RELEVANT', 'artifactRefs 没有引用任何与本目标相关的产物')
   }
-  if (problems.length === 0) return verdict
-  const detail = problems.slice(0, 6).join('；')
+  if (problems.length === 0) {
+    return {
+      ...verdict,
+      gate: {
+        ok: true,
+        failureClass: 'NONE',
+        blocking: false,
+        repairable: false,
+        allowPass: true,
+        outcomeMet: true,
+        problems: [],
+        affectedArtifacts: [],
+      },
+    }
+  }
+  const detail = problems.map(item => item.message).slice(0, 6).join('；')
   const reason = String(verdict.reason ?? '')
+  // A picture the Host cannot see is a human question even when the same
+  // verdict also forgot its artifactRefs: one unreadable visual is enough to
+  // stop the pass, and no amount of re-reading text can answer it.
+  const hasVisual = problems.some(item => item.code === 'ARTIFACT_UNREADABLE_VISUAL' || item.code === 'REF_UNREADABLE_VISUAL')
+  // A write that was never registered cannot be repaired by reading it; every
+  // other write problem is a proof gap that one closure read can close.
+  const processOnly = problems.every(item => item.code === 'WRITE_NOT_TRACKED')
+  const failureClass = hasVisual
+    ? 'UNREADABLE_VISUAL'
+    : (processOnly ? 'PROCESS_GAP' : 'EVIDENCE_GAP')
+  const repairable = !hasVisual && !processOnly && problems.every(item => (
+    item.code === 'VERIFIER_NOT_READ'
+    || item.code === 'REFS_MISSING'
+    || item.code === 'REF_UNKNOWN'
+    || item.code === 'REF_NOT_RELEVANT'
+    || item.code === 'ARTIFACT_UNCHECKED'
+    || item.code === 'ARTIFACT_NO_READBACK'
+    || item.code === 'WRITE_NO_READBACK'
+  ))
+  const affectedArtifacts = [...new Set(problems.map(item => item.artifactId).filter(Boolean))]
   return {
     ...verdict,
     passed: false,
+    gate: {
+      ok: false,
+      failureClass,
+      blocking: true,
+      repairable,
+      allowPass: false,
+      outcomeMet: true,
+      review: hasVisual,
+      problems,
+      affectedArtifacts,
+    },
     reason: `${reason}${reason === '' ? '' : ' '}（产物检查：${detail}）`.trim(),
   }
 }

@@ -94,8 +94,8 @@ function makeEvents(turn = 1, round = 1) {
   ]
 }
 
-/** One goal round that wrote and read back `report.txt` in `cwd`. */
-function artifactEvents(cwd, turn = 1) {
+/** One goal round that wrote and read back `file` in `cwd`. */
+function artifactEvents(cwd, turn = 1, file = 'report.txt') {
   return [
     { seq: 0, type: 'session', cwd },
     {
@@ -112,18 +112,55 @@ function artifactEvents(cwd, turn = 1) {
     {
       seq: 3,
       type: 'assistant/message',
-      data: { message: { content: [{ type: 'text', text: '写好了 report.txt' }] } },
+      data: { message: { content: [{ type: 'text', text: `写好了 ${file}` }] } },
     },
     {
       seq: 3.1,
       type: 'tool/call',
-      data: { name: 'write', arguments: JSON.stringify({ file_path: 'report.txt' }), callId: 'w1' },
+      data: { name: 'write', arguments: JSON.stringify({ file_path: file }), callId: 'w1' },
     },
     {
       seq: 3.2,
       type: 'tool/call',
-      data: { name: 'read', arguments: JSON.stringify({ path: 'report.txt' }), callId: 'r1' },
+      data: { name: 'read', arguments: JSON.stringify({ path: file }), callId: 'r1' },
     },
+    { seq: 4, type: 'turn/end', data: { turn, reason: { kind: 'stop' } } },
+  ]
+}
+
+/** One goal round that wrote and read back two files in `cwd`. */
+function artifactEventsTwo(cwd, turn = 1) {
+  const files = ['report-a.txt', 'report-b.txt']
+  return [
+    { seq: 0, type: 'session', cwd },
+    {
+      seq: 0.5,
+      type: 'goal/change',
+      data: { kind: 'goal/change', operation: 'create', goal: { id: 'goal-1', revision: 1, objective: ANCHOR } },
+    },
+    { seq: 1, type: 'turn/start', data: { turn } },
+    {
+      seq: 2,
+      type: 'user/message',
+      data: { turn, source: { kind: 'goal', round: 1 }, message: { content: [{ type: 'text', text: 'go' }] } },
+    },
+    {
+      seq: 3,
+      type: 'assistant/message',
+      data: { message: { content: [{ type: 'text', text: `写好了 ${files.join('、')}` }] } },
+    },
+    ...files.flatMap((file, index) => [
+      {
+        seq: 3.1 + index * 0.2,
+        type: 'tool/call',
+        data: { name: 'write', arguments: JSON.stringify({ file_path: file }), callId: `w${index + 1}` },
+      },
+      {
+        seq: 3.2 + index * 0.2,
+        type: 'tool/call',
+        data: { name: 'read', arguments: JSON.stringify({ path: file }), callId: `r${index + 1}` },
+      },
+    ]),
     { seq: 4, type: 'turn/end', data: { turn, reason: { kind: 'stop' } } },
   ]
 }
@@ -241,6 +278,69 @@ test('a passing verdict completes the goal and never asks for another round', as
   assert.equal(written?.kind, 'passed')
   assert.equal(written?.reason, '三个指标都指到了具体产物')
   assert.deepEqual(written?.anchorHits, ['12 个指标全部接上真实数据源'])
+})
+
+test('a running agent defers its verdict to maintenance at the idle transition', async () => {
+  const h = harness({ reply: '{"anchorHits":["12 个指标全部接上真实数据源"],"passed":true,"reason":"验收成立","nextFocus":""}' })
+  // Real hosts emit turn/end before the agent's phase flips to idle. A
+  // fire-and-forget verifier would be killed by a one-shot headless runner;
+  // the plugin must claim the idle transition as maintenance instead.
+  h.agent.status = 'running'
+  h.agent.runMaintenance = (job) => {
+    if (h.agent.status !== 'idle') throw new Error('agent already has active work')
+    h.calls.push(['maintenance'])
+    h.agent.status = 'maintenance'
+    return Promise.resolve()
+      .then(job)
+      .finally(() => { h.agent.status = 'idle' })
+  }
+
+  for (const fn of h.presented['session/event'] ?? []) {
+    fn(h.session, { type: 'turn/end', data: { turn: 1, reason: { kind: 'stop' } } })
+  }
+  assert.deepEqual(verbs(h.calls), ['disarm'], 'no verifier work starts inside the running turn')
+
+  h.agent.status = 'idle'
+  for (const fn of h.presented['agent/status'] ?? []) fn({ agent: h.agent, status: 'idle' })
+  await new Promise(resolve => setTimeout(resolve, 30))
+
+  assert.ok(verbs(h.calls).includes('maintenance'), 'the idle transition starts maintenance')
+  assert.deepEqual(verbs(h.calls).filter(name => name !== 'maintenance'), ['disarm', 'edit', 'complete'])
+  assert.equal(h.state.goal.phase, 'complete')
+})
+
+test('an iterating verdict waits for the next goal round to enter the inbox', async () => {
+  const h = harness({
+    reply: '{"anchorHits":["12 个指标全部接上真实数据源"],"passed":false,"reason":"还差 beta","nextFocus":"补写 beta"}',
+  })
+  h.agent.status = 'running'
+  h.agent.inbox = { nextTurn: [] }
+  let maintenanceDone = false
+  h.agent.runMaintenance = (job) => {
+    if (h.agent.status !== 'idle') throw new Error('agent already has active work')
+    h.agent.status = 'maintenance'
+    return Promise.resolve()
+      .then(job)
+      .finally(() => {
+        h.agent.status = 'idle'
+        maintenanceDone = true
+      })
+  }
+
+  for (const fn of h.presented['session/event'] ?? []) {
+    fn(h.session, { type: 'turn/end', data: { turn: 1, reason: { kind: 'stop' } } })
+  }
+  h.agent.status = 'idle'
+  for (const fn of h.presented['agent/status'] ?? []) fn({ agent: h.agent, status: 'idle' })
+
+  await new Promise(resolve => setTimeout(resolve, 60))
+  assert.equal(maintenanceDone, false, 'the verifier must not return before the next round is queued')
+  assert.ok(verbs(h.calls).includes('resume'), 'the verdict iterated')
+
+  // The round driver reserves the next round asynchronously after resume.
+  h.agent.inbox.nextTurn.push({ source: { kind: 'goal' } })
+  await new Promise(resolve => setTimeout(resolve, 60))
+  assert.equal(maintenanceDone, true, 'the maintenance ends once the next round is queued')
 })
 
 test('an explicit empty ledger clears carried work and lets a pass complete', async () => {
@@ -817,4 +917,273 @@ test('the verifier input carries the anchor, the focus, the round and the eviden
   assert.ok(seen.includes('先接上 3 个核心指标'))
   assert.ok(seen.includes('第 1 / 8 轮'))
   assert.ok(seen.includes('接上了 revenue / users / churn 三个指标'))
+})
+
+test('a pass blocked only by an unread artifact gets one closure, never a new goal round', async () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'gi-closure-ok-'))
+  try {
+    writeFileSync(join(cwd, 'report.txt'), 'the report is real')
+    const hash = shortHash(readFileSync(join(cwd, 'report.txt')))
+    const h = harness({ events: artifactEvents(cwd) })
+    h.ctx.llm.stream = async function* (req) {
+      h.state.requests = (h.state.requests ?? 0) + 1
+      h.state.seen = [...(h.state.seen ?? []), req]
+      if (h.state.requests === 1) {
+        // Semantic pass, but no read_artifact and no artifactRef yet: the Host
+        // gate refuses it. 2.28 must close this on the same snapshot.
+        yield* answerTurn(JSON.stringify({ passed: true, reason: 'report 已完成', anchorHits: [HIT], left: [] }))
+        return
+      }
+      if (h.state.requests === 2) {
+        yield* toolTurn('read_artifact', JSON.stringify({ id: 'a1' }), 't2')
+        return
+      }
+      yield* answerTurn(JSON.stringify({
+        passed: true,
+        reason: '收口时已读 report.txt 正文',
+        anchorHits: [HIT],
+        left: [],
+        artifactRefs: [{ id: 'a1', hash }],
+      }))
+    }
+    await runTurn(h)
+    assert.equal(h.state.requests, 3, 'one audit + one read + one closing verdict')
+    assert.deepEqual(verbs(h.calls), ['disarm', 'edit', 'complete'])
+    assert.equal(h.state.goal.phase, 'complete')
+    assert.equal(h.calls.some(([name]) => name === 'resume'), false, 'closure must not open a new goal round')
+  } finally {
+    rmSync(cwd, { recursive: true, force: true })
+  }
+})
+
+test('a closure keeps the reads the first audit already proved', async () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'gi-closure-union-'))
+  try {
+    writeFileSync(join(cwd, 'report-a.txt'), 'alpha')
+    writeFileSync(join(cwd, 'report-b.txt'), 'beta')
+    const hashA = shortHash(readFileSync(join(cwd, 'report-a.txt')))
+    const hashB = shortHash(readFileSync(join(cwd, 'report-b.txt')))
+    const h = harness({ events: artifactEventsTwo(cwd) })
+    h.ctx.llm.stream = async function* () {
+      h.state.requests = (h.state.requests ?? 0) + 1
+      if (h.state.requests === 1) {
+        yield* toolTurn('read_artifact', JSON.stringify({ id: 'a1' }), 't1')
+        return
+      }
+      if (h.state.requests === 2) {
+        yield* answerTurn(JSON.stringify({
+          passed: true,
+          reason: 'a 已读，b 待补',
+          anchorHits: [HIT],
+          left: [],
+          artifactRefs: [{ id: 'a1', hash: hashA }],
+        }))
+        return
+      }
+      if (h.state.requests === 3) {
+        yield* toolTurn('read_artifact', JSON.stringify({ id: 'a2' }), 't3')
+        return
+      }
+      yield* answerTurn(JSON.stringify({
+        passed: true,
+        reason: '收口补读 b，a 已由前一次审计读过',
+        anchorHits: [HIT],
+        left: [],
+        artifactRefs: [{ id: 'a1', hash: hashA }, { id: 'a2', hash: hashB }],
+      }))
+    }
+    await runTurn(h)
+    assert.equal(h.state.requests, 4, 'audit read + audit verdict + closure read + closure verdict')
+    assert.deepEqual(verbs(h.calls), ['disarm', 'edit', 'complete'])
+    assert.equal(h.state.goal.phase, 'complete')
+    assert.equal(h.calls.some(([name]) => name === 'resume'), false, 'the closure must not reopen the round')
+  } finally {
+    rmSync(cwd, { recursive: true, force: true })
+  }
+})
+
+test('a closure that still cannot prove the pass parks with the evidence gap, not as a new round', async () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'gi-closure-park-'))
+  try {
+    writeFileSync(join(cwd, 'report.txt'), 'the report is real')
+    const h = harness({ events: artifactEvents(cwd) })
+    h.ctx.llm.stream = async function* (req) {
+      h.state.requests = (h.state.requests ?? 0) + 1
+      h.state.seen = [...(h.state.seen ?? []), req]
+      // Both the audit and the closure claim a pass without reading the file.
+      yield* answerTurn(JSON.stringify({ passed: true, reason: '看起来完成了', anchorHits: [HIT], left: [] }))
+    }
+    await runTurn(h)
+    assert.equal(h.state.requests, 2, 'one audit + exactly one closure attempt')
+    assert.deepEqual(verbs(h.calls), ['disarm', 'edit', 'pause'])
+    assert.equal(h.state.goal.phase, 'paused')
+    assert.ok(h.state.goal.objective.includes('目标已达成'), 'the parked goal says the target was met')
+    assert.ok(h.state.goal.objective.includes('证据待补'), 'and names the proof gap')
+    assert.equal(h.calls.some(([name]) => name === 'resume'), false)
+  } finally {
+    rmSync(cwd, { recursive: true, force: true })
+  }
+})
+
+test('a visual-only proof gap parks for human review and never calls a closure', async () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'gi-visual-'))
+  try {
+    writeFileSync(join(cwd, 'poster.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47]))
+    const h = harness({ events: artifactEvents(cwd, 1, 'poster.png') })
+    h.ctx.llm.stream = async function* () {
+      h.state.requests = (h.state.requests ?? 0) + 1
+      yield* answerTurn(JSON.stringify({ passed: true, reason: '海报看起来完成了', anchorHits: [HIT], left: [] }))
+    }
+    await runTurn(h)
+    assert.equal(h.state.requests, 1, 'a visual gap is not a closure call')
+    assert.deepEqual(verbs(h.calls), ['disarm', 'edit', 'pause'])
+    assert.equal(h.state.goal.phase, 'paused')
+    assert.ok(h.state.goal.objective.includes('待人工确认'))
+  } finally {
+    rmSync(cwd, { recursive: true, force: true })
+  }
+})
+
+test('a structured ledger bound to met criteria closes itself instead of blocking the pass', async () => {
+  const h = harness({
+    goal: makeGoal({
+      objective: composeObjective({ anchor: ANCHOR, carried: ['旧账：补一版说明'], focus: '收口', acceptance: [] }, 2000),
+    }),
+    reply: JSON.stringify({
+      passed: true,
+      reason: '目标已满足，旧账对应的验收项已成立',
+      anchorHits: [HIT],
+      criteria: [{ id: 'c1', statement: '12 个指标已接上', status: 'met', critical: true }],
+      ledger: [{ text: '旧账：补一版说明', criterionId: 'c1', blocking: true }],
+      nextFocus: { criterionId: 'c1', instruction: '再优化一下' },
+    }),
+  })
+  await runTurn(h)
+  assert.deepEqual(verbs(h.calls), ['disarm', 'edit', 'complete'])
+  assert.equal(h.state.goal.phase, 'complete')
+})
+
+test('a focus that points at no unmet criterion cannot open a new round after all critical criteria are met', async () => {
+  const h = harness({
+    reply: JSON.stringify({
+      passed: false,
+      reason: '验收项都成立，但还想再润色',
+      anchorHits: [HIT],
+      criteria: [{ id: 'c1', statement: '12 个指标已接上', status: 'met', critical: true }],
+      ledger: [],
+      nextFocus: { criterionId: 'c1', instruction: '再润色一版' },
+    }),
+  })
+  await runTurn(h)
+  assert.deepEqual(verbs(h.calls), ['disarm', 'edit', 'pause'])
+  assert.equal(h.state.goal.phase, 'paused')
+  assert.equal(h.calls.some(([name]) => name === 'resume'), false)
+})
+
+test('a pass that leaves a critical criterion unmet is re-read as a fail and keeps working', async () => {
+  const h = harness({
+    reply: JSON.stringify({
+      passed: true,
+      reason: '整体看起来不错',
+      anchorHits: [HIT],
+      criteria: [
+        { id: 'c1', statement: '12 个指标已接上', status: 'met', critical: true },
+        { id: 'c2', statement: '每个指标有真实数据源', status: 'unmet', critical: true },
+      ],
+      ledger: [],
+    }),
+  })
+  await runTurn(h)
+  assert.deepEqual(verbs(h.calls), ['disarm', 'edit', 'resume'])
+  assert.equal(h.calls.some(([name]) => name === 'complete'), false)
+  const written = h.calls.find(([name]) => name === 'edit')[1]
+  assert.match(written, /每个指标有真实数据源/, 'the unmet critical criterion becomes the next focus')
+})
+
+test('a pass with an open ledger is not parked as met when the proof gate also fails', async () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'gi-ledger-gap-'))
+  try {
+    writeFileSync(join(cwd, 'report.txt'), 'the report is real')
+    const h = harness({
+      events: artifactEvents(cwd),
+      goal: makeGoal({
+        objective: composeObjective({ anchor: ANCHOR, carried: ['旧账：补一版说明'], focus: '收口', acceptance: [] }, 2000),
+      }),
+    })
+    h.ctx.llm.stream = async function* () {
+      h.state.requests = (h.state.requests ?? 0) + 1
+      yield* answerTurn(JSON.stringify({ passed: true, reason: '看起来完成了', anchorHits: [HIT] }))
+    }
+    await runTurn(h)
+    assert.deepEqual(verbs(h.calls), ['disarm', 'edit', 'resume'])
+    assert.equal(h.calls.some(([name]) => name === 'pause'), false, 'open work must not be erased by the evidence path')
+    const written = h.calls.find(([name]) => name === 'edit')[1]
+    assert.match(written, /旧账：补一版说明/)
+  } finally {
+    rmSync(cwd, { recursive: true, force: true })
+  }
+})
+
+test('a closure that finds the target unmet is not parked as already met', async () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'gi-closure-reject-'))
+  try {
+    writeFileSync(join(cwd, 'report.txt'), 'the report is real')
+    const h = harness({ events: artifactEvents(cwd) })
+    h.ctx.llm.stream = async function* () {
+      h.state.requests = (h.state.requests ?? 0) + 1
+      if (h.state.requests === 1) {
+        yield* answerTurn(JSON.stringify({ passed: true, reason: '看起来完成了', anchorHits: [HIT], left: [] }))
+        return
+      }
+      yield* answerTurn(JSON.stringify({
+        passed: false,
+        reason: '补读后发现关键验收没成立',
+        anchorHits: [HIT],
+        criteria: [{ id: 'c1', statement: '报告必须包含真实数据', status: 'unmet', critical: true }],
+        ledger: [],
+      }))
+    }
+    await runTurn(h)
+    assert.deepEqual(verbs(h.calls), ['disarm', 'edit', 'resume'])
+    assert.equal(h.calls.some(([name]) => name === 'pause'), false, 'a semantic fail must not be parked as MET')
+    assert.equal(h.calls.some(([name]) => name === 'complete'), false)
+    const written = h.calls.find(([name]) => name === 'edit')[1]
+    assert.match(written, /报告必须包含真实数据/)
+  } finally {
+    rmSync(cwd, { recursive: true, force: true })
+  }
+})
+
+test('a closure that omits the old ledger cannot complete a goal that still carries it', async () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'gi-closure-ledger-'))
+  try {
+    writeFileSync(join(cwd, 'report.txt'), 'the report is real')
+    const h = harness({
+      events: artifactEvents(cwd),
+      goal: makeGoal({
+        objective: composeObjective({ anchor: ANCHOR, carried: ['旧账：补一版说明'], focus: '收口', acceptance: [] }, 2000),
+      }),
+    })
+    h.ctx.llm.stream = async function* () {
+      h.state.requests = (h.state.requests ?? 0) + 1
+      if (h.state.requests === 1) {
+        yield* answerTurn(JSON.stringify({
+          passed: true,
+          reason: '目标已满足',
+          anchorHits: [HIT],
+          criteria: [{ id: 'c1', statement: '12 个指标已接上', status: 'met', critical: true }],
+          ledger: [{ text: '旧账：补一版说明', criterionId: 'c1', blocking: true }],
+        }))
+        return
+      }
+      yield* answerTurn(JSON.stringify({ passed: true, reason: '收口时没再提旧账', anchorHits: [HIT] }))
+    }
+    await runTurn(h)
+    assert.equal(h.calls.some(([name]) => name === 'complete'), false)
+    assert.ok(h.calls.some(([name]) => name === 'resume'), 'the old ledger keeps the goal working')
+    const written = h.calls.filter(([name]) => name === 'edit').map(([, arg]) => arg).join('\n')
+    assert.match(written, /旧账：补一版说明/)
+  } finally {
+    rmSync(cwd, { recursive: true, force: true })
+  }
 })

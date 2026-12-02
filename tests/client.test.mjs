@@ -41,7 +41,7 @@ function pick(node, test) {
  * The hook stub keeps one slot list, so a component can be called again after
  * an event handler and read the state it wrote.
  */
-function load(remote = null) {
+function load() {
   let exported
   const elements = []
   const hooks = { slots: [], cursor: 0, effects: [], effectsCursor: 0 }
@@ -100,7 +100,7 @@ function load(remote = null) {
 function context(remote = null) {
   const captured = { end: null, definitions: [], slots: [], effects: [], locales: [] }
   const ctx = {
-    effect: (run, _label) => { captured.effects.push(run()) },
+    effect: (run) => { captured.effects.push(run()) },
     locale: { register: (ns, dictionaries) => { captured.locales.push([ns, dictionaries]) } },
     uiConversation: {
       events: {
@@ -704,14 +704,12 @@ test('a round that ended any way still has its own line, and an earlier one keep
   }
 
   // A three-round goal, read while round three's audit is still out.
-  const A = '写一个精美的散文'
-  const B = '【锚点·逐字不改】x【上轮遗留】…【本轮焦点】v2'
   const C = '【锚点·逐字不改】x【上轮遗留】…【本轮焦点】v3'
   // Round one ran on the goal's own words; its audit re-aimed the goal, so it
   // landed and keeps that word even though two rounds have opened since.
   assert.equal(show(record(1, { landed: true }), 'active', C, 3), '目标已迭代')
-  // Round two ran on B and the goal has moved on to C — it landed, and it keeps
-  // those words even though a later round has started since.
+  // Round two ran on an earlier objective and the goal has moved on to C — it
+  // landed, and it keeps those words even though a later round has started since.
   assert.equal(show(record(2, { landed: true }), 'active', C, 3), '目标已迭代')
   // Round three opened on C and the goal still says C: the turn is over and the
   // verdict is not back. That line has to be there the moment the round ends.

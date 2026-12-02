@@ -10,11 +10,11 @@
 
 | 目标自迭代 | 一轮要过六道关 |
 | --- | --- |
-| ![目标自迭代主视觉](https://cdn.jsdelivr.net/npm/dsh-goal-iteration@2.27.1/promo/01-hero.png) | ![一轮要过六道关](https://cdn.jsdelivr.net/npm/dsh-goal-iteration@2.27.1/promo/02-mechanism.png) |
+| ![目标自迭代主视觉](https://cdn.jsdelivr.net/npm/dsh-goal-iteration@2.28.3/promo/01-hero.png) | ![一轮要过六道关](https://cdn.jsdelivr.net/npm/dsh-goal-iteration@2.28.3/promo/02-mechanism.png) |
 
 | 那一行自己会说真话 | 它修的不是「完成」 |
 | --- | --- |
-| ![那一行自己会说真话](https://cdn.jsdelivr.net/npm/dsh-goal-iteration@2.27.1/promo/03-frontend.png) | ![它修的不是「完成」](https://cdn.jsdelivr.net/npm/dsh-goal-iteration@2.27.1/promo/04-why.png) |
+| ![那一行自己会说真话](https://cdn.jsdelivr.net/npm/dsh-goal-iteration@2.28.3/promo/03-frontend.png) | ![它修的不是「完成」](https://cdn.jsdelivr.net/npm/dsh-goal-iteration@2.28.3/promo/04-why.png) |
 
 ## 机制
 
@@ -110,10 +110,12 @@
 
 - 每轮结束从 `tool/call` 提取写入/编辑/补丁目标，从读工具和读/验证命令提取回读，从 shell 结果记录 `isError` / 可选 `exitCode` / 输出 hash；再把显式 `present` 的交付、成功 shell 结果里点名的现有文件纳入候选（python-docx 的 `saved ...docx` 就属于这一类）。按当前磁盘重新 hash，与上一轮清单对账：写过 → `fresh`，外部改过 → `stale`，删了 → `missing`，图片/二进制 → `unreadable`。工作区根取会话 `header.cwd`，不再用桌面进程的 profile 目录兜底。
 - 清单原子写 `~/.dsh/goal-iteration-artifacts/<session>.json`，带 `goalId`，同一会话换目标不会继承旧清单；跨轮保留。验证器输入新增「产物现状」：锚点/账本/焦点相关与本轮写入优先，其余在字符余量内；带 hash 与有界摘录。DOCX 会从 `word/document.xml` 抽取正文，不再当成不可读二进制。
-- **通过门在 Host**：`passed:true` 必须同时满足「锚点每一项有当前证据 + 账本为空 + TODO 无未完成 + removed 为空 + 本轮写入都有回读/成功验证命令 + relevant 产物全部 fresh 且已有回读/验证结果 + relevant 的文本/HTML/DOCX 产物都已被验证器实际 `read_artifact` 读过 + `artifactRefs` 至少一项指向相关产物、id/hash/status 与当前文件一致」。门在裁决前会再算一次 relevant 产物的 hash，扫描后被改掉的文件同样按 stale 拒绝。验证器可以在判决里说通过，Host 不认就会降成未通过并写明原因。
-- 验证器还能用两个只读工具：`list_artifacts`（清单元数据）和 `read_artifact`（按 id 读文本/HTML/DOCX 片段，单次 ≤8 KB、整轮 ≤48 KB、最多 12 次）。只能读清单内、工作区内、非密钥、非二进制的产物（DOCX 例外：抽取正文）；第一次判决前有 relevant 产物没读，会自动带补充要求再跑一次，最终仍不读则门拒绝并把下一焦点写成逐项读取。不支持工具的路由自动降级为预加载文本。
+- **通过门在 Host**：`passed:true` 必须同时满足「锚点每一项有当前证据 + 账本为空 + 关键验收项全 met + TODO 无未完成 + removed 为空 + 本轮写入都有回读/成功验证命令 + relevant 产物全部 fresh 且已有回读/验证结果 + relevant 的文本/HTML/DOCX 产物都已被验证器实际 `read_artifact` 读过 + `artifactRefs` 至少一项指向相关产物、id/hash/status 与当前文件一致」。门在裁决前会再算一次 relevant 产物的 hash，扫描后被改掉的文件同样按 stale 拒绝。验证器可以在判决里说通过，Host 不认就会降成未通过并写明原因。
+- **2.28 双通道收口**：门拒绝时先分三件事——目标是否达成（`outcome`）、证据是否充分（`proof`）、流程是否合规（`process`）。只有 `UNMET` 才允许新开 goal round；`MET + EVIDENCE_GAP` 只做一次同快照 closure：补读缺失产物、核对 `artifactRefs`、对同一目标重判，不写文件、不改验收、不提出新工作。closure 成功直接完成；失败/超时 park「目标已达成 · 证据待补」，不 `resume`、不占新轮。图片/二进制缺口直接 park「目标已达成 · 待人工确认」；`WRITE_NOT_TRACKED` 这类流程缺口也 park，不拿补读糊过去。
+- **未结账本不会被收口抹掉**：`semanticMet` 要求 `passed:true` 且没有未结账本项、没有未 met 的关键 criterion；有欠账时走正常账本路径。结构化 `criteria` / `ledger` 绑定到已 met criterion 的账本项由 Host 自动销账；`ledger` 与 `left` 同时出现取并集；全部关键 criterion 已 met 后，指向已 met criterion 的 `nextFocus` 会被丢弃，不再为「再润色一下」开新轮。关键 criterion 未 met 且没给焦点时，用 criterion 原文作为下一轮焦点。
+- 验证器还能用两个只读工具：`list_artifacts`（清单元数据）和 `read_artifact`（按 id 读文本/HTML/DOCX 片段，单次 ≤8 KB、整轮 ≤48 KB、最多 12 次）。只能读清单内、工作区内、非密钥、非二进制的产物（DOCX 例外：抽取正文）。验证器已经 `passed:true` 时，不再先做一次「未读产物」重问再进 closure；证据缺口直接交给 Host 收口，少一次同义调用。不支持工具的路由自动降级为预加载文本。
 - 通过时先把带 reason/anchorHits/route 的通过判决写回 objective，再结束目标；展开行读到的通过理由就是这一轮实际审查的理由，不会是上一轮的失败理由。旧目标没有这段时显示空理由，不借用失败段。
-- 最后一轮和倒数第二轮会强制重新核对所有锚点相关文本/HTML/DOCX 产物（重算 hash，并把新鲜摘录放进验证器输入），防止「改 B 弄坏 A」在收口轮漏检。图片不做主观审美打分；没有视觉通道时按 `unreadable` 保守处理，不能默认通过。
+- 最后一轮和倒数第二轮会强制重新核对所有锚点相关文本/HTML/DOCX 产物（重算 hash，并把新鲜摘录放进验证器输入），防止「改 B 弄坏 A」在收口轮漏检。图片不做主观审美打分；没有视觉通道时按 `unreadable` 保守处理，不能默认通过。`unchecked` 的旧文本产物可以由 closure 的 `read_artifact` 证明；`stale` 仍保守 park。
 
 ## 对话流里的那一行
 
@@ -142,7 +144,7 @@
 **在插件页里配**（推荐）：左侧「插件」→「已安装」→ `目标自迭代` → 该行右侧的配置入口。
 
 - **验证器模型**：默认「跟随会话当前模型」；改成「指定路由与模型」后，从宿主当前的模型目录里**选**一项路由、再选它的一个模型（选项就是模型菜单里那些名字，存的是它们的 id，两项必须都齐）。目录读不到时退回手动填 id。写入是成对的：切回「跟随」会把两个字段一起清除。
-- **最多续轮**：本插件自动续轮的次数，默认 8。剩 2 轮时目标里出现「预算：还剩 2 轮」，剩 1 轮时出现「下一轮是最后一轮」，执行模型和验证器都看得见；用满即停下并写回账本。**这个数同时写进宿主的 `maxGoalRounds`**，所以宿主自己注入的 `Round: n/M` 与插件写进目标的预算是同一个 M，两边不会在不同时刻收工。跟进规则：建目标时对齐；运行中调大，下一次审计起生效；停机后调大再点播放，恢复时生效；**永远不低于已用轮数**（宿主的 `resume` 在 `roundsStarted >= maxGoalRounds` 时直接拒绝，UI 又没有改上限的出口，压下去就再也点不动）。停机时若轮数已用满，同一笔写入会给目标留一轮余量——所以不调数字直接点播放，恰好多跑一轮再停，不会卡死。
+- **最多续轮**：本插件自动续轮的次数，默认 8。剩 2 轮时目标里出现「预算：还剩 2 轮」，剩 1 轮时出现「下一轮是最后一轮」，执行模型和验证器都看得见；用满即停下并写回账本。**这个数同时写进宿主的 `maxGoalRounds`**，所以宿主自己注入的 `Round: n/M` 与插件写进目标的预算是同一个 M，两边不会在不同时刻收工。跟进规则：`create_goal` 显式给的 `max_goal_rounds` 优先保留；没给（宿主默认 256）时按配置对齐；配置调低仍可下压，但**永远不低于已用轮数**（宿主的 `resume` 在 `roundsStarted >= maxGoalRounds` 时直接拒绝，UI 又没有改上限的出口，压下去就再也点不动）；配置调大不会改写一个已经在跑的小上限，预算停机后再点播放时才会按新配置抬上去。停机时若轮数已用满，同一笔写入会给目标留一轮余量——所以不调数字直接点播放，恰好多跑一轮再停，不会卡死。
 
 保存走宿主自己的配置编辑器。`provider` / `model` / `maxRounds` 是 volatile 字段，**保存即生效**，验证器下一轮直接按新配置跑。
 
@@ -159,7 +161,7 @@ npm test      # node --test tests/{logic,artifacts,host,verdict,projection,clien
 npm run replay  # node tools/replay.mjs tests/fixtures/stream-park-resume.jsonl，按真实日志逐事件打印每行说什么
 ```
 
-146 条：`logic` 纯函数（五段式往返、锚点不截断、账本溢出计数、`removedTodos`、`goalHistory`/`detectStall` 与停机 edit 不计、`parkedObjective` 四种停机标记、判决写读往返、`anchorHits` 上限与默认、系统提示的锚点规则、引用路径只认三种形态、证据去重、六种结束原因、配置钳位、显式空账本与省略账本的区分）、`artifacts` 产物审计（写入/补丁路径提取、只写不读拒绝、shell 读/验证命令算回读、测试必须在写入之后、写前读不算、`echo` 不算、无结果/非零退出与 `echo test` 不算、stale/missing、扫描后又被改的文件、图片/密钥/越界、上限、goal 隔离的 sidecar 往返、`artifactRefs` 8 位前缀与无关产物拒绝、会话 header cwd 优先、present 的 DOCX 抽取与 shell 输出观察、验证器未读正文拒绝）、`host` 装配与守卫（按 agent 注册提示段、created/disposed 生命周期、schema↔配置页对照）、`verdict` 判决全分支（含回退、超时、失败重审、补审计跳过、停滞、预算、passed+账本降级、显式销账通过、漏写账本保留、验证器先读产物再通过、没点名锚点再问→续轮 / 停机、空白差异仍算引用、只读产物工具回填与 4 次往返上限）、`projection` 投影（折叠、落地归属、被停的轮不抢下一轮、判决挂在哪一轮、四行判决段与 `quoteAnchor`、旧 checkpoint 行补 `anchorHits`、引用稳定与无目标会话不换对象、两个 schema 永不抛、真实四轮流、恢复归一化、预算对齐与停机留余量、审计读投影）、`client` 浏览器半契约（驱动源、行定位、各态文案表含首轮两态、展开与键盘含「对应锚点」行、主题别名与裸色、词典键、配置页、脱敏 transcript 回放）。
+161 条：`logic` 纯函数（五段式往返、锚点不截断、账本溢出计数、`removedTodos`、`goalHistory`/`detectStall` 与停机 edit 不计、`parkedObjective` 四种停机标记、判决写读往返、`anchorHits` 上限与默认、系统提示的锚点规则、引用路径只认三种形态、证据去重、六种结束原因、配置钳位、显式空账本与省略账本的区分）、`artifacts` 产物审计（写入/补丁路径提取、只写不读拒绝、shell 读/验证命令算回读、静默 shell 写入器从命令提取路径且仍需回读、测试必须在写入之后、写前读不算、`echo` 不算、无结果/非零退出与 `echo test` 不算、stale/missing、扫描后又被改的文件、图片/密钥/越界、上限、goal 隔离的 sidecar 往返、`artifactRefs` 8 位前缀与无关产物拒绝、会话 header cwd 优先、present 的 DOCX 抽取与 shell 输出观察、验证器未读正文拒绝、closure 读取 `unchecked` 旧产物、视觉缺口归人工复核）、`host` 装配与守卫（按 agent 注册提示段、created/disposed 生命周期、schema↔配置页对照）、`verdict` 判决全分支（含回退、超时、失败重审、补审计跳过、停滞、预算、passed+账本降级、显式销账通过、漏写账本保留、验证器先读产物再通过、没点名锚点再问→续轮 / 停机、空白差异仍算引用、只读产物工具回填与 4 次往返上限、一次 closure 完成 / closure 失败 park / closure 判定未达成续轮 / 视觉人工确认 / 结构化账本自动销账 / 已 met 焦点丢弃 / 关键验收未 met 改判 / 未结账本不被收口抹掉、running agent 的判决延后到 idle maintenance、iterate 判决等下一轮进 inbox 才结束 maintenance）、`projection` 投影（折叠、落地归属、被停的轮不抢下一轮、判决挂在哪一轮、四行判决段与 `quoteAnchor`、旧 checkpoint 行补 `anchorHits`、引用稳定与无目标会话不换对象、两个 schema 永不抛、真实四轮流、恢复归一化、显式轮次上限不被配置覆盖、预算对齐与停机留余量、审计读投影）、`client` 浏览器半契约（驱动源、行定位、各态文案表含首轮两态、展开与键盘含「对应锚点」行、主题别名与裸色、词典键、配置页、脱敏 transcript 回放）。
 
 ## 兼容
 
@@ -172,3 +174,5 @@ npm run replay  # node tools/replay.mjs tests/fixtures/stream-park-resume.jsonl�
 - [docs/DESIGN.md](docs/DESIGN.md) — 判决表、位置的机制、被否决与已接受的做法
 - [docs/DETAIL.md](docs/DETAIL.md) — 代码落点、时序、踩过的坑（维护者）
 - [CHANGELOG.md](CHANGELOG.md) — 从 2.18.2 起
+
+
