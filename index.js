@@ -452,7 +452,6 @@ async function callVerifier(ctx, route, cfg, input, signal, toolkit) {
       return { text: final.text, finish: final.finish }
     }
   }
-  return { text: '', finish: '' }
 }
 
 /**
@@ -1716,7 +1715,10 @@ export function apply(ctx, config) {
             return
           }
         }
-        if (cfg.artifactCheck && auditError !== '') saveManifest(session.id, audit.manifest, goalId)
+        // The manifest was saved only when the scan succeeded (see above). A
+        // failed scan leaves the previous sidecar untouched: writing its empty
+        // or half-built replacement here would erase the real history on the
+        // next round, when that history is exactly what the audit needs.
         const outcome = applyVerdict(agent, goalId, expectedRevision, finalVerdict, anchor, carried, acceptance, round, auditedTurn, finalRoute)
         trace({ step: 'verdict', turn, round, passed: finalVerdict.passed, anchorHits: finalVerdict.anchorHits, outcome })
         warn(outcome)
@@ -1806,7 +1808,7 @@ export function apply(ctx, config) {
       try {
         onGoalChanged(agent, change)
       } catch (error) {
-        warn(`could not correct goal "${change?.ref?.id ?? '?'}": ${error?.message ?? error}`)
+        warn(`could not correct goal "${change?.goal?.id ?? '?'}": ${error?.message ?? error}`)
       }
     })
     const offDisposed = ctx.on('agent/disposed', ({ agent }) => {

@@ -10,11 +10,11 @@
 
 | 目标自迭代 | 一轮要过六道关 |
 | --- | --- |
-| ![目标自迭代主视觉](https://cdn.jsdelivr.net/npm/dsh-goal-iteration@2.28.3/promo/01-hero.png) | ![一轮要过六道关](https://cdn.jsdelivr.net/npm/dsh-goal-iteration@2.28.3/promo/02-mechanism.png) |
+| ![目标自迭代主视觉](https://cdn.jsdelivr.net/npm/dsh-goal-iteration@2.28.4/promo/01-hero.png) | ![一轮要过六道关](https://cdn.jsdelivr.net/npm/dsh-goal-iteration@2.28.4/promo/02-mechanism.png) |
 
 | 那一行自己会说真话 | 它修的不是「完成」 |
 | --- | --- |
-| ![那一行自己会说真话](https://cdn.jsdelivr.net/npm/dsh-goal-iteration@2.28.3/promo/03-frontend.png) | ![它修的不是「完成」](https://cdn.jsdelivr.net/npm/dsh-goal-iteration@2.28.3/promo/04-why.png) |
+| ![那一行自己会说真话](https://cdn.jsdelivr.net/npm/dsh-goal-iteration@2.28.4/promo/03-frontend.png) | ![它修的不是「完成」](https://cdn.jsdelivr.net/npm/dsh-goal-iteration@2.28.4/promo/04-why.png) |
 
 ## 机制
 
@@ -46,7 +46,7 @@
 3. 光影与色温统一
 ```
 
-- 锚点只从该 goal 首个 `create` 事件取，之后任何 `edit` 都不会碰到它；`composeObjective` 写回时锚点全文写入，**不参与长度截断**。
+- 锚点只从该 goal 首个 `create` 事件取，之后任何 `edit` 都不会碰到它；`composeObjective` 写回时锚点全文写入，不参与常规截断（只有锚点本身就超过 `maxObjectiveChars` 的硬上限这种极端情况，硬上限才会截断整份目标，防止宿主写不回）。
 - **账本只增不减**：验证器每轮逐条结算上轮遗留，只有证据能销一条；验证器漏写账本时代码退回目标上原有的那份，绝不凭空销账。账本放不下时溢出条目压成一行「另有 N 条未逐条列出」，计数不会丢。
 - 焦点段上面可以有一行提示（预算、停滞），宿主每轮把目标全文念给执行模型，所以执行模型和验证器看到的是同一份预算。
 - 判决段记录**上一轮**的判决（通过 / 未通过 / 停机 / 验证器故障 + 对照过的锚点条款 + 理由 + 路由，四行以内），是给人看的：点开对话流那一行就能读到，不必翻诊断文件。它不参与下一轮的执行指令，只有焦点段是。
@@ -124,15 +124,18 @@
 | 状态 | 判据 | 表现 |
 | --- | --- | --- |
 | 目标自迭代 | 本轮是最新一轮，判决还没落地 | 扫光循环，线与字自身亮起 |
-| 目标已迭代 | 本轮结束被审计过（不是 aborted / max-tokens / error 结束）**且**目标已不再说本轮开轮时的话——只有审计会改写 objective | 最后扫一遍到右端退出，字交叉换位，落成薄荷绿；之后目标暂停、完成都不改口 |
+| 目标已迭代 | 本轮结束被审计过（不是 aborted / max-tokens / error 结束）**且**目标已不再说本轮开轮时的话——只有审计会改写 objective | 最后扫一遍到右端退出，字交叉换位，落成薄荷绿；之后目标暂停不改口，但目标完成时最新轮会再改成「已完成」 |
+| 目标已完成 | 最新轮、phase=complete、这个目标真的迭代过（`roundsStarted ≥ 2`） | 薄荷绿，最后一次扫光收束，字落到「已完成」，带「共 N 轮 · 账本已清」 |
 | 目标已暂停 | phase=paused，且本轮是最新一轮 | 琥珀黄，扫光原地淡出 |
 | 目标受阻 | phase=blocked，同上 | 红，执行模型自己说走不下去 |
-| 目标无需迭代 | 单轮目标首轮即 complete，objective 从未改写 | 薄荷绿，无扫光，带「共 N 轮 · 账本已清」 |
+| 目标无需迭代 | 单轮目标首轮即 complete，没有开下一轮（`roundsStarted = 1`） | 薄荷绿，无扫光；单轮不写轮次 |
 | （不画） | 非最新的未落地轮、没结束的轮 | 无 |
 
 「已迭代」要两个事实同时成立，缺一不可：轮被审计过，objective 确实变了。少了前者，被人中途停下的 r2 会把 r3 的落地冒认成自己的；少了后者，审计停了目标却没改写的轮会谎称迭代。revision 不用作判据——它在每次 durable 变更时都动，说不出是谁动的。
 
-- **首轮和别的轮一样走这张表。** 第 1 轮结束后立刻是「目标自迭代」，审计落地切「目标已迭代」，然后才有第 2 轮——第 2 轮「继续执行目标」条上面那一行就是首轮的。第 N 轮的行永远在第 N 轮内容末尾、第 N+1 轮条的正上方；每一轮都有自己的一行。
+「已完成」只写在**最新那一轮**上：更早的落地轮仍然是「目标已迭代」，那是它们真实做过的事；最新轮不再重复说「已迭代」，而是把整个目标的结束说出来。它不另起一行——一行回答里只留一个目标信息。单轮目标没有迭代史，首轮直接收口时仍说「目标无需迭代」，不冒充一次并不存在的迭代。
+
+- **首轮和别的轮一样走这张表。** 第 1 轮结束后立刻是「目标自迭代」，审计落地切「目标已迭代」，然后才有第 2 轮——第 2 轮「继续执行目标」条上面那一行就是首轮的。第 N 轮的行永远在第 N 轮内容末尾、第 N+1 轮条的正上方；每一轮都有自己的一行。若目标在最新轮收口，最新轮就从「自迭代」直接落到「已完成」。
 - 判决没落地时不写「已迭代」；暂停时绝不显示「已迭代」；被人停下的轮永远不认下一轮的落地。
 - **整行可点开**：有判决的行是可聚焦的按钮（`Enter` / 空格 / 点击），展开出「判决 / 对应锚点 / 理由 / 路由」——这就是目标第五段那份记录，不用去翻诊断文件。「对应锚点」是验证器本轮对照过的用户原话（没有就不显示这一行）。没有判决的行仍是不可展开的分隔符，键盘 Tab 也跳不过去（它本来就不是控件）。
 - 左右线到字的间距对称：字距挂在文字层并用负 margin 抵消尾隙，盒子宽度等于视觉宽度；展开时盒子只往下长，折叠态几何不变。
@@ -161,7 +164,7 @@ npm test      # node --test tests/{logic,artifacts,host,verdict,projection,clien
 npm run replay  # node tools/replay.mjs tests/fixtures/stream-park-resume.jsonl，按真实日志逐事件打印每行说什么
 ```
 
-161 条：`logic` 纯函数（五段式往返、锚点不截断、账本溢出计数、`removedTodos`、`goalHistory`/`detectStall` 与停机 edit 不计、`parkedObjective` 四种停机标记、判决写读往返、`anchorHits` 上限与默认、系统提示的锚点规则、引用路径只认三种形态、证据去重、六种结束原因、配置钳位、显式空账本与省略账本的区分）、`artifacts` 产物审计（写入/补丁路径提取、只写不读拒绝、shell 读/验证命令算回读、静默 shell 写入器从命令提取路径且仍需回读、测试必须在写入之后、写前读不算、`echo` 不算、无结果/非零退出与 `echo test` 不算、stale/missing、扫描后又被改的文件、图片/密钥/越界、上限、goal 隔离的 sidecar 往返、`artifactRefs` 8 位前缀与无关产物拒绝、会话 header cwd 优先、present 的 DOCX 抽取与 shell 输出观察、验证器未读正文拒绝、closure 读取 `unchecked` 旧产物、视觉缺口归人工复核）、`host` 装配与守卫（按 agent 注册提示段、created/disposed 生命周期、schema↔配置页对照）、`verdict` 判决全分支（含回退、超时、失败重审、补审计跳过、停滞、预算、passed+账本降级、显式销账通过、漏写账本保留、验证器先读产物再通过、没点名锚点再问→续轮 / 停机、空白差异仍算引用、只读产物工具回填与 4 次往返上限、一次 closure 完成 / closure 失败 park / closure 判定未达成续轮 / 视觉人工确认 / 结构化账本自动销账 / 已 met 焦点丢弃 / 关键验收未 met 改判 / 未结账本不被收口抹掉、running agent 的判决延后到 idle maintenance、iterate 判决等下一轮进 inbox 才结束 maintenance）、`projection` 投影（折叠、落地归属、被停的轮不抢下一轮、判决挂在哪一轮、四行判决段与 `quoteAnchor`、旧 checkpoint 行补 `anchorHits`、引用稳定与无目标会话不换对象、两个 schema 永不抛、真实四轮流、恢复归一化、显式轮次上限不被配置覆盖、预算对齐与停机留余量、审计读投影）、`client` 浏览器半契约（驱动源、行定位、各态文案表含首轮两态、展开与键盘含「对应锚点」行、主题别名与裸色、词典键、配置页、脱敏 transcript 回放）。
+165 条：`logic` 纯函数（五段式往返、锚点常规不截断、锚点内嵌段标记不被误切、账本溢出计数、`removedTodos`、`goalHistory`/`detectStall` 与停机 edit 不计、`parkedObjective` 四种停机标记、判决写读往返、`anchorHits` 上限与默认、系统提示的锚点规则、引用路径只认三种形态、证据去重、六种结束原因、配置钳位、显式空账本与省略账本的区分）、`artifacts` 产物审计（写入/补丁路径提取、只写不读拒绝、shell 读/验证命令算回读、静默 shell 写入器从命令提取路径且仍需回读、测试必须在写入之后、写前读不算、`echo` 不算、无结果/非零退出与 `echo test` 不算、stale/missing、扫描后又被改的文件、图片/密钥/越界、上限、goal 隔离的 sidecar 往返、`artifactRefs` 8 位前缀与无关产物拒绝、会话 header cwd 优先、present 的 DOCX 抽取与 shell 输出观察、验证器未读正文拒绝、closure 读取 `unchecked` 旧产物、视觉缺口归人工复核）、`host` 装配与守卫（按 agent 注册提示段、created/disposed 生命周期、schema↔配置页对照）、`verdict` 判决全分支（含回退、超时、失败重审、补审计跳过、停滞、预算、passed+账本降级、显式销账通过、漏写账本保留、验证器先读产物再通过、没点名锚点再问→续轮 / 停机、空白差异仍算引用、只读产物工具回填与 4 次往返上限、一次 closure 完成 / closure 失败 park / closure 判定未达成续轮 / 视觉人工确认 / 结构化账本自动销账 / 已 met 焦点丢弃 / 关键验收未 met 改判 / 未结账本不被收口抹掉、running agent 的判决延后到 idle maintenance、iterate 判决等下一轮进 inbox 才结束 maintenance）、`projection` 投影（折叠、落地归属、落地在目标文本回环后仍保留、被停的轮不抢下一轮、判决挂在哪一轮、四行判决段与 `quoteAnchor`、旧 checkpoint 行补 `anchorHits`、引用稳定与无目标会话不换对象、两个 schema 永不抛、真实四轮流、恢复归一化、显式轮次上限不被配置覆盖、预算对齐与停机留余量、审计读投影）、`client` 浏览器半契约（驱动源、行定位、各态文案表含首轮两态与「无需迭代 / 已完成」两态、展开与键盘含「对应锚点」行、主题别名与裸色、词典键、配置页、脱敏 transcript 回放、回放完成态）。
 
 ## 兼容
 
@@ -174,5 +177,3 @@ npm run replay  # node tools/replay.mjs tests/fixtures/stream-park-resume.jsonl�
 - [docs/DESIGN.md](docs/DESIGN.md) — 判决表、位置的机制、被否决与已接受的做法
 - [docs/DETAIL.md](docs/DETAIL.md) — 代码落点、时序、踩过的坑（维护者）
 - [CHANGELOG.md](CHANGELOG.md) — 从 2.18.2 起
-
-

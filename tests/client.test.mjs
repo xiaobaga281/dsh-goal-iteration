@@ -596,9 +596,11 @@ test('a stored route the catalog no longer lists stays visible instead of silent
   assert.deepEqual(json(selects[2].children.map((option) => option.props.value)), ['', 'ghost'])
 })
 
-// The row says one of six things, and which one is a pure function of two
-// inputs. This walks the whole table: every phase, with and without a landed
-// verdict, on the newest round and on an earlier one. If a cell changes, it
+// The row says one of seven things, and which one is a pure function of the
+// facts the Host folded. This walks the whole table: every phase, with and
+// without a landed verdict, on the newest round and on an earlier one. A close
+// is the one case where the phase outranks a landing: an iterated goal that has
+// completed says 已完成 on its newest row, not 已迭代. If a cell changes, it
 // changes here first — nothing about the row's words is decided anywhere else.
 
 test('every word the row can say comes from one table', () => {
@@ -622,6 +624,11 @@ test('every word the row can say comes from one table', () => {
 
   // phase     landed  newest  → words
   const table = [
+    // A close on the newest round outranks a landing: the goal finished here,
+    // and a goal that really iterated (two or more rounds) says 已完成. Its
+    // earlier landed rows still say 已迭代, because that is what they did.
+    ['complete', true, true, '目标已完成'],
+    ['complete', false, true, '目标已完成'],
     // A landed round keeps its words whatever the goal did afterwards, and
     // whether or not a later round has opened.
     ['active', true, true, '目标已迭代'],
@@ -633,7 +640,6 @@ test('every word the row can say comes from one table', () => {
     // A park, a block or a close is said once — on the newest round.
     ['paused', false, true, '目标已暂停'],
     ['blocked', false, true, '目标受阻'],
-    ['complete', false, true, '目标无需迭代'],
     // An earlier round that did not land has no words of its own: it neither
     // iterated nor is where the goal stopped.
     ['active', false, false, '（不画）'],
@@ -662,7 +668,11 @@ test('every word the row can say comes from one table', () => {
   assert.deepEqual(skin(draw({ phase: 'active', landed: true })), ['data-done', 'data-goal-iteration'])
   assert.deepEqual(skin(draw({ phase: 'paused' })), ['data-goal-iteration', 'data-halt', 'data-paused'])
   assert.deepEqual(skin(draw({ phase: 'blocked' })), ['data-blocked', 'data-goal-iteration', 'data-halt'])
-  assert.deepEqual(skin(draw({ phase: 'complete' })), ['data-goal-iteration', 'data-noop'])
+  assert.deepEqual(skin(draw({ phase: 'complete' })), ['data-complete', 'data-goal-iteration'])
+  assert.deepEqual(skin(draw({ phase: 'complete', landed: true })), ['data-complete', 'data-goal-iteration'])
+  // One round, never opened a second: the closing row is a no-op, not a
+  // completion, even though the passing audit wrote its verdict into objective.
+  assert.deepEqual(skin(draw({ phase: 'complete', round: 1, landed: true })), ['data-goal-iteration', 'data-noop'])
 
   // A closing line after several rounds carries the count; a single-round one
   // does not pad itself with "共 1 轮".
@@ -754,9 +764,13 @@ test('a round the person stopped never claims the landing of the round after it'
   // survives the goal being paused afterwards.
   assert.equal(show(r3, 'active', B, 3), '目标已迭代')
   assert.equal(show(r3, 'paused', B, 3), '目标已迭代')
-  // A round that ended `completed` but whose objective was not rewritten (the
-  // audit parked or closed the goal instead) did not land, and says so.
-  assert.equal(show(record(1), 'complete', '写一个精美的散文', 1), '目标无需迭代')
+  // A single-round goal closes without opening a second round. Even when the
+  // passing audit wrote its verdict into the objective (`landed` true), there
+  // was no iteration to report: it says 无需迭代, not 已完成.
+  assert.equal(show(record(1, { landed: true }), 'complete', '写一个精美的散文', 1), '目标无需迭代')
+  // A completed multi-round goal says 已完成 on its newest row, even though the
+  // passing audit also changed the objective.
+  assert.equal(show(record(2, { landed: true }), 'complete', '写一个精美的散文', 2), '目标已完成')
 })
 
 
@@ -782,6 +796,18 @@ test('every colour is a Host theme alias; the only literals left are artwork', (
   assert.deepEqual([...new Set(bare.filter((colour) => !artwork.has(colour)))], [])
 })
 
+test('the sweep lights the row ink instead of painting an opaque white copy', () => {
+  // The old layer was white text with a wide white glow, sitting exactly over
+  // the label: when the mask crossed it the words looked covered, not lit.
+  assert.match(source, /\.\$\{P\}hl \.\$\{P\}lab\{color:var\(--gi-ink\)/)
+  assert.ok(!/\.\$\{P\}hl \.\$\{P\}lab\{[^}]*label-on-color/.test(source))
+  assert.ok(source.includes('text-shadow:0 0 9px var(--gi-lit)'))
+  // The duplicate row must reserve the subtitle's width, or its label drifts
+  // sideways and paints over the real words.
+  assert.ok(source.includes('.${P}ghost{visibility:hidden}'))
+  assert.ok(source.includes('className: `${P}sub ${P}ghost`'))
+})
+
 test('both dictionaries carry the same keys, and every key is spoken somewhere', () => {
   const { captured } = boot()
   const [, dictionaries] = captured.locales[0]
@@ -791,6 +817,24 @@ test('both dictionaries carry the same keys, and every key is spoken somewhere',
   const spoken = new Set([...source.matchAll(/'((?:label|cfg)\.[A-Za-z.]+)'/g)].map((match) => match[1]))
   for (const key of zhKeys) assert.ok(spoken.has(key), `dictionary key never used: ${key}`)
 })
+test('replay says 已完成 when a closed goal really iterated', async () => {
+  const { replayStream } = await import('../tools/replay.mjs')
+  const goal = (objective, phase = 'active') => ({ id: 'g1', objective, phase })
+  const events = [
+    { seq: 1, type: 'goal/change', data: { kind: 'goal/change', operation: 'create', goal: goal('A') } },
+    { seq: 2, type: 'turn/start', data: { turn: 1 } },
+    { seq: 3, type: 'user/message', data: { turn: 1, source: { kind: 'goal', goalId: 'g1', round: 1 } } },
+    { seq: 4, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
+    { seq: 5, type: 'goal/change', data: { kind: 'goal/change', operation: 'edit', goal: goal('B') } },
+    { seq: 6, type: 'turn/start', data: { turn: 2 } },
+    { seq: 7, type: 'user/message', data: { turn: 2, source: { kind: 'goal', goalId: 'g1', round: 2 } } },
+    { seq: 8, type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } },
+    { seq: 9, type: 'goal/change', data: { kind: 'goal/change', operation: 'complete', goal: goal('B', 'complete') } },
+  ]
+  const { rounds } = replayStream(events, process.cwd())
+  assert.deepEqual(rounds.map((round) => round.words), ['已迭代', '已完成'])
+})
+
 test('a sanitised transcript reads back exactly as the screen did', async () => {
   const { replayStream } = await import('../tools/replay.mjs')
   const events = readFileSync(join(process.cwd(), 'tests/fixtures/stream-park-resume.jsonl'), 'utf8')

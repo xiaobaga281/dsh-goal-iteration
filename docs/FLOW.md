@@ -149,29 +149,30 @@ Continue working toward the objective in this same session. …
 | 输入 | 含义 |
 |---|---|
 | `phase` | 目标的现行阶段：`active` / `paused` / `blocked` / `complete` |
-| `landed` | **这一轮的判决是否已经落地**，两个事实缺一不可：① 这一轮自己的 turn 被审计过——不是 `aborted` / `max-tokens` / `error` 结束的（宿主不审这三种；`interrupted` 与 `forked` 照审，这是重启后目标能自己接上的原因），而审计是唯一会改写 objective 的东西；② 目标的 `objective` 现在已经不等于这一轮开跑时那一句话。2.21 起这两个事实在 Host 的折叠里一次算死（`rounds[]` 里记着开轮时的 objective，`goal/change` 带来最新的那份，逐个比对），浏览器只读 `round.landed`。没被审计的轮，无论后面的轮把 objective 改成什么，都不可能「落地」 |
+| `landed` | **这一轮的判决是否已经落地**，两个事实缺一不可：① 这一轮自己的 turn 被审计过——不是 `aborted` / `max-tokens` / `error` 结束的（宿主不审这三种；`interrupted` 与 `forked` 照审，这是重启后目标能自己接上的原因），而审计是唯一会改写 objective 的东西；② 审计落地时目标的 `objective` 确实被改写了。折叠在判决落下时把 `landed` 记在轮上，旧 checkpoint 没有这个字段才退回「与当前 objective 比较」。浏览器只读 `round.landed`。没被审计的轮，无论后面的轮把 objective 改成什么，都不可能「落地」 |
 | `newest` | 这一轮是不是最新开始的轮（`roundsStarted === round`）。暂停 / 受阻 / 收尾只在这一行说一次；被中止、判决没落地的中间轮不画 |
 
-| landed | newest | phase | 这一行 |
-|---|---|---|---|
-| 是 | 任意 | 任意 | 目标已迭代 |
-| 否 | 否 | 任意 | 不画 |
-| 否 | 是 | paused | 目标已暂停（这一轮判决的 kind 是「验证器故障」时带副标题「目标发生错误」） |
-| 否 | 是 | blocked | 目标受阻 |
-| 否 | 是 | complete | 目标无需迭代（`roundsStarted ≥ 2` 时带「共 N 轮 · 账本已清」） |
-| 否 | 是 | active | 目标自迭代（扫光） |
+| landed | newest | phase | roundsStarted | 这一行 |
+|---|---|---|---|---|
+| 任意 | 是 | complete | ≥ 2 | 目标已完成（带「共 N 轮 · 账本已清」） |
+| 任意 | 是 | complete | 1 | 目标无需迭代（单轮直接收口，没有下一轮） |
+| 是 | 任意 | 其余 | 任意 | 目标已迭代（最新轮 complete 时由上两行接管） |
+| 否 | 否 | 任意 | 任意 | 不画 |
+| 否 | 是 | paused | 任意 | 目标已暂停（这一轮判决的 kind 是「验证器故障」时带副标题「目标发生错误」） |
+| 否 | 是 | blocked | 任意 | 目标受阻 |
+| 否 | 是 | active | 任意 | 目标自迭代（扫光） |
 
 **首轮没有特例。** 第 1 轮结束后审计一出就是「目标自迭代」，落地切「目标已迭代」，然后才开第 2 轮——第 2 轮「继续执行目标」条上面那一行就是首轮的；第 N 轮的行永远在第 N 轮内容末尾、第 N+1 轮条的正上方。2.23.1 曾把首轮的两种迭代字样都禁掉（当时主人原话「首轮就有那一行 → 不对」），结果第 2 轮条上面空着、第 3 轮条上面才有行，看上去像少了一轮；2.24.1 撤回这条，投影里的 `mode` 字段随之删除。
 
 **为什么是「objective 比对 + 审计过」而不是别的**：此前试过三种「间接证据」都被真实流回放证伪——`revision` 在每一次持久变更上都 +1，包括这一轮自己结束后的 pause 和 complete，拿它当落地会把「本轮验证失败被暂停」读成「已迭代」；`roundsStarted > round` 在「手动中止 + 手动恢复」开的下一轮上也成立，被中止的轮会被判落地；`revision` 差 ≥2（edit + resume）在 r2 被中止、r1 曾 edit 过的会话里也成立。objective 是唯一一个**只有审计会改**的字段，而审计不跑在被人停下 / 被 max-tokens 截断 / 出错的轮上——所以单看 objective 还不够：r2 被手动中止、r3 在同一句话上手动恢复，r3 的审计改写 objective 之后，r2 也会「看见」目标变了。加上「这一轮被审计过」（`ended` 非空且不在 `aborted` / `max-tokens` / `error` 里，与 `logic.js` 的 `isBrokenReason` 同一组三种），每一次落地就只属于产生它的那一轮的审计。
 
-代码里就是 `resolveRow(phase, landed, newest)` 一个纯函数配一张 `LOOK` 表（词与 data 属性），`Divider` 只负责渲染。改语义改表，不在组件里加分支；`tests/client.test.mjs` 里有一条测试把整张表逐格走一遍。判决文案由 `verdict.kind` 查 `VERDICT_LOOK`（通过 / 未通过 / 停机 / 验证器故障），行里的「目标发生错误」副标题也认这个 kind，不再 grep 目标文本。
+代码里就是 `resolveRow(phase, landed, newest, roundsStarted)` 一个纯函数配一张 `LOOK` 表（词与 data 属性），`Divider` 只负责渲染。改语义改表，不在组件里加分支；`tests/client.test.mjs` 里有一条测试把整张表逐格走一遍。判决文案由 `verdict.kind` 查 `VERDICT_LOOK`（通过 / 未通过 / 停机 / 验证器故障），行里的「目标发生错误」副标题也认这个 kind，不再 grep 目标文本。
 
-一句话：**这一行说的是这一轮的判决落地了没有；目标停没停，看 `phase`；是不是最新一轮，看 `newest`。**
+一句话：**这一行说的是这一轮的判决落地了没有；目标停没停，看 `phase`；是不是最新一轮，看 `newest`；目标有没有真的迭代过，看 `roundsStarted`。**
 
 ## 八、目标收尾的那一行
 
-收口不是第二种行：目标 `complete` 后，最后一轮的判决已经写回 objective（`landed` 成立），所以它显示「目标已迭代」，前面已落地的轮次同样显示「目标已迭代」——这正是它们真实发生过的事。而 `complete` 且 `landed` 不成立的轮（验证器判「无需再改」直接收口）显示「目标无需迭代」，多轮时末尾附「共 N 轮 · 账本已清」，作为收据。
+收口不是第二种行：目标 `complete` 后，最新轮不再停在「目标已迭代」。这个目标真的迭代过（`roundsStarted ≥ 2`）时，最新轮改说「目标已完成」，末尾带「共 N 轮 · 账本已清」作为收据；更早的落地轮仍是「目标已迭代」，因为那正是它们真实做过的事。只有单轮目标首轮直接收口、没有开下一轮（`roundsStarted = 1`）才说「目标无需迭代」，它没有迭代史。两种情况都写在原来那一行上，不另起一行。
 
 ## 九、预算与停滞
 
@@ -199,4 +200,3 @@ Continue working toward the objective in this same session. …
 以上四种都会在目标里留下**对应那一种**的停机标记。2.20 起恢复（`resume`）时插件认这些标记并把它们抹掉：`stalled` / `budget` 的焦点本来就是下一步，原样留下；`stopped` / `error` 没有可信的下一步，就把账本变成焦点（`逐条销账：…`，让人接手时知道第一件事是逐条处理这些）。人自己改写的目标没有标记，恢复时一个字都不动。
 
 `block` 只在一种情况下出现：执行模型自己调 `update_goal blocked`。那是它的诚实信号，插件不审计那一轮，前端画红色「目标受阻」。
-

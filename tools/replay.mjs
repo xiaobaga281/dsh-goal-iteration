@@ -19,6 +19,7 @@ const WORDS = {
   none: '·',
   iterating: '自迭代',
   done: '已迭代',
+  complete: '已完成',
   noop: '无需迭代',
   paused: '已暂停',
   blocked: '受阻',
@@ -52,7 +53,7 @@ export function replayStream(events, pluginDir) {
   const speak = (seq) => {
     const view = roundsView(state)
     const rows = view.rounds.map((round) => {
-      const kind = resolveRow(phase, round.landed === true, round.round === view.roundsStarted)
+      const kind = resolveRow(phase, round.landed === true, round.round === view.roundsStarted, view.roundsStarted)
       return `r${round.round}:${WORDS[kind] ?? kind}`
     })
     const line = rows.join(' ')
@@ -71,7 +72,7 @@ export function replayStream(events, pluginDir) {
   return {
     rounds: view.rounds.map((round) => ({
       round: round.round,
-      words: WORDS[resolveRow(phase, round.landed === true, round.round === view.roundsStarted)],
+      words: WORDS[resolveRow(phase, round.landed === true, round.round === view.roundsStarted, view.roundsStarted)],
       ended: round.ended,
     })),
     trace,

@@ -101,7 +101,7 @@ session append cannot reenter while another append is being published
 
 **判决必须点名锚点（2.24）。** 验证器输出多一个 `anchorHits`：逐字引用锚点原文中本轮证据对照过的条款片段，1–6 条。它在验证器循环里就核：回复可用 = `extractJson` 解得开 **且** `quoteAnchor(normalizeVerdict(parsed).anchorHits, anchor).length > 0`。`quoteAnchor` 两侧去掉所有空白后 `includes`（锚点在目标里可能被折行、引用没有），丢非字符串 / 空 / 重复 / 非逐字的项，锚点为空返回 `[]`。一条都对不上与坏 JSON 走同一条路：`retried` 单标志，同一路由 `attempts.splice(index + 1, 0, attempt)` 再问一次，仍不行就抛 → 验证器故障停机（不走回退路由——是模型答得不对，不是路由坏）。再问时 prompt = 原 input + `ANCHOR_RETRY_NOTE`（只对「没点名锚点」附注；坏 JSON 不附，因为它缺的不是提醒），超时按 prompt 长度算。诊断 `verify-retry` 带 `why`。循环结束后写入的 `anchorHits` 只保留逐字命中的项，所以目标里与展开面板里的「对应锚点」只会有用户自己的话。为什么要这条：锚点逐字不改、每轮注入、验证器 schema 碰不到，这些都是硬保证，但没有东西要求验证器**说自己对照了锚点的哪一句**——判决理由可以写得很像样却与锚点一字不沾。`anchorHits` 把「对照过」变成可核对的声明；提示词同时要求：焦点对不上锚点任何一条 = 方向漂了 → `passed:false`、`nextFocus:''` 停机交人。**自定义 `system` 提示必须要求输出 `anchorHits`**，否则每次判决都被当不可读判决停机。
 
-**轮末验证的生命周期（2.28.3）。** `turn/end` 监听只做同步预检并把验证登记为 pending，不再直接启动 fire-and-forget 的异步 IIFE。真正的启动点是 `agent/status` 的 `idle` 转换：插件用 `prepend` 抢在 goal round driver 之前，把 pending 交给 `agent.runMaintenance`。maintenance 会替换 `agent.activityDone`，所以 `agent.whenIdle()` 会继续等待；headless runner 的 `whenIdle` 循环、`sessions.flush`、`io.exit` 因此都排在验证之后，`ctx.llm` / `ctx.goals` 不会在进程退出后变成 inactive context。web/SDK 走同一路径，验证先于下一轮 reservation。判决为 iterate 时，验证器还会在 maintenance 内等到 round driver 把下一轮 goal message 放进 `inbox.nextTurn` 再返回；否则 headless 会在 `resume` 与 reservation 之间的空隙里退出，第一轮判决虽已落地，第二轮却永远不跑。若 idle 转换被别的 maintenance 占住，`runMaintenance` 同步抛，pending 保留：注册一次 `whenIdle` 重试，下一次 idle 也会再触发；`agent/disposed` 删除 pending，避免对已销毁 agent 无限重试。没有 `runMaintenance` 的旧宿主/测试 harness 退回原来的异步执行，行为不变。
+**轮末验证的生命周期（2.28.3 起）。** `turn/end` 监听只做同步预检并把验证登记为 pending，不再直接启动 fire-and-forget 的异步 IIFE。真正的启动点是 `agent/status` 的 `idle` 转换：插件用 `prepend` 抢在 goal round driver 之前，把 pending 交给 `agent.runMaintenance`。maintenance 会替换 `agent.activityDone`，所以 `agent.whenIdle()` 会继续等待；headless runner 的 `whenIdle` 循环、`sessions.flush`、`io.exit` 因此都排在验证之后，`ctx.llm` / `ctx.goals` 不会在进程退出后变成 inactive context。web/SDK 走同一路径，验证先于下一轮 reservation。判决为 iterate 时，验证器还会在 maintenance 内等到 round driver 把下一轮 goal message 放进 `inbox.nextTurn` 再返回；否则 headless 会在 `resume` 与 reservation 之间的空隙里退出，第一轮判决虽已落地，第二轮却永远不跑。若 idle 转换被别的 maintenance 占住，`runMaintenance` 同步抛，pending 保留：注册一次 `whenIdle` 重试，下一次 idle 也会再触发；`agent/disposed` 删除 pending，避免对已销毁 agent 无限重试。没有 `runMaintenance` 的旧宿主/测试 harness 退回原来的异步执行，行为不变。
 
 `maybeVerify` 在确认目标 active 之后、读任何轮次事实之前先做一件事：`budgetPatch(goal, cfg, 'audit')`。2.28.2 起语义是「显式值优先、配置做默认与上限」：目标仍带宿主默认 `256` 时，用一笔 `edit({maxGoalRounds})` 对齐到配置并重读目标（诊断 `budget-synced`，`operation: 'audit'`）；`create_goal` 显式给的更小上限保留，不因为配置更大就抬上去；配置比目标上限小且 `roundsStarted < maxRounds` 时仍下压（宿主的 `resume` 在用满时直接拒绝，UI 又没有改上限的出口，压到已用轮数以下就是死路）。预算停机后调大再 `resume` 是唯一的抬升路径，`onGoalChanged` 用 `operation: 'resume'` 识别。放在这里是因为接下来验证器输入的 `maxRounds` 和 `applyVerdict` 写进目标的预算提示都从目标读：晚一步就是「宿主 `Round: 4/12`、目标里写第 4 / 8 轮」两个 M 同框。
 
@@ -163,18 +163,19 @@ Host 侧读同一份折叠：`roundFacts(session, events)` 返回 `{ last, turn,
 
 **每结束一轮留一行，历史全部保留；暂停 / 受阻 / 收尾只在最新一轮上说一次。**
 
-| 属性 | 判据（`resolveRow(phase, landed, newest)`） |
+| 属性 | 判据（`resolveRow(phase, landed, newest, roundsStarted)`） |
 | --- | --- |
 | `data-live`（自迭代，扫光循环） | `!landed && newest && active` |
-| `data-done`（已迭代，薄荷绿，双层字交叉淡入） | `landed`（任意 phase） |
+| `data-done`（已迭代，薄荷绿，双层字交叉淡入） | `landed`，但不是「最新轮已收口」；最新轮 `complete` 由下面两行接管 |
+| `data-complete`（已完成，薄荷绿，最后一次扫光收束） | `newest && complete && roundsStarted ≥ 2` |
+| `data-noop`（无需迭代） | `newest && complete && roundsStarted < 2`；单轮不写轮次 |
 | `data-paused`（琥珀黄） | `!landed && newest && paused` |
 | `data-blocked`（红） | `!landed && newest && blocked` |
-| `data-noop`（无需迭代） | `!landed && newest && complete`；`roundsStarted ≥ 2` 副标题「共 N 轮 · 账本已清」 |
 | 不画 | `!landed && !newest` |
 
 首轮不特判（2.24.1 撤回了 2.23.1 的 `first` 分支）：第 1 轮结束后同样先「自迭代」、落地后「已迭代」，这一行就落在第 2 轮「继续执行目标」条的正上方。
 
-`landed` 现在由折叠算好、随视图下发：这一轮 `ended` 非空且不在 `{aborted, max-tokens, error}` 里（与 `logic.js` 的 `isBrokenReason` 同一组；`interrupted` / `forked` 宿主照审）**且**目标现在的 `objective` 与本轮开轮时那一句话不同。开轮时的 objective 由折叠从 goal 源消息里存进该轮记录，最新的是折叠里那一个 `objective`——**浏览器不再解析 `<goal_round>`**。组件额外做两件事：按 `round.turn === turn` 找记录，并核对 `roundsFace.goalId === goal.id`（归档的旧目标不画）。
+`landed` 现在由折叠算好、随视图下发：这一轮 `ended` 非空且不在 `{aborted, max-tokens, error}` 里（与 `logic.js` 的 `isBrokenReason` 同一组；`interrupted` / `forked` 宿主照审）**且**审计落地时目标的 `objective` 确实被改写了。折叠在判决落下的那一刻把 `landed` 记在该轮；旧 checkpoint 没有这个字段时才退回「与当前 objective 比较」的兜底。开轮时的 objective 由折叠从 goal 源消息里存进该轮记录，最新的是折叠里那一个 `objective`——**浏览器不再解析 `<goal_round>`**。组件额外做两件事：按 `round.turn === turn` 找记录，并核对 `roundsFace.goalId === goal.id`（归档的旧目标不画）。
 
 判决同理：折叠在 `edit` / `complete` 时把结果挂到「**最旧的一条已审计结束、还没有判决**」的轮上（跳过 aborted / max-tokens / error），kind 由操作和停机标记推出，reason 与 route 从目标第五段读回。这段挂在折叠里而不是渲染里，是因为它必须回答「这个判决是哪一轮的」，而只有按事件顺序扫过的折叠知道。
 
@@ -184,10 +185,11 @@ Host 侧读同一份折叠：`roundFacts(session, events)` 返回 `{ last, turn,
 - **扫光只属于审计窗口。** 一轮在跑时这一行是稳定的：一轮能开始，就证明它的目标早就迭代完了；喊"正在迭代"是撒谎。
 - **`roundsStarted` 未知时 fail-open**（照画，只是无法排除历史行）。
 - **中断类的轮照样建这一行**：如果它是最新轮，那正是目标停下的地方；不是最新轮且判决没落地，就不画。
-- 判决落地后 `landed` 变真，`data-live` 自然消失、`data-done` 接管，没有任何「等 1.45 秒再切」的编码定时。
+- 判决落地后 `landed` 变真，`data-live` 自然消失、`data-done` 接管，没有任何「等 1.45 秒再切」的编码定时；如果这一轮同时把目标收口且目标真的迭代过，`data-complete` 接管，字落到「已完成」。
+- **扫光叠层用的是行自己的 ink，不是一层白字。** 复制行与原行必须同字、同宽、同位置：`--gi-ink` 跟着 `data-done` / `data-complete` / `data-paused` / `data-blocked` 一起切，交叉淡入的选择器同时命中底层和高亮层；有副标题时高亮层放一份 `visibility:hidden` 的等宽占位，否则它的标签会横向错位，白字就真的盖在原字上了。文字只加青色 bloom，字形本身不变白。
 - 暂停/受阻时扫光**原地淡出**（`gi-fade .4s`），不是 `animation:none` 瞬切。
 - **停下是一次关于「现在」的陈述**：它只改写最新那一轮。更早的行是已经结束的轮次，保持「目标已迭代」——人后来按了暂停，不会让前面跑完的轮次变回没跑完。
-- **落地只属于产生它的那一轮审计。** r2 被手动中止、r3 在同一 objective 上手动恢复，r3 的审计改写 objective 后，只比 objective 会把 r2 也判成「已迭代」。折叠把 `ended` 与开轮时的 objective 一起存在那条记录上，判决也只挂给「已审计结束且还没有判决」的最旧一轮——没被审计的轮 `landed` 恒为假。
+- **落地只属于产生它的那一轮审计。** r2 被手动中止、r3 在同一 objective 上手动恢复，r3 的审计改写 objective 后，只比 objective 会把 r2 也判成「已迭代」。折叠把 `ended`、开轮时的 objective 与审计落地时记下的 `landed` 一起存在那条记录上，判决也只挂给「已审计结束且还没有判决」的最旧一轮——没被审计的轮 `landed` 恒为假。
 
 **展开是可选交互，不是第二种行。** 有判决的行整行 `role="button"` + `tabIndex=0` + `aria-expanded`，点击或 `Enter` / 空格展开出「判决 / 对应锚点 / 理由 / 路由」（对应锚点为空则整行不画；理由为空时写「（验证器没有留下理由）」）；没有判决的行保持 `role="separator"`，`tabIndex` 不给，键盘跳格跳过它。展开只往下长，折叠态几何不变。CSS 变量 `--gi-*` 与 `margin: 22px 0` 挂在 `.box` 包裹层（面板是 `.row` 的兄弟节点，自定义属性传不下去），`.row` 只管线与字。
 
@@ -263,4 +265,3 @@ ctx.slots.inject('plugins.row.config', () => ctx.slots.register({
 - 配置页另外读浏览器侧的 `ctx.remote.session`，缺了只让选择器退回手填，不影响轮末验证。
 - 验证器调用会产生额外模型请求；路由打不通时每次审计最多两条请求。
 - 停下（无 focus / 预算尽 / 停滞 / 验证器坏）一律 `pause`，不 `block`：目标是停下来等人，不是失败。
-

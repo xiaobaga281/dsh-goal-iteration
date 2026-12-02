@@ -380,12 +380,22 @@ export function quoteAnchor(hits, anchor) {
   return kept
 }
 
-/** Split the objective back into its pieces. Tolerates plain text and older shapes. */
+/**
+ * Split the objective back into its pieces. Tolerates plain text and older shapes.
+ *
+ * Section markers only count at the start of a line. The anchor is the user's
+ * own text and may quote a marker verbatim (for example, a goal about this
+ * plugin can contain 「【本轮焦点】」); finding it mid-line used to cut the
+ * anchor there and invent a section that the writer never wrote.
+ */
 export function parseObjective(text) {
   const raw = typeof text === 'string' ? text : ''
   const found = []
   for (const [key, mark] of Object.entries(MARK)) {
-    const at = raw.indexOf(mark)
+    let at = raw.indexOf(mark)
+    while (at > 0 && raw[at - 1] !== '\n' && raw[at - 1] !== '\r') {
+      at = raw.indexOf(mark, at + 1)
+    }
     if (at >= 0) found.push({ key, at, end: at + mark.length })
   }
   found.sort((a, b) => a.at - b.at)
@@ -435,14 +445,13 @@ export function parkedObjective(text) {
 /**
  * Compose the objective written back into the goal.
  *
- * Only the ledger yields to the cap. The anchor is written whole and never
- * counts against it — it is the one thing the person said and the plugin is
- * not allowed to shorten it. Acceptance, the focus and the verdict are written
- * whole too: they are short by construction, and a half-written focus is worse
- * than a long objective. Ledger entries that do not fit are not dropped: they
- * collapse into one trailing line that still counts them, so the verifier
- * next round reads "there were more" instead of a clean list that lies by
- * omission.
+ * The cap is a hard ceiling on the whole document. Within it, the anchor is
+ * written whole and is paid for first; acceptance, the focus and the verdict
+ * are written whole too, and the ledger is the section that yields (overflow
+ * entries collapse into one trailing line that still counts them). If the
+ * anchor alone already exceeds the cap, the ceiling wins and the tail is cut:
+ * that is the last-resort guard against an objective the Host cannot accept,
+ * not the normal path.
  */
 export function composeObjective({ anchor, carried, focus, acceptance, notice, verdict }, maxChars) {
   const list = (acceptance ?? []).filter(item => typeof item === 'string' && item.trim() !== '')
@@ -629,7 +638,6 @@ export function removedTodos(events, turn) {
     .map(([content, status]) => ({ content, status }))
 }
 
-/** Parse a strict JSON object out of a model answer, tolerating code fences. */
 /**
  * Close a JSON object the model was cut off in the middle of, and repair the
  * two things a model writing prose inside JSON gets wrong on its own: literal
@@ -1104,8 +1112,21 @@ export function foldRounds(state, event) {
     if (data.operation === 'edit' && objective === state.objective) return next
     const index = next.rounds.findIndex((round) => audited(round.ended) && round.verdict === undefined)
     if (index < 0) return next
+    const judgedRound = next.rounds[index]
     const verdict = verdictOf(data.operation, objective)
-    return { ...next, rounds: next.rounds.with(index, { ...next.rounds[index], verdict }) }
+    // Record the landing when the audit writes it, not when the view is read.
+    // An objective can later cycle back to the exact text this round opened
+    // on; a live comparison against the latest objective would then make this
+    // round forget that its own audit ever rewrote anything.
+    const landed = judgedRound.objective !== objective
+    return {
+      ...next,
+      rounds: next.rounds.with(index, {
+        ...judgedRound,
+        verdict,
+        ...(landed ? { landed: true } : {}),
+      }),
+    }
   }
 
   if (event.type === 'user/message' && isGoalRoundSource(data.source)) {
@@ -1161,8 +1182,10 @@ export function roundsView(state) {
       ended,
       // The audit — and only the audit — rewrites the objective, so a round
       // whose own objective is no longer the goal's is a round whose verdict
-      // landed. A pause, a resume and a close leave the objective untouched.
-      landed: audited(ended) && objective !== '' && latest !== objective,
+      // landed. New folds store that fact on the round; the comparison is the
+      // fallback for checkpoints written before it was stored.
+      landed: round.landed === true
+        || (round.landed === undefined && audited(ended) && objective !== '' && latest !== objective),
       ...(round.verdict === undefined ? {} : {
         verdict: {
           kind: round.verdict.kind,
@@ -1234,6 +1257,7 @@ export const roundsStateSchema = {
         turn: round.turn,
         ended: typeof round.ended === 'string' ? round.ended : '',
         objective: typeof round.objective === 'string' ? round.objective : '',
+        ...(round.landed === true ? { landed: true } : {}),
         verdict: round.verdict !== null && typeof round.verdict === 'object'
           && typeof round.verdict.kind === 'string'
           ? {

@@ -210,6 +210,28 @@ test('a stopped round never inherits the landing of the round after it', () => {
   assert.equal(rows.rounds[2].verdict.kind, 'failed')
 })
 
+test('a landing survives a later objective that cycles back to the same words', () => {
+  const B = composeObjective({ anchor: ANCHOR, focus: '先接上核心指标' }, 2000)
+  // Round 1 lands on B; round 2 opens on B and the audit writes the original
+  // anchor back. A view that only compares each round with the *latest*
+  // objective would now say round 1 never landed, because its text happens to
+  // equal the new latest objective.
+  const state = foldAll([
+    goalChange('create', ANCHOR),
+    goalMessage(1, 1, 1, ANCHOR),
+    ended(1),
+    goalChange('edit', B),
+    goalMessage(2, 2, 2, B),
+    ended(2),
+    goalChange('edit', ANCHOR),
+  ])
+  const rows = roundsView(state)
+  assert.deepEqual(rows.rounds.map((round) => round.landed), [true, true])
+  // The stored fact must also survive the checkpoint schema.
+  const back = roundsStateSchema.parse(JSON.parse(JSON.stringify(state)))
+  assert.deepEqual(roundsView(back).rounds.map((round) => round.landed), [true, true])
+})
+
 test('a parked objective reads back as a stop, and as the error it was', () => {
   const stalled = composeObjective({ anchor: ANCHOR, carried: ['x'], focus: 'v9', notice: `${PARK.stalled}账本已连续 3 轮无变化）` }, 2000)
   let state = foldAll([goalChange('create', ANCHOR), goalMessage(1, 1, 1, ANCHOR), ended(1), goalChange('edit', stalled)])

@@ -49,6 +49,18 @@ function extensionOf(path) {
 }
 
 /**
+ * The key two paths are the same file under. Windows and macOS normally fold
+ * case; Linux does not. Folding everywhere would merge `A.txt` and `a.txt` on
+ * a case-sensitive volume, losing one of two real writes from the manifest.
+ */
+const CASE_INSENSITIVE_PATHS = process.platform === 'win32' || process.platform === 'darwin'
+
+function pathKey(path) {
+  const normalized = resolve(String(path ?? ''))
+  return CASE_INSENSITIVE_PATHS ? normalized.toLowerCase() : normalized
+}
+
+/**
  * A command that actually reads a file's bytes (or runs a real verification).
  * `echo a.txt` names a path but proves nothing; `test -f` proves only existence.
  */
@@ -253,7 +265,7 @@ function dedupeByPath(items) {
   const indexByKey = new Map()
   const out = []
   for (const item of items) {
-    const key = item.path.toLowerCase()
+    const key = pathKey(item.path)
     const index = indexByKey.get(key)
     if (index === undefined) {
       indexByKey.set(key, out.length)
@@ -403,7 +415,7 @@ export function collectObserved(events, turn, root, opts = {}) {
       try {
         if (!statSync(path).isFile()) continue
       } catch { continue }
-      const key = path.toLowerCase()
+      const key = pathKey(path)
       const previous = seen.get(key)
       seen.set(key, {
         path,
@@ -488,6 +500,11 @@ function hashFile(path) {
       hash.update(buffer.subarray(0, read))
       position += read
     }
+    // A short read (the file was truncated under us, or the OS returned less
+    // than asked) must not be labelled as the hash of the whole file: the gate
+    // would then compare a partial digest with a later full one and call a
+    // real change "stale" — or worse, accept a different file as unchanged.
+    if (position !== stat.size) return undefined
     // Content is the identity; size alone adds nothing once every byte is hashed.
     return hash.digest('hex').slice(0, 16)
   } catch {
@@ -623,14 +640,14 @@ export function scanArtifacts({ events, turn, root, previous, anchor, carried, f
   const writes = collectWrites(events, turn, root, opts)
   const readbacks = collectReadbacks(events, turn, root, opts)
   const observed = collectObserved(events, turn, root, opts)
-  const written = new Set(writes.map(item => item.path.toLowerCase()))
-  const observedByPath = new Map(observed.map(item => [item.path.toLowerCase(), item]))
+  const written = new Set(writes.map(item => pathKey(item.path)))
+  const observedByPath = new Map(observed.map(item => [pathKey(item.path), item]))
   const readSeq = new Map()
   for (const item of readbacks) {
-    const key = item.path.toLowerCase()
+    const key = pathKey(item.path)
     readSeq.set(key, Math.max(readSeq.get(key) ?? -1, item.seq ?? -1))
   }
-  const prior = new Map((Array.isArray(previous) ? previous : []).map(item => [String(item.path).toLowerCase(), item]))
+  const prior = new Map((Array.isArray(previous) ? previous : []).map(item => [pathKey(item.path), item]))
   const checks = collectChecks(events, turn, { ...opts, round: round ?? turn })
   // A successful test/build/render command verifies the files the round
   // touched even when the command never names each one. It must run *after*
@@ -646,12 +663,12 @@ export function scanArtifacts({ events, turn, root, previous, anchor, carried, f
   for (const key of paths) {
     const old = prior.get(key)
     const path = old?.path
-      ?? writes.find(item => item.path.toLowerCase() === key)?.path
+      ?? writes.find(item => pathKey(item.path) === key)?.path
       ?? observedByPath.get(key)?.path
     if (typeof path !== 'string' || path === '') continue
     if (isSecretPath(path) || isIgnoredPath(path, root)) continue
     if (!withinRoot(root, path)) continue
-    const write = writes.find(item => item.path.toLowerCase() === key)
+    const write = writes.find(item => pathKey(item.path) === key)
     const seen = observedByPath.get(key)
     const stat = snapshotFile(path)
     const kind = classifyArtifact(path)
@@ -699,7 +716,7 @@ export function scanArtifacts({ events, turn, root, previous, anchor, carried, f
 
 function capManifest(manifest, max, priorityPaths) {
   if (manifest.length <= max) return manifest
-  const priority = (item) => priorityPaths?.has(item.path.toLowerCase()) === true
+  const priority = (item) => priorityPaths?.has(pathKey(item.path)) === true
   const keep = manifest.filter(priority).slice(0, max)
   for (const item of manifest) {
     if (keep.length >= max) break
@@ -754,7 +771,7 @@ export function gateVerdict(verdict, { manifest, writes, verifierReads }) {
   if (verdict.passed !== true) return verdict
   const problems = []
   const list = Array.isArray(manifest) ? manifest : []
-  const byPath = new Map(list.map(item => [item.path.toLowerCase(), item]))
+  const byPath = new Map(list.map(item => [pathKey(item.path), item]))
   const readIds = verifierReads instanceof Set
     ? verifierReads
     : new Set(Array.isArray(verifierReads) ? verifierReads : [])
@@ -775,7 +792,7 @@ export function gateVerdict(verdict, { manifest, writes, verifierReads }) {
   }
   const isVisual = item => item !== undefined && (item.kind === 'image' || item.kind === 'binary')
   for (const write of Array.isArray(writes) ? writes : []) {
-    const item = byPath.get(write.path.toLowerCase())
+    const item = byPath.get(pathKey(write.path))
     if (item === undefined) {
       add('WRITE_NOT_TRACKED', `写入 ${basename(write.path)} 没有被纳入产物清单，无法核验`, { artifactPath: write.path })
     } else if (item.readback !== true && !readIds.has(item.id)) {

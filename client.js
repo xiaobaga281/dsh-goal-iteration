@@ -28,6 +28,7 @@ window.__ModuleLoader__.load({
     const zh = {
       'label.iterating': '目标自迭代',
       'label.done': '目标已迭代',
+      'label.complete': '目标已完成',
       'label.noop': '目标无需迭代',
       'label.finishedRounds': '共 {rounds} 轮 · 账本已清',
       'label.paused': '目标已暂停',
@@ -73,6 +74,7 @@ window.__ModuleLoader__.load({
     const en = {
       'label.iterating': 'Goal iterating',
       'label.done': 'Goal iterated',
+      'label.complete': 'Goal complete',
       'label.noop': 'No iterating needed',
       'label.finishedRounds': '{rounds} rounds · ledger clear',
       'label.paused': 'Goal paused',
@@ -123,13 +125,13 @@ window.__ModuleLoader__.load({
     /**
      * Every colour is a Host theme alias with the dark-theme value as its
      * fallback, so the row follows a light theme the way the Host's own chrome
-     * does. The only literals left are artwork: the mask that carves the
-     * highlight window (`#000`) and the lit words themselves, which are white
-     * over their own glow in every theme.
+     * does. The only literal left is the `#000` mask stop, which is geometry,
+     * not a theme colour.
      *
-     * The highlight pass is not a drawn light source: a narrow mask window
-     * travels across a duplicate of the row, so only the rule and the label
-     * themselves light up and nothing leaves a visible band behind.
+     * The highlight pass uses the row's own ink for the words, not an opaque
+     * white copy: the duplicate sits exactly over the text and adds a cyan
+     * bloom, so the glyphs are lit rather than painted over. The mask keeps the
+     * highlight inside a narrow window and nothing leaves a visible band behind.
      */
     const CSS = [
       // The row and its verdict panel share one wrapper, so the colours live on
@@ -145,7 +147,8 @@ window.__ModuleLoader__.load({
       `--gi-rule:var(--dsw-alias-border-l3,rgba(127,127,127,.28));`,
       `--gi-lit:var(--dsw-alias-state-business-primary,#6FD7FF)}`,
       `.${P}row{position:relative;display:flex;align-items:center;gap:16px;`,
-      `height:38px;font-size:11.5px;line-height:1;user-select:none}`,
+      `height:38px;font-size:11.5px;line-height:1;user-select:none;`,
+      `--gi-ink:var(--gi-label)}`,
       // A row with a verdict behind it is a control: it opens on click, on
       // Enter and on Space, and says so. Only the ring is drawn — the row's own
       // geometry and colours are the same as a row with nothing to show.
@@ -155,7 +158,7 @@ window.__ModuleLoader__.load({
       `.${P}ln.${P}l{background:linear-gradient(90deg,transparent,var(--gi-rule))}`,
       `.${P}ln.${P}r{background:linear-gradient(270deg,transparent,var(--gi-rule))}`,
       `.${P}lab{position:relative;flex:0 0 auto;display:inline-grid;place-items:center;`,
-      `white-space:nowrap;color:var(--gi-label);`,
+      `white-space:nowrap;color:var(--gi-ink);`,
       `transition:color .7s cubic-bezier(.22,.8,.24,1)}`,
       // Tracking lives on the text layer and cancels its own trailing gap, so the
       // box is exactly as wide as the words look — the rules on either side end
@@ -166,54 +169,62 @@ window.__ModuleLoader__.load({
       `.${P}t.${P}nxt{opacity:0;transform:translateY(4px);filter:blur(2px);`,
       `transition:opacity .34s cubic-bezier(.22,1,.36,1) .1s,`,
       `transform .4s cubic-bezier(.22,1,.36,1) .1s,filter .34s cubic-bezier(.22,1,.36,1) .1s}`,
-      `[data-done]>.${P}lab{color:var(--gi-done)}`,
-      // The rewrite is already in the past when this row mounts: the sweep is
-      // the only thing still "running", so the words settle into 已迭代 as it
-      // passes instead of waiting for the whole goal to finish.
-      `[data-done]>.${P}lab .${P}cur{opacity:0;transform:translateY(-4px);filter:blur(2px)}`,
-      `[data-done]>.${P}lab .${P}nxt{opacity:1;transform:none;filter:none}`,
+      // One ink per state, worn by the row and by the duplicate that carries the
+      // sweep. The duplicate must switch words with the row, or its last pass
+      // would light the old label on top of the new one.
+      `[data-done],[data-noop],[data-complete]{--gi-ink:var(--gi-done)}`,
+      `[data-paused]{--gi-ink:var(--gi-warn)}`,
+      `[data-blocked]{--gi-ink:var(--gi-block)}`,
+      // The rewrite (or the close) is already in the past when this row mounts:
+      // the sweep is the only thing still "running", so the words settle into
+      // 已迭代 / 已完成 as it passes instead of waiting for a later frame.
+      `[data-done]>.${P}lab .${P}cur,[data-done] .${P}hl .${P}lab .${P}cur,`,
+      `[data-complete]>.${P}lab .${P}cur,[data-complete] .${P}hl .${P}lab .${P}cur{`,
+      `opacity:0;transform:translateY(-4px);filter:blur(2px)}`,
+      `[data-done]>.${P}lab .${P}nxt,[data-done] .${P}hl .${P}lab .${P}nxt,`,
+      `[data-complete]>.${P}lab .${P}nxt,[data-complete] .${P}hl .${P}lab .${P}nxt{`,
+      `opacity:1;transform:none;filter:none}`,
       // An older iteration would have kept the same words at rest — but there is
       // no older row: every round before the newest one draws nothing at all.
       // Landing is a hand-over, not a cut. The sweep does not get chopped off
       // mid-stroke: it runs one last full pass and leaves off the right edge,
       // so the eye reads it as the row being delivered rather than dropped.
-      `[data-done] .${P}hl{animation:${P}last 1.45s cubic-bezier(.45,0,.55,1) 1 both}`,
+      `[data-done] .${P}hl,[data-complete] .${P}hl{animation:${P}last 1.45s cubic-bezier(.45,0,.55,1) 1 both}`,
       // Any other way out of the live state — parked, blocked — fades the sweep
       // where it is instead of snapping it off.
-      `[data-halt] .${P}hl,[data-blocked] .${P}hl{animation:${P}fade .4s ease-out 1 both}`,
+      `[data-halt] .${P}hl{animation:${P}fade .4s ease-out 1 both}`,
       `@keyframes ${P}fade{0%{opacity:1}100%{opacity:0}}`,
       `@keyframes ${P}last{0%{-webkit-mask-position:-30% 0;mask-position:-30% 0;opacity:0}`,
       `10%{opacity:1}72%{opacity:1}`,
       `100%{-webkit-mask-position:130% 0;mask-position:130% 0;opacity:0}}`,
       // The words settle under it: the old label lifts and blurs out, the new
       // one rises into place, and the colour arrives with it.
-      `[data-done]>.${P}lab{animation:${P}bloom 1s cubic-bezier(.22,.8,.24,1) both}`,
+      `[data-done]>.${P}lab,[data-complete]>.${P}lab{animation:${P}bloom 1s cubic-bezier(.22,.8,.24,1) both}`,
       `@keyframes ${P}bloom{0%,18%{filter:none}`,
-      `45%{filter:drop-shadow(0 0 7px rgba(99,217,166,.45))}`,
-      `100%{filter:drop-shadow(0 0 0 rgba(99,217,166,0))}}`,
-      `[data-halt]>.${P}lab{color:var(--gi-done);opacity:.55}`,
-      `[data-halt]>.${P}lab .${P}cur{opacity:0}`,
-      `[data-halt]>.${P}lab .${P}nxt{opacity:1;transform:none;filter:none}`,
+      `45%{filter:drop-shadow(0 0 7px color-mix(in srgb,var(--gi-done) 45%,transparent))}`,
+      `100%{filter:drop-shadow(0 0 0 transparent)}}`,
+      `[data-halt]>.${P}lab{opacity:.55}`,
       // A parked goal is waiting, not finished: it wears the warning colour so
       // it can never be mistaken for the green of a landed verdict. Declared
       // after [data-halt] on purpose — a paused row carries both.
-      `[data-paused]>.${P}lab{color:var(--gi-warn);opacity:.92}`,
-      `[data-paused] .${P}hl{animation:${P}fade .4s ease-out 1 both}`,
+      `[data-paused]>.${P}lab{opacity:.92}`,
       // A blocked goal is the executor saying "I cannot go on": the person has
       // to read why. It is not a pause the person chose, and not a verdict.
-      `[data-blocked]>.${P}lab{color:var(--gi-block);opacity:.92}`,
-      `[data-blocked] .${P}hl{animation:${P}fade .4s ease-out 1 both}`,
+      `[data-blocked]>.${P}lab{opacity:.92}`,
       // A single-round goal never iterates: say so plainly, no sweep.
-      `[data-noop]>.${P}lab{color:var(--gi-done)}`,
-      `[data-noop]>.${P}lab .${P}cur{opacity:0;transform:none;filter:none}`,
-      `[data-noop]>.${P}lab .${P}nxt{opacity:1;transform:none;filter:none}`,
       `[data-noop] .${P}hl{animation:none;opacity:0}`,
+      // A goal that really iterated closes on its newest round instead of
+      // leaving that round saying 已迭代; the last pass lights the words home.
       `.${P}sub{flex:0 0 auto;color:var(--gi-label);font-size:10.5px;`,
       `letter-spacing:.06em;margin-left:-6px}`,
+      // The duplicate row has no words of its own beside the label, but it must
+      // reserve the same width or its label drifts out of register with the one
+      // underneath. A hidden copy keeps the flex geometry identical.
+      `.${P}ghost{visibility:hidden}`,
       // The round count closes the goal with the words, not beside them: same
-      // green, a shade quieter. Only a `noop` row has it; a parked row's `why`
+      // green, a shade quieter. A closing row has it; a parked row's `why`
       // is a different class and keeps the warning colour.
-      `[data-noop] .${P}sub{color:var(--gi-done);opacity:.72}`,
+      `[data-noop] .${P}sub,[data-complete] .${P}sub{color:var(--gi-done);opacity:.72}`,
       // A parked goal says why it parked. Warning colour, dimmer than the words,
       // and never wider than it needs to be.
       `.${P}why{max-width:38ch;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;`,
@@ -244,10 +255,12 @@ window.__ModuleLoader__.load({
       `filter:drop-shadow(0 0 4px var(--gi-lit))}`,
       `.${P}hl .${P}ln.${P}r{background:linear-gradient(270deg,transparent,var(--gi-lit));`,
       `filter:drop-shadow(0 0 4px var(--gi-lit))}`,
-      `.${P}hl .${P}lab{color:var(--dsw-alias-label-on-color,#fff);`,
-      `text-shadow:0 0 12px var(--gi-lit),0 0 3px rgba(255,255,255,.7);transition:none}`,
+      `.${P}hl .${P}lab{color:var(--gi-ink);`,
+      `text-shadow:0 0 9px var(--gi-lit),0 0 2px var(--gi-lit);`,
+      `filter:brightness(1.18);transition:none}`,
       `.${P}hl .${P}t{transition:none}`,
-      `@media(prefers-reduced-motion:reduce){.${P}row .${P}hl{animation:none;opacity:0}}`,
+      `@media(prefers-reduced-motion:reduce){.${P}row .${P}hl{animation:none;opacity:0}`,
+      `.${P}row>.${P}lab{animation:none}}`,
     ].join('')
 
     /**
@@ -375,14 +388,17 @@ window.__ModuleLoader__.load({
 
     /**
      * The words of a row. A row that is still being audited says 自迭代 and
-     * sweeps; when the verdict lands the words hand over to 已迭代 under the
+     * sweeps; when the verdict lands the words hand over to 已迭代 — or, when
+     * that same verdict closes an already-iterated goal, to 已完成 — under the
      * sweep's last pass. Every other state has one word set and nothing to
      * cross-fade, so it is drawn once — no hidden layer that a failed style
      * rule could let slip through.
      */
     const label = (t, kind) => {
       const look = LOOK[kind]
-      if (kind !== 'done') return h('span', { className: `${P}lab` }, h('span', { className: `${P}t` }, t(look.label)))
+      if (kind !== 'done' && kind !== 'complete') {
+        return h('span', { className: `${P}lab` }, h('span', { className: `${P}t` }, t(look.label)))
+      }
       return h('span', { className: `${P}lab` },
         h('span', { className: `${P}t ${P}cur` }, t('label.iterating')),
         h('span', { className: `${P}t ${P}nxt` }, t(look.label)),
@@ -394,7 +410,7 @@ window.__ModuleLoader__.load({
     // How a round is spoken for. One table, one function, consulted once — every
     // state the row can show is a row here, and nothing is decided inline.
     //
-    // Two inputs, both folded on the Host and read as values here:
+    // Four inputs, all folded on the Host and read as values here:
     //
     //   landed  the round's verdict was written back: its turn was audited (it
     //           did not end stopped, capped or errored) and the goal's objective
@@ -404,14 +420,19 @@ window.__ModuleLoader__.load({
     //   phase   the goal's phase now — what happened *after* this round's audit:
     //           a passed one closes the goal, a broken one parks it, a verdict
     //           that re-aims it edits the objective (and that is `landed`).
+    //   newest  whether this is the round the goal last opened.
+    //   rounds  how many rounds the goal has started. A close on a goal that
+    //           really iterated (≥2) is a completion, not a no-op.
     //
-    //   landed  phase     what the line says
-    //   yes     any       目标已迭代    — written back; what the goal did
-    //                               afterwards happened to a later round
-    //   no      paused    目标已暂停    — *the newest* round: this is where it stopped
-    //   no      blocked   目标受阻      — likewise, the newest round only
-    //   no      complete  目标无需迭代  — the last round closed the goal
-    //   no      active    目标自迭代    — the audit of this round is still out
+    //   newest  phase     landed  rounds  what the line says
+    //   yes     complete  any     ≥2      目标已完成    — the iterated goal closed
+    //   yes     complete  any     1       目标无需迭代  — one round, never rewritten
+    //   any     any       yes     any     目标已迭代    — written back; what happened
+    //                                     afterwards belongs to a later round
+    //   no      any       no      any     （不画）
+    //   yes     paused    no      any     目标已暂停    — this is where it stopped
+    //   yes     blocked   no      any     目标受阻
+    //   yes     active    no      any     目标自迭代    — the audit is still out
     //
     // The first round is a round like any other here. Its audit is the one that
     // decides whether there is a second round at all, so the line above the
@@ -420,9 +441,12 @@ window.__ModuleLoader__.load({
     // 「继续执行目标」 stood bare and every later row read as if it belonged to
     // the round after the one it describes.
     //
-    // "Landed" outranks the phase because it is the stronger fact: a round whose
-    // verdict was written back did land, and whatever the goal did afterwards —
-    // parked, closed, carried on — happened to a later round, not to this one.
+    // A close is the one thing that outranks a landing on the newest round: the
+    // goal finished, and that round is where it finished. The earlier rounds
+    // that landed keep 已迭代; the close speaks once, on the newest row. Every
+    // other landing still outranks the phase because it is the stronger fact:
+    // whatever the goal did afterwards — parked, carried on — happened to a
+    // later round, not to this one.
     //
     // A park, a block or a close is said **once**, on the round it happened to.
     // That is the newest round — the one with nothing after it. An earlier round
@@ -432,22 +456,26 @@ window.__ModuleLoader__.load({
     const LOOK = {
       iterating: { 'data-live': '', label: 'label.iterating' },
       done: { 'data-done': '', label: 'label.done' },
+      complete: { 'data-complete': '', label: 'label.complete' },
       noop: { 'data-noop': '', label: 'label.noop' },
       paused: { 'data-halt': '', 'data-paused': '', label: 'label.paused' },
       blocked: { 'data-halt': '', 'data-blocked': '', label: 'label.blocked' },
     }
 
     /**
-     * How one round is spoken for, from two facts the Host folded: whether its
-     * verdict landed, and where the goal stands now. `none` means the row draws
-     * nothing.
+     * How one round is spoken for, from the facts the Host folded: whether its
+     * verdict landed, where the goal stands now, whether this is the newest
+     * round, and how many rounds the goal has started. `none` means the row
+     * draws nothing.
      */
-    const resolveRow = (phase, landed, newest) => {
+    const resolveRow = (phase, landed, newest, rounds) => {
+      if (!newest) return landed ? 'done' : 'none'
+      if (phase === 'complete') {
+        return Number.isFinite(rounds) && rounds >= 2 ? 'complete' : 'noop'
+      }
       if (landed) return 'done'
-      if (!newest) return 'none'
       if (phase === 'paused') return 'paused'
       if (phase === 'blocked') return 'blocked'
-      if (phase === 'complete') return 'noop'
       return 'iterating'
     }
 
@@ -485,7 +513,7 @@ window.__ModuleLoader__.load({
       const phase = goal?.phase
       const roundsStarted = Number(roundsFace?.roundsStarted)
       const newest = Number.isFinite(roundsStarted) && roundsStarted === Number(round.round)
-      const kind = resolveRow(phase, round.landed === true, newest)
+      const kind = resolveRow(phase, round.landed === true, newest, roundsStarted)
       if (kind === 'none') return null
 
       const look = LOOK[kind]
@@ -524,7 +552,7 @@ window.__ModuleLoader__.load({
       // rounds it took, and a parked row explains itself when the audit — not the
       // person — is what stopped it.
       const why = kind === 'paused' && verdict?.kind === 'broken' ? t('label.error') : ''
-      const sub = kind === 'noop' && Number.isFinite(roundsStarted) && roundsStarted >= 2
+      const sub = (kind === 'complete' || kind === 'noop') && Number.isFinite(roundsStarted) && roundsStarted >= 2
         ? t('label.finishedRounds').replace('{rounds}', String(roundsStarted))
         : why
 
@@ -546,6 +574,7 @@ window.__ModuleLoader__.load({
           h('span', { className: `${P}hl`, 'aria-hidden': 'true' },
             rule('l'),
             label(t, kind),
+            sub ? h('span', { className: `${P}sub ${P}ghost` }, sub) : null,
             rule('r'),
           ),
         ),

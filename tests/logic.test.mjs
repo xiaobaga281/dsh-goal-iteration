@@ -56,6 +56,14 @@ test('objective round-trips with the anchor kept verbatim', () => {
   assert.deepEqual(parsed.carried, [])
 })
 
+test('a section marker inside the anchor is text, not a new section', () => {
+  const anchor = '做一个目标行插件，标题里要有【本轮焦点】四个字\n第二行仍然是锚点'
+  const text = composeObjective({ anchor, focus: '收口' }, 2000)
+  const parsed = parseObjective(text)
+  assert.equal(parsed.anchor, anchor)
+  assert.equal(parsed.focus, '收口')
+})
+
 test('the carried ledger survives a round-trip and never displaces the anchor', () => {
   const anchor = '写一篇关于黄昏与拆迁的散文'
   const text = composeObjective({
