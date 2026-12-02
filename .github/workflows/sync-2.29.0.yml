@@ -1,0 +1,41 @@
+name: Sync 2.29.0 from npm
+
+on:
+  push:
+    paths:
+      - .github/workflows/sync-2.29.0.yml
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Sync package and tag
+        env:
+          VERSION: 2.29.0
+        run: |
+          set -euo pipefail
+          npm pack "dsh-goal-iteration@${VERSION}" --pack-destination "$RUNNER_TEMP"
+          mkdir -p "$RUNNER_TEMP/pkg"
+          tar -xzf "$RUNNER_TEMP/dsh-goal-iteration-${VERSION}.tgz" -C "$RUNNER_TEMP/pkg"
+          cp -a "$RUNNER_TEMP/pkg/package/." .
+          rm -f ".github/workflows/sync-${VERSION}.yml"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "No changes to sync"
+          else
+            git commit -m "release: sync ${VERSION} from npm"
+          fi
+          git tag -f "v${VERSION}"
+          git push origin "HEAD:main" "refs/tags/v${VERSION}"
