@@ -6,15 +6,15 @@
 
 ## 宣传图
 
-四张宣传图同时收进 npm 包（`promo/*.png`）和 GitHub 仓库；下面用固定版本 CDN 引用，README 与 npm 页读取同一份发布物。图源说明见 `promo/README.md`。
+四张宣传图同时收进 npm 包（`promo/*.png`）和 GitHub 仓库；下面用 GitHub 固定版本图床引用，避免插件市场把 jsDelivr 图当成站外图过滤。图源说明见 `promo/README.md`。
 
 | 目标自迭代 | 一轮要过六道关（2.28.7 图；2.29 另加合同关） |
 | --- | --- |
-| ![目标自迭代主视觉](https://cdn.jsdelivr.net/npm/dsh-goal-iteration@2.28.7/promo/01-hero.png) | ![一轮要过六道关](https://cdn.jsdelivr.net/npm/dsh-goal-iteration@2.28.7/promo/02-mechanism.png) |
+| ![目标自迭代主视觉](https://raw.githubusercontent.com/xiaobaga281/dsh-goal-iteration/v2.29.0/promo/01-hero.png) | ![一轮要过六道关](https://raw.githubusercontent.com/xiaobaga281/dsh-goal-iteration/v2.29.0/promo/02-mechanism.png) |
 
 | 那一行自己会说真话 | 它修的不是「完成」 |
 | --- | --- |
-| ![那一行自己会说真话](https://cdn.jsdelivr.net/npm/dsh-goal-iteration@2.28.7/promo/03-frontend.png) | ![它修的不是「完成」](https://cdn.jsdelivr.net/npm/dsh-goal-iteration@2.28.7/promo/04-why.png) |
+| ![那一行自己会说真话](https://raw.githubusercontent.com/xiaobaga281/dsh-goal-iteration/v2.29.0/promo/03-frontend.png) | ![它修的不是「完成」](https://raw.githubusercontent.com/xiaobaga281/dsh-goal-iteration/v2.29.0/promo/04-why.png) |
 
 ## 机制
 
