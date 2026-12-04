@@ -43,7 +43,7 @@ turn N 结束
   → 插件跑验证器（拿本轮的产物、TODO、被移除待办、历次改写当证据，对照锚点审计）
       2.29 起先立合同：第一次审计只把锚点 + 【目标说明】交给独立模型，拆出 requirements / critical / blocking 歧义；
       合同冻结在 sidecar，之后每轮复用；发现漏项只能报 contractGap，Host 重生成一次，不允许判决阶段加要求
-      Host 先按 tool call 与当前磁盘生成产物清单；验证器可调 list_artifacts / read_artifact 核对文本/HTML/DOCX，relevant 的这几类必须逐个读到正文，passed:true 还要过 Host 的 gateVerdict
+      Host 先按 tool call、PTC 调用与当前磁盘生成产物清单；验证器可调 list_artifacts / read_artifact 核对文本/HTML/DOCX/PPTX/XLSX，且在多模态路由下可直接查看图片并通过 officeKit 渲染 PDF/Office 页面，relevant 产物必须逐个核验，passed:true 还要过 Host 的 gateVerdict
       回复必须同时满足：JSON 可解析、anchorHits 至少一条逐字出现在锚点里、criteria 覆盖合同全部 critical
       不满足 → 同一路由带着补充要求再问一次 → 仍不满足 → 视同验证器坏
   → 判决：
@@ -154,23 +154,24 @@ Continue working toward the objective in this same session. …
 | `landed` | **这一轮的判决是否已经落地**，两个事实缺一不可：① 这一轮自己的 turn 被审计过——不是 `aborted` / `max-tokens` / `error` 结束的（宿主不审这三种；`interrupted` 与 `forked` 照审，这是重启后目标能自己接上的原因），而审计是唯一会改写 objective 的东西；② 审计落地时目标的 `objective` 确实被改写了。折叠在判决落下时把 `landed` 记在轮上，旧 checkpoint 没有这个字段才退回「与当前 objective 比较」。浏览器只读 `round.landed`。没被审计的轮，无论后面的轮把 objective 改成什么，都不可能「落地」 |
 | `newest` | 这一轮是不是最新开始的轮（`roundsStarted === round`）。暂停 / 受阻 / 收尾只在这一行说一次；被中止、判决没落地的中间轮不画 |
 
-| landed | newest | phase | roundsStarted | 这一行 |
-|---|---|---|---|---|
-| 任意 | 是 | complete | ≥ 2（`/目标`；`create_goal` 有 round 0 时为 ≥ 1） | 目标已完成（带「共 N 轮 · 账本已清」） |
-| 任意 | 是 | complete | 1（`/目标`；`create_goal` 有 round 0 时为 0） | 目标无需迭代（单轮直接收口，没有下一轮） |
-| 是 | 任意 | 其余 | 任意 | 目标已迭代（最新轮 complete 时由上两行接管） |
-| 否 | 否 | 任意 | 任意 | 不画 |
-| 否 | 是 | paused | 任意 | 目标已暂停（这一轮判决的 kind 是「验证器故障」时带副标题「目标发生错误」） |
-| 否 | 是 | blocked | 任意 | 目标受阻 |
-| 否 | 是 | active | 任意 | 目标自迭代（扫光） |
+| landed | newest | phase | roundsStarted | verdict.kind | 这一行 |
+|---|---|---|---|---|---|
+| 任意 | 是 | complete | ≥ 2（`/目标`；`create_goal` 有 round 0 时为 ≥ 1） | 任意 | 目标已完成（带「共 N 轮 · 账本已清」） |
+| 任意 | 是 | complete | 1（`/目标`；`create_goal` 有 round 0 时为 0） | 任意 | 目标无需迭代（单轮直接收口，没有下一轮） |
+| 任意 | 是 | paused | 任意 | `stopped` / `broken` | 目标已暂停（`broken` 时带副标题「目标发生错误」） |
+| 是 | 任意 | 其余 | 任意 | 其余 | 目标已迭代（最新轮 complete / 停机暂停时由上三行接管） |
+| 否 | 否 | 任意 | 任意 | 任意 | 不画 |
+| 否 | 是 | paused | 任意 | 任意 | 目标已暂停（`broken` 时带副标题「目标发生错误」） |
+| 否 | 是 | blocked | 任意 | 任意 | 目标受阻 |
+| 否 | 是 | active | 任意 | 任意 | 目标自迭代（扫光） |
 
-`create_goal` 有 round 0 时，上表的 `roundsStarted` 判据整体左移一位：0 是「没有开 goal round」→ 无需迭代，≥1 是「真的迭代过」→ 已完成；行选择只在当前 turn 没有 goal round、`phase=complete`、`roundsStarted=0` 且没有任何 goal round 时才使用 round 0，多轮 `create_goal` 的人类首轮仍然不画。
+`create_goal` 有 round 0 时，上表的 `roundsStarted` 判据整体左移一位：0 是「没有开 goal round」→ 无需迭代，≥1 是「真的迭代过」→ 已完成；行选择在当前 turn 没有 goal round、`roundsStarted=0`、`goalRounds` 为空且 `phase` 为 `complete` / `paused` / `blocked` 时使用 round 0（使首轮即收口或首轮即暂停都能展示对应行），多轮 `create_goal` 的人类首轮仍然不画。
 
 **首轮没有特例。** `/目标` 的第 1 轮结束后审计一出就是「目标自迭代」，落地切「目标已迭代」，然后才开第 2 轮——第 2 轮「继续执行目标」条上面那一行就是首轮的；第 N 轮的行永远在第 N 轮内容末尾、第 N+1 轮条的正上方。2.23.1 曾把首轮的两种迭代字样都禁掉（当时主人原话「首轮就有那一行 → 不对」），结果第 2 轮条上面空着、第 3 轮条上面才有行，看上去像少了一轮；2.24.1 撤回这条，投影里的 `mode` 字段随之删除。
 
 **为什么是「objective 比对 + 审计过」而不是别的**：此前试过三种「间接证据」都被真实流回放证伪——`revision` 在每一次持久变更上都 +1，包括这一轮自己结束后的 pause 和 complete，拿它当落地会把「本轮验证失败被暂停」读成「已迭代」；`roundsStarted > round` 在「手动中止 + 手动恢复」开的下一轮上也成立，被中止的轮会被判落地；`revision` 差 ≥2（edit + resume）在 r2 被中止、r1 曾 edit 过的会话里也成立。objective 是唯一一个**只有审计会改**的字段，而审计不跑在被人停下 / 被 max-tokens 截断 / 出错的轮上——所以单看 objective 还不够：r2 被手动中止、r3 在同一句话上手动恢复，r3 的审计改写 objective 之后，r2 也会「看见」目标变了。加上「这一轮被审计过」（`ended` 非空且不在 `aborted` / `max-tokens` / `error` 里，与 `logic.js` 的 `isBrokenReason` 同一组三种），每一次落地就只属于产生它的那一轮的审计。
 
-代码里就是 `resolveRow(phase, landed, newest, roundsStarted)` 一个纯函数配一张 `LOOK` 表（词与 data 属性），`Divider` 只负责渲染。改语义改表，不在组件里加分支；`tests/client.test.mjs` 里有一条测试把整张表逐格走一遍。判决文案由 `verdict.kind` 查 `VERDICT_LOOK`（通过 / 未通过 / 停机 / 验证器故障），行里的「目标发生错误」副标题也认这个 kind，不再 grep 目标文本。
+代码里就是 `resolveRow(phase, landed, newest, roundsStarted, iterated, verdictKind)` 一个纯函数配一张 `LOOK` 表（词与 data 属性），`Divider` 只负责渲染。改语义改表，不在组件里加分支；`tests/client.test.mjs` 里有一条测试把整张表逐格走一遍。判决文案由 `verdict.kind` 查 `VERDICT_LOOK`（通过 / 未通过 / 停机 / 验证器故障），行里的「目标发生错误」副标题也认这个 kind，不再 grep 目标文本。
 
 一句话：**这一行说的是这一轮的判决落地了没有；目标停没停，看 `phase`；是不是最新一轮，看 `newest`；目标有没有真的迭代过，看 `roundsStarted`（`create_goal` 有 round 0 时门槛是 1，否则是 2）。**
 
@@ -188,18 +189,20 @@ Continue working toward the objective in this same session. …
 - 剩 1 轮：`（预算：下一轮是最后一轮（第 N / M 轮），本轮请收口，缺口如实写进自述）`
 - 用满：停下，`（预算用尽：已用满 M 轮，停在这里等人接手）`，同时目标上限留一轮余量
 
-停滞同理：`goalHistory` 从 `edit` 事件重建历次 `{焦点, 账本}`，但插件自己停下目标时写的那次 `edit`（焦点段以 `PARK` 四种停机标记之一开头，`parkedObjective` 识别）**不算一次判决**，不进历史——否则人提高预算点播放后，第一轮判决就会撞上停滞窗口；账本连续 `stallRounds` 次没变 → 停下，`（停滞：账本已连续 N 轮无变化，前几轮的焦点一项都没推进，需人决定方向）`。验证器输入里会提前一轮出现【停滞警告】要求换方向。
+停滞同理：`goalHistory` 从 `edit` 事件重建历次 `{焦点, 账本}`，但插件自己停下目标时写的那次 `edit`（焦点段以 `PARK` 停机标记开头，`parkedObjective` 识别）**不算一次判决**，不进历史——否则人提高预算点播放后，第一轮判决就会撞上停滞窗口；账本连续 `stallRounds` 次没变 → 停下，`（停滞：账本已连续 N 轮无变化，前几轮的焦点一项都没推进，需人决定方向）`。验证器输入里会提前一轮出现【停滞警告】要求换方向。
 
 ## 十、停下时留下什么
 
-四种停下（无 focus / 预算尽 / 停滞 / 验证器坏）全部 `pause`，不 `block`：
+各类停下（无 focus / 预算尽 / 停滞 / 合同歧义或判据异议 / 证据或视觉缺口 / 验证器坏）全部 `pause`，不 `block`：
 
 | 停下原因 | 写回目标的内容 | 用户看到 |
 | --- | --- | --- |
 | 无 focus | 账本 + 「（已停下，等人接手：上面这些就是要接着做的）」 | GoalBar 黄色待继续 |
 | 预算用尽 | 账本 + notice + 验证器想走的下一步 | 同上 |
 | 停滞 | 账本 + notice + 验证器想走的下一步 | 同上 |
-| 验证器坏 | 目标不动（没有可信的判决） | 同上；点播放后重审同一轮 |
+| 合同歧义 / 判据异议 | 保留账本 + 待确认问题 notice（对话回复后点播放自动并入锚点重建合同） | 同上 |
+| 证据 / 视觉待人工确认 | 目标已达成提示 + 缺失证据或视觉缺口说明 | 同上 |
+| 验证器坏 | 保留账本 + `PARK.verifier` / `PARK.error` + `verdict: broken` | 同上（行带「目标发生错误」）；点播放后重审同一轮 |
 
 以上四种都会在目标里留下**对应那一种**的停机标记。2.20 起恢复（`resume`）时插件认这些标记并把它们抹掉：`stalled` / `budget` 的焦点本来就是下一步，原样留下；`stopped` / `error` 没有可信的下一步，就把账本变成焦点（`逐条销账：…`，让人接手时知道第一件事是逐条处理这些）。人自己改写的目标没有标记，恢复时一个字都不动。
 

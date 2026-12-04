@@ -34,7 +34,7 @@ DSH 原生 goal 有三件事同时成立，导致它形同虚设：
 | **目标合同** | 第一次审计独立拆出的验收合同 | 只输入锚点 + `【目标说明】`，不输入本轮证据 / 执行模型自述；冻结在 sidecar，判决阶段只能引用、不能扩权；漏项走 `contractGap` 重生成一次；2.30 起判据本身无法核验走 `criterionDispute` 停车问人 |
 | **验收清单** | 执行模型唯一读得到的判据 | 2.30 起**由合同派生**：验证器只保留 `rN｜措辞` 的措辞，合同外的 id 丢弃，漏写的由 Host 用合同原文补齐 |
 | **跨轮判据状态** | 上一轮每条 requirement 的结论与证据 | 2.30 起写进 `~/.dsh/goal-iteration-rounds/`，喂给下一轮验证器做回归复查；Host 据此点名「回归：rN」，也据此判「判据停滞」 |
-| **独立验证器** | 另一条模型（默认 `model-pool / deepseek-v4.1-flash`） | 先读合同、再逐条验收；只看证据、只吐 JSON；2.26 起可用两个只读产物工具，2.27 起可读清单内文本/HTML/DOCX，且 relevant 产物必须逐个读到正文。路由不通才回退到会话自己的模型 |
+| **独立验证器** | 可选独立模型（默认跟随会话模型，可在插件页指定路由与模型） | 先读合同、再逐条验收；只看证据、只吐 JSON；可用 `list_artifacts` / `read_artifact` 核对文本/HTML/DOCX/PPTX/XLSX，在多模态路由下可直接查验图片并通过 `officeKit` 渲染 PDF/Office 页面。配置路由不通时自动回退到会话当前模型 |
 | **产物状态** | 本轮写入/回读/检查 + 跨轮 manifest | **当前磁盘才算数**。写后没回读、`stale` / `missing` / `unreadable` 一律不能支撑通过；Host 门在 `applyVerdict` 前跑 |
 | **续轮与收口** | 未达标自动续，达标 complete | 只有三种情况允许停：没活可干、预算用尽、连续停滞（账本没动**或**判据没动） |
 
@@ -167,7 +167,7 @@ DSH 原生 goal 有三件事同时成立，导致它形同虚设：
 
 ---
 
-## 六、判决表（现行，2.31.0）
+## 六、判决表（现行，2.32.0）
 
 **每结束一轮，就在那一轮的 `turn/end` 上留一行，历史全部保留。** 行落在这一轮「已完成 / 已停止」页脚之后、下一轮「继续执行目标」条的上面——读起来就是「介绍下面那一轮的那句话」。
 
@@ -178,13 +178,13 @@ DSH 原生 goal 有三件事同时成立，导致它形同虚设：
 | 目标自迭代 | 最新轮、`phase === 'active'`、objective 未被改写（首轮同样适用） | 高亮扫过（循环） |
 | 目标已迭代 | 这一轮被审计过（非 `aborted` / `max-tokens` / `error` 结束）、且 objective 已被改写（任意 phase，`/目标` 的首轮同样适用）；最新轮若已 `complete` 则改说「已完成」 | 薄荷绿 |
 | 目标已完成 | 最新轮、`phase === 'complete'`、这个目标真的迭代过（`/目标` 看 `roundsStarted ≥ 2`；`create_goal` 有 round 0 后看 `roundsStarted ≥ 1`） | 薄荷绿，最后一次扫光收束，带「共 N 轮 · 账本已清」 |
-| 目标已暂停 | 最新轮、`phase === 'paused'` | 琥珀黄 |
+| 目标已暂停 | 最新轮、`phase === 'paused'`（无论 `landed` 与否，凡本轮 `verdict.kind` 为 `stopped`/`broken` 均落于此） | 琥珀黄 |
 | 目标发生错误 | 暂停副标题，这一轮判决的 kind 是「验证器故障」（`verdict.kind === 'broken'`） | 琥珀黄小字，跟在暂停行后 |
 | 目标受阻 | 最新轮、`phase === 'blocked'` | 红 |
 | 目标无需迭代 | 最新轮、`phase === 'complete'`、单轮目标没有开 goal round：`/目标` 的 `roundsStarted = 1`，或 `create_goal` 的人类首轮 round 0 且 `roundsStarted = 0` | 薄荷绿，无扫光；单轮不写轮次 |
 | 不画 | 非最新轮且判决未落地（被中止、判决没落地的中间轮）；没被审计的轮（`aborted` / `max-tokens` / `error`，无从落地） | — |
 
-`/目标` 的每一轮都有自己的行，首轮不例外：第 1 轮结束 → 「目标自迭代」→ 审计落地「目标已迭代」→ 才开第 2 轮；第 N 轮的行永远在第 N 轮内容末尾、第 N+1 轮「继续执行目标」条的正上方。`create_goal` 的人类初始 turn 发生在目标创建之前，投影给它补 `round: 0`；它只在单轮直接收口时显示「目标无需迭代」，一旦开了 goal round 就不再画。
+`/目标` 的每一轮都有自己的行，首轮不例外：第 1 轮结束 → 「目标自迭代」→ 审计落地「目标已迭代」→ 才开第 2 轮；第 N 轮的行永远在第 N 轮内容末尾、第 N+1 轮「继续执行目标」条的正上方。`create_goal` 的人类初始 turn 发生在目标创建之前，投影给它补 `round: 0`；它在单轮直接收口时显示「目标无需迭代」，在首轮即暂停/受阻时显示「目标已暂停 / 目标受阻」，一旦开了 goal round 就不再画。
 
 **有判决的行可以点开**：整行是按钮，`Enter` / 空格 / 点击展开「判决 / 对应锚点（有才显示）/ 理由 / 路由」。没有判决的行是不可展开的分隔符（不给 `tabIndex`，键盘跳格跳过）。展开只往下长，折叠态几何不变。
 
@@ -206,7 +206,7 @@ DSH 原生 goal 有三件事同时成立，导致它形同虚设：
 
 ## 八、现状
 
-- 当前版本：**2.31.0**，226 条测试全绿（在 2.30.1 / 209 条基线上新增 17 条回归）。2.31.0 聚焦 DSH 宿主机制边界修复与自迭代收敛效果升级：① 修复非首轮会话 `/goal` 被旧聊天劫持锚点、人工 `/goal edit` 被旧快照覆盖、合同阻塞歧义与判据异议回复后死锁；② 强化迭代反馈：`【验收】` 附带 `[已通过]` / `[未通过]` / `[回归!]` 状态标记，`【上轮判决】` 上限扩至 480 字，`nextFocus` 支持 `criterionIds` 多条款合并与可执行三要素；③ 证据截断改尾优先并采集 PTC 调用与检查命令输出尾部，接入宿主可选 `workspaceChanges`（真实变更清单 + diff 摘要）与多模态视觉通道（支持图像输入的验证器可直接 `read_artifact` 读图），`read_artifact` 新增按行号与关键词定位；④ 修复 `str_replace_editor(view)` 误判为写入、显式删除临时文件锁死通过门、closure 绕过合同门禁、`runMaintenance` 忽略取消信号、主验证器 `max-tokens` 8192 扩容重试、以及两轮 `create_goal` 完成行缺失轮次副标题。
+- 当前版本：**2.32.0**，236 条测试全绿（在 2.31.0 / 226 条基线上新增 10 条回归与端到端测试）。2.32.0 落地 DSH 原生 `officeKit` PDF/Office 逐页视觉渲染通道、零依赖 `.pptx`/`.xlsx` OOXML 解析、自写校验脚本运行回读与裸中文文件名识别，并修复路由回退 `toolkit` 复用、暂停/故障行 UI 状态、澄清去重与 manifest 持久化等边界问题；2.31.0 落地 `/goal` 防劫持、人工 `/goal edit` 同步、澄清解死锁、迭代反馈升级、`workspaceChanges` 与图片视觉通道。
 - 2.30.1 / 2.30.0 基线（209 条测试全绿）：2.30.1 只换宣传图；2.30.0 落地验收同源、门禁撤回焦点三选一、跨轮 criterion 状态与回归复查、判据停滞、缺口与预算提前预警、`criterionDispute`。2.29.0 落地人类消息锚点快照与独立 `GoalContract`。详见 `CHANGELOG.md`。
 - 文件：`index.js`（Host：锚点快照、合同生成与门禁、验证器调用、产物工具循环、判决、续轮、guard、按 agent 的提示段、投影注册、`goal/changed` 的两处纠正）、`artifacts.js`（产物提取、当前状态清单、原子 sidecar、有界读取、Host 通过门）、`logic.js`（纯函数：objective 六段解析/合成、锚点捕获与 hash、合同 schema/quote/门禁、判决写读含 `anchorHits` / `artifactRefs`、`quoteAnchor`、`PARK` 停机标记、`unparkObjective`、引用路径核验、JSON 提取与修复、轮投影折叠）、`client.js`（浏览器：那一行、状态机、展开与键盘、配置页）、`locale/{zh,en}.json`、`tests/` 六套 + `tests/fixtures/`、`tools/replay.mjs`、`CHANGELOG.md`。
 - 诊断：`~/.dsh/goal-iteration-diag.jsonl`，记录 `skip / verify-start / verify-route / route-broken / verify-retry（含 why/finish/provider/model）/ verdict（含 anchorHits）/ cited-path-missing / artifact-scan / artifact-tool-call / artifact-tool-denied / artifact-tool-cap / closure / closure-reject / closure-failed / closure-parked / gate-parked（含 failureClass/repairable/问题码）/ anchor-write-failed / anchor-fallback / anchor-objective-normalized / contract-created / contract-loaded / contract-invalid / contract-write-failed / contract-parked / verify-failed / parked / budget-synced / resume-normalized`，每行带 `session`，超过 5 MB 轮转。锚点快照在 `~/.dsh/goal-iteration-anchors/<goalId>.json`，合同在 `~/.dsh/goal-iteration-contracts/<goalId>.json`，都是原子写。
@@ -220,5 +220,5 @@ DSH 原生 goal 有三件事同时成立，导致它形同虚设：
 - "预算行"是写进 objective 文本里的，没有独立字段；`GoalSnapshot` 本身不带 notice。
 - 插件私有投影 key（`goal-iteration`）在**真实宿主**里的可达性只有源码层面的存在性证明（`dsh-goal` 的 `goal`、宿主的 `todos` 是同一条注册路径），没有屏幕实测——交付环境里无法操控 DSH 窗口。万一宿主不下发，症状是所有轮行都不出现，插件其余部分（守卫、验证、续轮、预算对齐、恢复归一化）不受影响。
 - 预算用尽停机后，宿主自己的目标条会按 `roundsStarted / maxGoalRounds` 显示成 `8 / 9`——那一位是 2.23.1 留给播放键的余量。客户端包不在手头的源码里，它到底怎么画这个数没有核实过；只影响停机期间的一个数字，下一轮开出来就是 `9 / 9` 或跟进后的新 M。实机测试时顺带看一眼。
-- 产物视觉核验依赖多模态验证器路由（声明 `image` 输入模态）与宿主 `attachments` 服务；纯文本验证器路由仍将图片/二进制标为 `unreadable` 并停车交人工确认，不做主观审美打分。
+- 产物视觉核验依赖多模态验证器路由（声明 `image` 输入模态）与宿主 `attachments` / `officeKit` 服务；纯文本验证器路由对 `.docx`/`.pptx`/`.xlsx` 走 OOXML 文本提取，对图片/PDF/普通二进制仍标为 `unreadable` 并明确区分缺失原因后停车交人工确认。
 - 本轮 shell 检查只记录、不在通过前重跑（防止验证器/插件自造命令）。需要重跑时由执行模型在轮内跑，插件认它本轮的 `exitCode` 与输出 hash。

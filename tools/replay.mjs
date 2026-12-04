@@ -49,11 +49,23 @@ export function replayStream(events, pluginDir) {
   let phase = ''
   let printed = ''
   const trace = []
+  const rowKindOf = (view, round) => {
+    const hasInitial = view.rounds.some((item) => Number(item?.round) === 0)
+    const iterated = hasInitial ? view.roundsStarted >= 1 : view.roundsStarted >= 2
+    return resolveRow(
+      phase,
+      round.landed === true,
+      round.round === view.roundsStarted,
+      view.roundsStarted,
+      iterated,
+      round.verdict?.kind ?? '',
+    )
+  }
   /** Record what the rows would read, when that differs from the last line. */
   const speak = (seq) => {
     const view = roundsView(state)
     const rows = view.rounds.map((round) => {
-      const kind = resolveRow(phase, round.landed === true, round.round === view.roundsStarted, view.roundsStarted)
+      const kind = rowKindOf(view, round)
       return `r${round.round}:${WORDS[kind] ?? kind}`
     })
     const line = rows.join(' ')
@@ -72,7 +84,7 @@ export function replayStream(events, pluginDir) {
   return {
     rounds: view.rounds.map((round) => ({
       round: round.round,
-      words: WORDS[resolveRow(phase, round.landed === true, round.round === view.roundsStarted, view.roundsStarted)],
+      words: WORDS[rowKindOf(view, round)],
       ended: round.ended,
     })),
     trace,

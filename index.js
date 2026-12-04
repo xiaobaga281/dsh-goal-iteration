@@ -46,7 +46,9 @@ import {
   artifactSection,
   gateVerdict,
   isSecretPath,
+  isSpreadsheetOffice,
   loadManifest,
+  officeRenderExtension,
   readArtifactSlice,
   readArtifactText,
   resolveSessionWorkspace,
@@ -259,16 +261,21 @@ const ARTIFACT_TOOL_SCHEMAS = [
   },
   {
     name: 'read_artifact',
-    description: '读取清单内一个文本/HTML/DOCX 产物的有界片段（支持按 offset/limit、行号 lineStart/lineEnd 或关键词 query 定位；若当前验证器路由支持图像输入，也可直接读取图片产物）。只能读工作区内已登记、非密钥的文件。',
+    description: '读取清单内产物的文本或视觉内容。文本/HTML/DOCX/PPTX/XLSX 支持按 offset/limit、行号 lineStart/lineEnd 或关键词 query 读取文本；若验证器支持图像输入，可直接读取图片，并在宿主具备 officeKit 时对 PDF/PPTX/PPT/DOCX/DOC/XLSX/XLS 按页渲染图像进行视觉核验（可传 mode、pages、sheet、range、dpi）。只能读工作区内已登记、非密钥的文件。',
     parameters: {
       type: 'object',
       properties: {
         id: { type: 'string', description: '产物 id，来自产物现状或 list_artifacts' },
-        offset: { type: 'number', description: '起始字符偏移，默认 0' },
-        limit: { type: 'number', description: '最多读取字符数，默认 4000，硬上限 8000' },
+        mode: { type: 'string', enum: ['auto', 'text', 'render'], description: '可选：auto（默认，对图片/PDF/PPTX 启用视觉渲染，其余读文本）、text（仅读提取文本）、render（强制按页渲染图像）' },
+        offset: { type: 'number', description: '文本模式起始字符偏移，默认 0' },
+        limit: { type: 'number', description: '文本模式最多读取字符数，默认 4000，硬上限 8000' },
         lineStart: { type: 'number', description: '可选：1-based 起始行号（适合定位大文件）' },
         lineEnd: { type: 'number', description: '可选：1-based 结束行号' },
         query: { type: 'string', description: '可选：不区分大小写的关键词检索，返回命中行及前后各 2 行上下文' },
+        pages: { type: 'array', items: { type: 'number' }, description: '可选：视觉渲染的 1-based 页码/幻灯片编号列表（如 [1, 2, 3]），仅用于非表格文档（PDF/PPTX/PPT/DOCX/DOC）' },
+        sheet: { type: 'string', description: '可选：视觉渲染的工作表精确名称（仅用于 XLSX/XLS/ODS）' },
+        range: { type: 'string', description: '可选：视觉渲染的 A1 单元格区域（如 A1:H30，需配合 sheet，仅用于表格）' },
+        dpi: { type: 'number', description: '可选：视觉渲染分辨率 72-300，默认 144' },
       },
       required: ['id'],
       additionalProperties: false,
@@ -292,15 +299,75 @@ function clipUtf8(text, maxBytes) {
   return clipped
 }
 
+/** Persist one or more encoded images through DSH's `attachments` service. */
+async function saveImagesViaAttachments(attachments, items) {
+  if (typeof attachments?.saveImages === 'function') {
+    return await attachments.saveImages(items)
+  }
+  if (typeof attachments?.saveImage === 'function') {
+    const out = []
+    for (const item of items) out.push(await attachments.saveImage(item))
+    return out
+  }
+  throw new Error('attachment image service unavailable')
+}
+
+/** Normalize optional 1-based page numbers for `officeKit.renderImages`. */
+function normalizePageList(raw) {
+  if (raw === undefined || raw === null) return undefined
+  if (!Array.isArray(raw)) return null
+  const out = []
+  const seen = new Set()
+  for (const value of raw) {
+    const num = Number(value)
+    if (!Number.isInteger(num) || num < 1 || num > 10000) return null
+    if (!seen.has(num)) {
+      seen.add(num)
+      out.push(num)
+    }
+  }
+  return out.length > 0 ? out : null
+}
+
 /**
  * The only way the verifier touches the filesystem: a read-only view over the
  * manifest. No shell, no recursion, no arbitrary path — a path is used only
  * after it was registered by a real write in a round.
  */
-function createArtifactToolkit({ manifest, root, cfg, round, trace, visionCapable = false, attachments = undefined }) {
+function createArtifactToolkit({
+  manifest,
+  root,
+  cfg,
+  round,
+  trace,
+  visionCapable = false,
+  officeRenderCapable = false,
+  attachments = undefined,
+  officeKit = undefined,
+  sessionId = '',
+  priorReadIds = undefined,
+  priorVisualReadIds = undefined,
+  priorRenderFailedIds = undefined,
+}) {
   let bytes = 0
-  const readIds = new Set()
+  let imagesUsed = 0
+  const readIds = new Set(priorReadIds ?? [])
+  const visualReadIds = new Set(priorVisualReadIds ?? [])
+  const renderFailedIds = new Set(priorRenderFailedIds ?? [])
   const budget = Math.min(48000, cfg.maxArtifactTotalChars * 4)
+  const limits = attachments?.imageLimits ?? {}
+  const maxImagesPerCall = Math.max(1, Math.min(8, Number(limits.maxImagesPerMessage) || 8))
+  const maxImagesPerSession = Math.max(maxImagesPerCall, Math.min(20, maxImagesPerCall * 2))
+  const maxSingleImageBytes = Number(limits.maxImageBytes) || 10 * 1024 * 1024
+  const maxMessageImageBytes = Math.min(20 * 1024 * 1024, Number(limits.maxMessageImageBytes) || 20 * 1024 * 1024)
+  const maxImagePixels = Math.min(4_194_304, Number(limits.maxImagePixels) || 4_194_304)
+  const maxImageDimension = Math.min(4096, Number(limits.maxImageDimension) || 4096)
+  const hasAttachmentWriter = typeof attachments?.saveImages === 'function' || typeof attachments?.saveImage === 'function'
+  const canRenderOffice = visionCapable === true
+    && officeRenderCapable === true
+    && hasAttachmentWriter
+    && typeof officeKit?.renderImages === 'function'
+
   const serialized = () => JSON.stringify(manifest.map(item => ({
     id: item.id,
     path: item.path,
@@ -311,11 +378,183 @@ function createArtifactToolkit({ manifest, root, cfg, round, trace, visionCapabl
     status: item.status,
     readback: item.readback === true,
     relevant: item.relevant === true,
+    renderable: officeRenderExtension(item.path) !== undefined,
   })))
+
+  async function renderOfficeDocument(entry, officeExt, args, mode, signal) {
+    const remainingImages = maxImagesPerSession - imagesUsed
+    if (remainingImages <= 0) {
+      trace({ step: 'artifact-tool-cap', round, tool: 'read_artifact', id: entry.id, reason: 'images' })
+      return { text: '本轮视觉图片预算已用尽，请基于已查验的页面与文本给出判决', isError: true }
+    }
+    const stat = snapshotFile(entry.path)
+    if (stat === undefined || stat.hash === undefined) {
+      trace({ step: 'artifact-tool-denied', round, tool: 'read_artifact', id: entry.id, why: 'office-unreadable' })
+      return { text: '文档文件不存在或无法读取', isError: true }
+    }
+    const spreadsheet = isSpreadsheetOffice(entry.path)
+    const sheet = typeof args.sheet === 'string' && args.sheet.trim() !== '' ? args.sheet.trim() : undefined
+    const range = typeof args.range === 'string' && args.range.trim() !== '' ? args.range.trim() : undefined
+    const pages = normalizePageList(args.pages)
+    if (args.pages !== undefined && pages === null) {
+      return { text: 'pages 必须是由正整数组成的非空数组（1-based 页码）', isError: true }
+    }
+    if (spreadsheet && pages !== undefined) {
+      return { text: '表格文件请使用 sheet / range 参数，不支持 pages', isError: true }
+    }
+    if (!spreadsheet && (sheet !== undefined || range !== undefined)) {
+      return { text: '非表格文档请使用 pages 参数，不支持 sheet / range', isError: true }
+    }
+    if (range !== undefined && sheet === undefined) {
+      return { text: '指定 range 时必须同时提供 sheet 工作表名称', isError: true }
+    }
+    const dpi = Number.isFinite(Number(args.dpi))
+      ? Math.max(72, Math.min(300, Math.floor(Number(args.dpi))))
+      : 144
+    const callMaxImages = Math.min(maxImagesPerCall, remainingImages)
+    if (pages !== undefined && pages.length > callMaxImages) {
+      return { text: `单次最多渲染 ${callMaxImages} 页（本次请求 ${pages.length} 页），请分批传入 pages`, isError: true }
+    }
+    // For PPTX, peek slide count via OOXML so decks larger than `callMaxImages`
+    // render the first batch immediately instead of failing an all-pages call.
+    let initialPages = pages
+    let ooxmlPreview
+    if (entry.kind === 'document' && mode !== 'render') {
+      ooxmlPreview = readArtifactText(entry.path, 3000)
+      if (!spreadsheet && initialPages === undefined && Number.isInteger(ooxmlPreview?.pageCount) && ooxmlPreview.pageCount > callMaxImages) {
+        initialPages = Array.from({ length: callMaxImages }, (_, i) => i + 1)
+      }
+    }
+    const source = {
+      key: JSON.stringify(['dsh-goal-iteration', sessionId || 'session', entry.path]),
+      version: stat.hash,
+      bytes: stat.size,
+      async read(readSignal, maxBytes) {
+        if (readSignal?.aborted) throw new Error('aborted')
+        const live = snapshotFile(entry.path)
+        if (live === undefined || live.hash !== stat.hash) {
+          const err = new Error('The source changed.')
+          err.code = 'source-changed'
+          throw err
+        }
+        if (live.size > maxBytes) {
+          const err = new Error('The source exceeds the reserved byte capacity.')
+          err.code = 'input-too-large'
+          throw err
+        }
+        const buf = readFileSync(entry.path)
+        return { bytes: new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength), version: stat.hash }
+      },
+    }
+    const invokeRender = (reqPages, reqDpi) => officeKit.renderImages({
+      extension: officeExt,
+      source,
+      ...(reqPages !== undefined ? { pages: reqPages } : {}),
+      ...(sheet !== undefined ? { sheet } : {}),
+      ...(range !== undefined ? { range } : {}),
+      dpi: reqDpi,
+      maxImages: callMaxImages,
+      maxPixels: maxImagePixels,
+      maxDimension: maxImageDimension,
+      maxBytes: maxMessageImageBytes,
+    }, signal)
+
+    let rendered
+    try {
+      rendered = await invokeRender(initialPages, dpi)
+    } catch (error) {
+      const code = String(error?.code ?? '')
+      const msg = String(error?.message ?? error)
+      const overLimit = code === 'output-too-large' || code === 'invalid-request'
+        || /maxImages|maxBytes|exceed|too many|limit/i.test(msg)
+      if (!spreadsheet && initialPages === undefined && overLimit) {
+        const batch1 = Array.from({ length: Math.min(4, callMaxImages) }, (_, i) => i + 1)
+        try {
+          rendered = await invokeRender(batch1, Math.min(dpi, 120))
+        } catch {
+          const batch2 = Array.from({ length: Math.min(2, callMaxImages) }, (_, i) => i + 1)
+          try {
+            rendered = await invokeRender(batch2, 96)
+          } catch {
+            // A 1-page high-res document rejects `[1, 2]` with out-of-range; try page 1 alone.
+            rendered = await invokeRender([1], 96)
+          }
+        }
+      } else {
+        throw error
+      }
+    }
+    if (!Array.isArray(rendered?.images) || rendered.images.length === 0) {
+      throw new Error('文档渲染未返回任何图像')
+    }
+    if (rendered.images.some(img => img?.png?.byteLength > maxSingleImageBytes) && dpi > 96) {
+      const retryPages = initialPages ?? rendered.images.map(img => img.page).filter(Number.isInteger)
+      rendered = await invokeRender(retryPages.length > 0 && !spreadsheet ? retryPages : initialPages, 96)
+    }
+    if (rendered.images.some(img => img?.png?.byteLength > maxSingleImageBytes)) {
+      throw new Error(`单页渲染图像超过大小上限（${maxSingleImageBytes}B），请减少页数或降低 dpi`)
+    }
+    const stem = basename(entry.path)
+    const refs = await saveImagesViaAttachments(attachments, rendered.images.map((img, index) => ({
+      data: img.png,
+      mediaType: 'image/png',
+      name: `${stem}-p${img.page ?? (index + 1)}.png`,
+    })))
+    if (!Array.isArray(refs) || refs.length !== rendered.images.length) {
+      throw new Error('附件服务返回的图像引用数量与渲染结果不一致')
+    }
+    imagesUsed += refs.length
+    entry.hash = stat.hash
+    entry.size = stat.size
+    entry.status = 'fresh'
+    entry.readback = true
+    entry.checkKind = 'vision-read'
+    readIds.add(entry.id)
+    visualReadIds.add(entry.id)
+    renderFailedIds.delete(entry.id)
+
+    const totalPages = Number(rendered.pageCount) || rendered.images.length
+    const missingFonts = Array.isArray(rendered.missingFonts) && rendered.missingFonts.length > 0
+      ? `；缺失字体已回退：${rendered.missingFonts.slice(0, 6).join(', ')}`
+      : ''
+    const renderedPages = rendered.images.map(img => img.page).filter(Number.isInteger)
+    const moreHint = !spreadsheet && totalPages > rendered.images.length
+      ? `\n提示：共 ${totalPages} 页，本批已渲染第 ${renderedPages.join(', ')} 页；可继续调用 read_artifact({ id: "${entry.id}", pages: [...] }) 查看其余页面。`
+      : ''
+    const textExtract = ooxmlPreview?.text?.trim()
+      ? `\n\n【同步提取的文档文本结构】\n${ooxmlPreview.text}${ooxmlPreview.truncated ? '\n…[截断，可用 mode:"text" 分段阅读全文]' : ''}`
+      : ''
+    const header = `【文档视觉渲染 ${entry.id}】${entry.path} (hash ${stat.hash}, 共 ${totalPages} 页/表, 已渲染 ${rendered.images.length} 张, ${rendered.dpi ?? dpi} DPI${missingFonts})，请结合随附页面图像仔细核验视觉排版、文字完整度与图表质量。${moreHint}${textExtract}`
+    const blocks = [{ type: 'text', text: header }]
+    for (let i = 0; i < rendered.images.length; i += 1) {
+      const img = rendered.images[i]
+      const ref = refs[i]
+      const loc = img.page !== undefined
+        ? `第 ${img.page} 页`
+        : (img.sheet !== undefined ? `工作表「${img.sheet}」${img.range ? ` ${img.range}` : ''}` : `图 ${i + 1}`)
+      blocks.push({ type: 'text', text: `${loc} (${ref.width ?? img.width ?? '?'}x${ref.height ?? img.height ?? '?'} px)` })
+      blocks.push({ type: 'image', attachment: ref })
+    }
+    trace({
+      step: 'artifact-tool-call',
+      round,
+      tool: 'read_artifact',
+      id: entry.id,
+      kind: 'office-render',
+      ext: officeExt,
+      pages: renderedPages,
+      images: refs.length,
+      pageCount: totalPages,
+    })
+    return { text: header, content: blocks }
+  }
+
   return {
     schemas: ARTIFACT_TOOL_SCHEMAS,
     readIds,
-    async run(call) {
+    visualReadIds,
+    renderFailedIds,
+    async run(call, signal) {
       const name = String(call?.name ?? '')
       if (name === 'list_artifacts') {
         const payload = serialized()
@@ -352,31 +591,39 @@ function createArtifactToolkit({ manifest, root, cfg, round, trace, visionCapabl
         trace({ step: 'artifact-tool-denied', round, tool: name, id, why: 'secret' })
         return { text: '该产物被判定为密钥类文件，拒绝读取', isError: true }
       }
-      if (entry.kind === 'image' && visionCapable === true && typeof attachments?.saveImage === 'function') {
+      if (entry.kind === 'image' && visionCapable === true && hasAttachmentWriter) {
+        if (imagesUsed >= maxImagesPerSession) {
+          trace({ step: 'artifact-tool-cap', round, tool: name, id, reason: 'images' })
+          return { text: '本轮视觉图片预算已用尽，请基于已有证据给出判决', isError: true }
+        }
         try {
           const stat = snapshotFile(entry.path)
-          const maxImgBytes = Number(attachments.imageLimits?.maxImageBytes) || 10 * 1024 * 1024
-          if (stat === undefined || stat.hash === undefined || stat.size > maxImgBytes) {
+          if (stat === undefined || stat.hash === undefined || stat.size > maxSingleImageBytes) {
+            renderFailedIds.add(entry.id)
             trace({ step: 'artifact-tool-denied', round, tool: name, id, why: 'image-unreadable' })
             return { text: '图片文件无法读取或超出大小限制', isError: true }
           }
           const rawBytes = readFileSync(entry.path)
           const mediaType = sniffImageMediaType(rawBytes)
           if (mediaType === undefined) {
+            renderFailedIds.add(entry.id)
             trace({ step: 'artifact-tool-denied', round, tool: name, id, why: 'image-format' })
             return { text: '图片格式不受当前视觉通道支持', isError: true }
           }
-          const ref = await attachments.saveImage({
+          const [ref] = await saveImagesViaAttachments(attachments, [{
             data: new Uint8Array(rawBytes.buffer, rawBytes.byteOffset, rawBytes.byteLength),
             mediaType,
             name: basename(entry.path),
-          })
+          }])
+          imagesUsed += 1
           entry.hash = stat.hash
           entry.size = stat.size
           entry.status = 'fresh'
           entry.readback = true
           entry.checkKind = 'vision-read'
           readIds.add(entry.id)
+          visualReadIds.add(entry.id)
+          renderFailedIds.delete(entry.id)
           const header = `【图片产物 ${entry.id}】${entry.path} (hash ${String(entry.hash ?? '')}, ${ref.width ?? '?'}x${ref.height ?? '?'}px, ${mediaType})，请结合随附图像核验视觉内容。`
           trace({ step: 'artifact-tool-call', round, tool: name, id, kind: 'image', bytes: stat.size })
           return {
@@ -387,13 +634,63 @@ function createArtifactToolkit({ manifest, root, cfg, round, trace, visionCapabl
             ],
           }
         } catch {
+          renderFailedIds.add(entry.id)
           trace({ step: 'artifact-tool-denied', round, tool: name, id, why: 'image-save-failed' })
           return { text: '无法通过视觉附件通道加载该图片产物', isError: true }
         }
       }
+      const officeExt = officeRenderExtension(entry.path)
+      const mode = typeof args.mode === 'string' ? args.mode.trim().toLowerCase() : 'auto'
+      const hasTextArgs = (typeof args.query === 'string' && args.query.trim() !== '')
+        || Number.isFinite(Number(args.lineStart))
+        || Number.isFinite(Number(args.lineEnd))
+        || (Number.isFinite(Number(args.offset)) && Number(args.offset) > 0)
+      const hasRenderArgs = mode === 'render'
+        || args.pages !== undefined
+        || typeof args.sheet === 'string'
+        || typeof args.range === 'string'
+        || Number.isFinite(Number(args.dpi))
+      let fallbackNotice = ''
+      if (officeExt !== undefined && mode !== 'text') {
+        const shouldRender = hasRenderArgs
+          || entry.kind === 'binary'
+          || (officeExt === 'pptx' && !hasTextArgs && canRenderOffice)
+        if (shouldRender) {
+          if (!canRenderOffice) {
+            if (entry.kind === 'binary' || mode === 'render') {
+              const why = !visionCapable
+                ? '当前验证器模型不支持图像输入'
+                : '当前宿主未提供 Office/PDF 渲染服务（officeKit 不可用）'
+              trace({ step: 'artifact-tool-denied', round, tool: name, id, why: !visionCapable ? 'no-vision' : 'no-office-kit' })
+              return { text: `无法视觉渲染 ${basename(entry.path)}：${why}${entry.kind === 'document' ? '（可改用 mode:"text" 读取提取的文档文本）' : ''}`, isError: true }
+            }
+          } else {
+            try {
+              return await renderOfficeDocument(entry, officeExt, args, mode, signal)
+            } catch (error) {
+              const errCode = String(error?.code ?? 'render-failed')
+              const errMsg = String(error?.message ?? error).slice(0, 200)
+              renderFailedIds.add(entry.id)
+              trace({ step: 'artifact-tool-denied', round, tool: name, id, why: 'office-render-failed', code: errCode, message: errMsg })
+              if (entry.kind === 'binary' || mode === 'render') {
+                return {
+                  text: `文档视觉渲染失败（${errCode}）：${errMsg}${entry.kind === 'document' ? '（可改用 mode:"text" 读取提取的文档文本）' : ''}`,
+                  isError: true,
+                }
+              }
+              fallbackNotice = `（提示：Office 视觉渲染暂不可用 [${errCode}]，已回退为结构化文本提取，无法检查视觉排版）\n`
+            }
+          }
+        }
+      }
       if (entry.kind === 'image' || entry.kind === 'binary') {
         trace({ step: 'artifact-tool-denied', round, tool: name, id, why: 'binary' })
-        return { text: `该产物是 ${entry.kind}，不能在文本通道读取；其状态为 ${entry.status}`, isError: true }
+        const detail = entry.kind === 'image'
+          ? '该产物是图片，但当前验证器模型不支持图像输入，无法进行视觉核验'
+          : (officeExt !== undefined
+            ? `该产物是 .${officeExt} 文档，无法在纯文本通道读取${!visionCapable ? '（当前验证器模型不支持图像输入）' : '（当前宿主未提供 officeKit 渲染服务）'}`
+            : `该产物是 ${entry.kind}，不能在文本通道读取；其状态为 ${entry.status}`)
+        return { text: detail, isError: true }
       }
       const offset = Number.isFinite(Number(args.offset)) ? Math.max(0, Math.min(200000, Math.floor(Number(args.offset)))) : 0
       const limit = Number.isFinite(Number(args.limit))
@@ -410,7 +707,10 @@ function createArtifactToolkit({ manifest, root, cfg, round, trace, visionCapabl
       const sliced = readArtifactSlice(entry.path, { offset, limit: budgeted, lineStart, lineEnd, query })
       if (sliced === undefined) {
         trace({ step: 'artifact-tool-denied', round, tool: name, id, why: 'unreadable' })
-        return { text: '文件无法读取', isError: true }
+        return {
+          text: entry.kind === 'document' ? '无法解析该文档（文件可能已损坏或不是有效的 OOXML/ZIP 格式）' : '文件无法读取',
+          isError: true,
+        }
       }
       if (sliced.eof === true || sliced.text === '') {
         trace({ step: 'artifact-tool-denied', round, tool: name, id, why: 'eof' })
@@ -442,7 +742,7 @@ function createArtifactToolkit({ manifest, root, cfg, round, trace, visionCapabl
       trace({ step: 'artifact-tool-call', round, tool: name, id, chars: slice.length })
       readIds.add(entry.id)
       const isPartial = sliced.truncated || slice.length < sliced.text.length
-      const response = `【产物 ${entry.id}】${entry.path} (hash ${String(entry.hash ?? '')}${isPartial ? '，片段' : ''})\n${slice}`
+      const response = `【产物 ${entry.id}】${entry.path} (hash ${String(entry.hash ?? '')}${isPartial ? '，片段' : ''})\n${fallbackNotice}${slice}`
       bytes += Buffer.byteLength(response)
       return { text: response }
     },
@@ -513,9 +813,11 @@ async function callVerifier(ctx, route, cfg, input, signal, toolkit, sessionId) 
   })]
   const tools = toolkit === undefined ? undefined : toolkit.schemas
   let executed = 0
-  // Three tool-reading requests plus one final answer request: four model
-  // round trips at most, even when the model calls tools on every request.
-  for (let step = 0; step < 3; step += 1) {
+  // Three tool-reading turns plus one final answer request: four model round
+  // trips at most, even when the model calls tools on every turn (parallel
+  // tool calls within a turn still allow up to `cfg.maxArtifactToolCalls`).
+  const maxToolSteps = 3
+  for (let step = 0; step < maxToolSteps; step += 1) {
     // The first request may discover that the route cannot take tools at all;
     // that is a degraded audit, not a dead goal, so it is retried once as text.
     let result
@@ -551,7 +853,7 @@ async function callVerifier(ctx, route, cfg, input, signal, toolkit, sessionId) 
         outcome = { text: '工具调用预算已用尽，请直接给出判决 JSON', isError: true }
       } else {
         executed += 1
-        outcome = await toolkit.run(item)
+        outcome = await toolkit.run(item, signal)
       }
       messages.push(createToolResultMessage({
         callId: item.id,
@@ -559,10 +861,15 @@ async function callVerifier(ctx, route, cfg, input, signal, toolkit, sessionId) 
         isError: outcome.isError === true,
       }))
     }
-    if (executed >= cfg.maxArtifactToolCalls || step === 2) {
+    if (executed >= cfg.maxArtifactToolCalls || step === maxToolSteps - 1) {
       // Force the answer: the tools are withdrawn and the model has to write
       // the JSON with what it already read.
       const final = await streamVerifier(ctx, call.config, messages, undefined, cfg, signal, sessionId)
+      if (final.text === '' && final.failure !== null) {
+        const error = new Error(String(final.failure?.message ?? 'verifier route failed'))
+        error.routeUnreachable = true
+        throw error
+      }
       return { text: final.text, finish: final.finish }
     }
   }
@@ -640,7 +947,7 @@ function makeLogger(ctx) {
  * aid turns into a disk problem.
  */
 function makeDiag(maxBytes, warn) {
-  const file = join(homedir(), '.dsh', 'goal-iteration-diag.jsonl')
+  const file = join(process.env.DSH_GOAL_ITERATION_HOME || join(homedir(), '.dsh'), 'goal-iteration-diag.jsonl')
   let broken = false
   let size = -1
   const rotate = () => {
@@ -652,6 +959,7 @@ function makeDiag(maxBytes, warn) {
   return (record) => {
     if (broken || process.env.DSH_GOAL_ITERATION_DIAG === '0') return
     try {
+      mkdirSync(dirname(file), { recursive: true })
       if (size < 0) {
         try { size = statSync(file).size } catch { size = 0 }
       }
@@ -753,7 +1061,7 @@ export function apply(ctx, config) {
       capture: { segments: fallbackSegments, text, source: 'goal-objective', contextIncomplete: true, hash: anchorHash(fallbackSegments) },
       objective: current?.objective ?? '',
     })
-    writeSidecar('goal-iteration-anchors', goalId, made)
+    if (text !== '') writeSidecar('goal-iteration-anchors', goalId, made)
     return { text, brief: '', snapshot: made, source: 'goal-objective' }
   }
 
@@ -1017,6 +1325,7 @@ export function apply(ctx, config) {
   let defaultModel
   let workspaceChanges
   let attachments
+  let officeKit
   ctx.inject(['agentDefaultModel'], (child) => {
     defaultModel = child.agentDefaultModel
     child.effect(() => () => { defaultModel = undefined })
@@ -1029,10 +1338,17 @@ export function apply(ctx, config) {
     attachments = child.attachments
     child.effect(() => () => { attachments = undefined })
   })
+  ctx.inject(['officeKit'], (child) => {
+    officeKit = child.officeKit
+    child.effect(() => () => { officeKit = undefined })
+  })
+  const getAttachments = () => attachments ?? (typeof ctx.get === 'function' ? ctx.get('attachments') : undefined)
+  const getOfficeKit = () => officeKit ?? (typeof ctx.get === 'function' ? ctx.get('officeKit') : undefined)
 
   /** Whether a verifier route explicitly advertises image input modality. */
   async function routeSupportsVision(route, signal) {
-    if (attachments === undefined || typeof attachments.saveImage !== 'function') return false
+    const att = getAttachments()
+    if (att === undefined || (typeof att.saveImage !== 'function' && typeof att.saveImages !== 'function')) return false
     if (route === undefined || route === null || typeof ctx.llm?.resolveModelInfo !== 'function') return false
     try {
       const info = await ctx.llm.resolveModelInfo(route.provider, route.model, signal)
@@ -1784,7 +2100,7 @@ export function apply(ctx, config) {
         acceptance: nextAcceptance,
         notice,
         // The verdict rides in the objective, so the next round's executor and
-        // the person both read why the goal was re-aimed — ≤200 characters of
+        // the person both read why the goal was re-aimed — ≤480 characters of
         // reason, no ledger, no focus. The anchor clauses it was checked
         // against are the one line that tells whether the round was still on
         // the user's path.
@@ -1885,19 +2201,6 @@ export function apply(ctx, config) {
         return
       }
     }
-    if (seen(session, `${goal.id}:${auditedTurn}`)) {
-      trace({ step: 'skip', turn, why: 'already-verified', auditedTurn })
-      return
-    }
-
-    // Take the wheel before the round driver sees `idle`, otherwise it queues
-    // the next round with the stale objective and the verifier races it.
-    try {
-      if (goal.activation === 'armed') ctx.goals.disarm(agent)
-    } catch (error) {
-      warn(`could not disarm before verifying turn ${turn}: ${error?.message ?? error}`)
-    }
-
     const goalId = goal.id
     const expectedRevision = goal.revision
     const round = goalRound?.round ?? 0
@@ -1911,10 +2214,23 @@ export function apply(ctx, config) {
       trace({ step: 'skip', turn, why: 'empty-anchor' })
       return
     }
+    if (seen(session, `${goal.id}:${auditedTurn}`)) {
+      trace({ step: 'skip', turn, why: 'already-verified', auditedTurn })
+      return
+    }
+
+    // Take the wheel before the round driver sees `idle`, otherwise it queues
+    // the next round with the stale objective and the verifier races it.
+    try {
+      if (goal.activation === 'armed') ctx.goals.disarm(agent)
+    } catch (error) {
+      warn(`could not disarm before verifying turn ${turn}: ${error?.message ?? error}`)
+    }
     trace({ step: 'verify-start', turn, auditedTurn, round, goalId, revision: expectedRevision, anchorSource: anchorInfo.source })
 
     const run = async (maintenanceSignal) => {
       let usedRoute = ''
+      let effectiveAnchor = anchor
       try {
         if (maintenanceSignal?.aborted) {
           unsee(session, `${goalId}:${auditedTurn}`)
@@ -1933,11 +2249,11 @@ export function apply(ctx, config) {
         // and the user answered in chat before resuming, fold those answers
         // into the anchor snapshot (producing a new hash) so the contract
         // regenerates cleanly instead of deadlocking on the old blocking sidecar.
-        let effectiveAnchor = anchor
         let effectiveAnchorSignature = anchorInfo.snapshot?.anchorHash ?? anchorHash([{ text: anchor }])
         let clarifications = []
         const parkedQ = findPendingQuestionSeq(settled, goalId)
-        if (parkedQ !== undefined) {
+        const resolvedSeq = Number(anchorInfo.snapshot?.resolvedQuestionSeq ?? 0)
+        if (parkedQ !== undefined && parkedQ.seq > resolvedSeq) {
           clarifications = findHumanMessagesAfter(settled, parkedQ.seq)
           if (clarifications.length > 0) {
             const extra = clarifications.map(item => item.text).join('\n\n')
@@ -1949,17 +2265,20 @@ export function apply(ctx, config) {
                 ...clarifications,
               ]
               const mergedHash = anchorHash(mergedSegments)
-              const refreshed = makeAnchorSnapshot({
-                goalId,
-                capture: {
-                  segments: mergedSegments,
-                  text: mergedText,
-                  source: 'user-message-thread',
-                  contextIncomplete: false,
-                  hash: mergedHash,
-                },
-                objective: goal.objective,
-              })
+              const refreshed = {
+                ...makeAnchorSnapshot({
+                  goalId,
+                  capture: {
+                    segments: mergedSegments,
+                    text: mergedText,
+                    source: 'user-message-thread',
+                    contextIncomplete: false,
+                    hash: mergedHash,
+                  },
+                  objective: goal.objective,
+                }),
+                resolvedQuestionSeq: parkedQ.seq,
+              }
               writeSidecar('goal-iteration-anchors', goalId, refreshed)
               effectiveAnchor = mergedText
               effectiveAnchorSignature = mergedHash
@@ -2019,10 +2338,6 @@ export function apply(ctx, config) {
             warn(`artifact scan failed on round ${round}: ${auditError}`)
           }
         }
-        const artifactText = artifactSection(audit.manifest, {
-          maxChars: cfg.maxArtifactTotalChars,
-          maxArtifacts: cfg.maxArtifacts,
-        })
         // The closing self-report is shown on its own and left out of the
         // evidence, which used to carry it a second time.
         const report = lastAssistantMessage(settled, auditedTurn)
@@ -2077,7 +2392,11 @@ export function apply(ctx, config) {
         )
         const criteriaTrail = roundState.rounds.map(item => item.criteria)
         const priorCriteria = criteriaTrail.length > 0 ? criteriaTrail[criteriaTrail.length - 1] : []
-        let input = buildVerifierInput({
+        const roundEvidence = collectRoundEvidence(settled, auditedTurn, cfg.maxEvidenceChars, report?.event?.seq)
+        const currentTodos = latestTodos(settled)
+        const currentRemoved = removedTodos(settled, auditedTurn)
+        const currentHistory = goalHistory(settled, goalId)
+        const makeInput = (visionCapable, officeRenderCapable) => buildVerifierInput({
           anchor: effectiveAnchor,
           brief,
           contract,
@@ -2085,27 +2404,44 @@ export function apply(ctx, config) {
           selfReport: report?.text ?? '',
           focus: current.focus,
           acceptance,
-          todos: latestTodos(settled),
-          removed: removedTodos(settled, auditedTurn),
-          history: goalHistory(settled, goalId),
+          todos: currentTodos,
+          removed: currentRemoved,
+          history: currentHistory,
           round: round === 0 ? 1 : round,
           // The goal's own ceiling, not the configured default: a goal created
           // with 256 rounds must not be told its budget ran out at round 8.
           maxRounds: roundCap(goal, cfg),
-          evidence: collectRoundEvidence(settled, auditedTurn, cfg.maxEvidenceChars, report?.event?.seq),
-          artifacts: artifactText,
+          evidence: roundEvidence,
+          artifacts: artifactSection(audit.manifest, {
+            maxChars: cfg.maxArtifactTotalChars,
+            maxArtifacts: cfg.maxArtifacts,
+            visionCapable,
+            officeRenderCapable,
+          }),
           checks: audit.checks,
           priorCriteria,
           criteriaTrail,
           workspaceDiff: wsDiff.diffText,
           clarifications,
         })
+        let input = makeInput(false, false)
 
         let text = null
         let failure = null
         let used = null
         let usedVisionCapable = false
+        let usedOfficeRenderCapable = false
         let toolkit
+        const readsByRoute = new Map()
+        const routeReadsOf = (route) => {
+          const rKey = `${route.provider}|${route.model}`
+          let state = readsByRoute.get(rKey)
+          if (state === undefined) {
+            state = { readIds: new Set(), visualReadIds: new Set(), renderFailedIds: new Set() }
+            readsByRoute.set(rKey, state)
+          }
+          return state
+        }
         // An unusable reply is not the same failure as an unreachable route. The
         // model answered — it just wrote something JSON cannot carry, or a
         // verdict that quotes no clause of the anchor — so the cheapest recovery
@@ -2126,9 +2462,6 @@ export function apply(ctx, config) {
         for (let index = 0; index < attempts.length; index += 1) {
           if (maintenanceSignal?.aborted) throw new Error('verification aborted')
           const attempt = attempts[index]
-          const prompt = input + retryNote + readRetryNote
-          retryNote = ''
-          readRetryNote = ''
           const callCfg = budgetRetry
             ? { ...cfg, verifierMaxTokens: Math.max(cfg.verifierMaxTokens, 8192) }
             : cfg
@@ -2136,26 +2469,57 @@ export function apply(ctx, config) {
           // Each route gets its own full window. A fallback that inherits the
           // time the broken route already burned is not a fallback.
           const attemptController = new AbortController()
-          const timeoutMs = attemptTimeoutMs(cfg, prompt.length)
-          const timer = setTimeout(() => attemptController.abort(), timeoutMs)
+          const pendingNotes = retryNote + readRetryNote
+          retryNote = ''
+          readRetryNote = ''
           const fellBack = index > 0
             && (attempts[0].provider !== attempt.provider || attempts[0].model !== attempt.model)
-          trace({ step: 'verify-route', turn, provider: attempt.provider, model: attempt.model, timeoutMs, maxTokens: callCfg.verifierMaxTokens, fallback: fellBack })
+          const signal = linkSignal(attemptController.signal, maintenanceSignal)
+          let timer
           try {
-            const signal = linkSignal(attemptController.signal, maintenanceSignal)
             const visionCapable = await routeSupportsVision(attempt, signal)
-            if (toolkit === undefined && cfg.artifactTools && audit.manifest.length > 0) {
-              toolkit = createArtifactToolkit({
+            const currentOfficeKit = getOfficeKit()
+            const currentAttachments = getAttachments()
+            const officeRenderCapable = visionCapable && typeof currentOfficeKit?.renderImages === 'function'
+            const baseInput = makeInput(visionCapable, officeRenderCapable)
+            const prompt = baseInput + pendingNotes
+            const timeoutMs = attemptTimeoutMs(cfg, prompt.length)
+            timer = setTimeout(() => attemptController.abort(), timeoutMs)
+            trace({
+              step: 'verify-route',
+              turn,
+              provider: attempt.provider,
+              model: attempt.model,
+              timeoutMs,
+              maxTokens: callCfg.verifierMaxTokens,
+              fallback: fellBack,
+              vision: visionCapable,
+              officeRender: officeRenderCapable,
+            })
+            const priorReads = routeReadsOf(attempt)
+            toolkit = cfg.artifactTools && audit.manifest.length > 0
+              ? createArtifactToolkit({
                 manifest: audit.manifest,
                 root: workspace,
                 cfg,
                 round: round === 0 ? 1 : round,
                 trace,
                 visionCapable,
-                attachments,
+                officeRenderCapable,
+                attachments: currentAttachments,
+                officeKit: currentOfficeKit,
+                sessionId: session.id,
+                priorReadIds: priorReads.readIds,
+                priorVisualReadIds: priorReads.visualReadIds,
+                priorRenderFailedIds: priorReads.renderFailedIds,
               })
-            }
+              : undefined
             const reply = await callVerifier(ctx, attempt, callCfg, prompt, signal, toolkit, session.id)
+            if (toolkit !== undefined) {
+              for (const id of toolkit.readIds) priorReads.readIds.add(id)
+              for (const id of toolkit.visualReadIds) priorReads.visualReadIds.add(id)
+              for (const id of toolkit.renderFailedIds) priorReads.renderFailedIds.add(id)
+            }
             if (maintenanceSignal?.aborted) throw new Error('verification aborted')
             if (attemptController.signal.aborted) throw new Error(`verifier timed out after ${timeoutMs}ms`)
             const replyText = reply.text
@@ -2197,27 +2561,7 @@ export function apply(ctx, config) {
                 warn(parked)
                 return
               }
-              input = buildVerifierInput({
-                anchor: effectiveAnchor,
-                brief,
-                contract,
-                carried,
-                selfReport: report?.text ?? '',
-                focus: current.focus,
-                acceptance,
-                todos: latestTodos(settled),
-                removed: removedTodos(settled, auditedTurn),
-                history: goalHistory(settled, goalId),
-                round: round === 0 ? 1 : round,
-                maxRounds: roundCap(goal, cfg),
-                evidence: collectRoundEvidence(settled, auditedTurn, cfg.maxEvidenceChars, report?.event?.seq),
-                artifacts: artifactText,
-                checks: audit.checks,
-                priorCriteria,
-                criteriaTrail,
-                workspaceDiff: wsDiff.diffText,
-                clarifications,
-              })
+              input = makeInput(visionCapable, officeRenderCapable)
               contractRepaired = true
               trace({ step: 'contract-regenerated', turn, round, revision: contract.revision })
               attempts.splice(index + 1, 0, attempt)
@@ -2297,11 +2641,21 @@ export function apply(ctx, config) {
             // Missing files cannot be read, so exclude them from the retry list.
             const unread = toolkit === undefined
               ? []
-              : audit.manifest.filter(item => item.relevant
-                && item.status !== 'missing'
-                && (item.kind === 'text' || item.kind === 'html' || item.kind === 'document'
-                  || (visionCapable && item.kind === 'image'))
-                && !toolkit.readIds.has(item.id))
+              : audit.manifest.filter((item) => {
+                if (!item.relevant || item.status === 'missing') return false
+                const isReadable = item.kind === 'text' || item.kind === 'html' || item.kind === 'document'
+                const isVisualImage = visionCapable && item.kind === 'image' && !toolkit.renderFailedIds.has(item.id)
+                const isRenderableDoc = officeRenderCapable && item.kind === 'binary'
+                  && officeRenderExtension(item.path) !== undefined
+                  && !toolkit.renderFailedIds.has(item.id)
+                const needsPptxVisual = officeRenderCapable
+                  && item.kind === 'document'
+                  && officeRenderExtension(item.path) === 'pptx'
+                  && !toolkit.visualReadIds.has(item.id)
+                  && !toolkit.renderFailedIds.has(item.id)
+                if (needsPptxVisual) return true
+                return (isReadable || isVisualImage || isRenderableDoc) && !toolkit.readIds.has(item.id)
+              })
             // When the verdict already says the goal is met, the Host gate plus
             // one closure owns the proof gap. Re-asking here would spend the
             // same tokens twice before that closure even starts.
@@ -2310,7 +2664,7 @@ export function apply(ctx, config) {
               && normalizeVerdict(parsed).passed === true
             if (unread.length > 0 && readRetried === false && !gateWillClose) {
               readRetried = true
-              readRetryNote = `\n\n【补充要求】你还没有读取本轮相关产物：${unread.map(item => `${item.id}（${item.path}）`).join('、')}。请先逐个调用 read_artifact 读到正文，再给最终判决；只 list_artifacts 不算审查。`
+              readRetryNote = `\n\n【补充要求】你还没有读取或视觉查验本轮相关产物：${unread.map(item => `${item.id}（${item.path}）`).join('、')}。请先逐个调用 read_artifact 读到正文或渲染页面，再给最终判决；只 list_artifacts 不算审查。`
               trace({
                 step: 'verify-retry',
                 turn,
@@ -2325,6 +2679,8 @@ export function apply(ctx, config) {
             text = replyText
             used = attempt
             usedVisionCapable = visionCapable
+            usedOfficeRenderCapable = officeRenderCapable
+            input = baseInput
             if (fellBack) {
               warn(`verifier route ${attempts[0].provider}/${attempts[0].model} failed; fell back to ${attempt.provider}/${attempt.model}`)
             }
@@ -2342,7 +2698,7 @@ export function apply(ctx, config) {
               trace({ step: 'route-broken', turn, provider: attempt.provider, model: attempt.model, reason })
             }
           } finally {
-            clearTimeout(timer)
+            if (timer !== undefined) clearTimeout(timer)
           }
         }
         if (used === null) throw failure ?? new Error('verifier produced no verdict')
@@ -2383,6 +2739,9 @@ export function apply(ctx, config) {
             writes: audit.writes,
             verifierReads: toolkit?.readIds,
             visionCapable: usedVisionCapable,
+            officeRenderCapable: usedOfficeRenderCapable,
+            verifierVisualReads: toolkit?.visualReadIds,
+            renderFailedIds: toolkit?.renderFailedIds,
           })
           : quoted
         // A scan that could not run cannot prove the artifacts are current. Do
@@ -2453,6 +2812,12 @@ export function apply(ctx, config) {
           : undefined)
         let finalVerdict = cited
         let finalRoute = usedRoute
+        let anyArtifactReads = (toolkit?.readIds?.size ?? 0) > 0
+        const persistManifest = () => {
+          if (cfg.artifactCheck && auditError === '' && anyArtifactReads) {
+            saveManifest(session.id, audit.manifest, goalId)
+          }
+        }
         if (cfg.artifactCheck && semanticMet && cited.passed === false && gate !== undefined) {
           const label = gate.review === true || gate.failureClass === 'UNREADABLE_VISUAL'
             ? '目标已达成 · 待人工确认'
@@ -2466,11 +2831,15 @@ export function apply(ctx, config) {
                 round: round === 0 ? 1 : round,
                 trace,
                 visionCapable: usedVisionCapable,
-                attachments,
+                officeRenderCapable: usedOfficeRenderCapable,
+                attachments: getAttachments(),
+                officeKit: getOfficeKit(),
+                sessionId: session.id,
+                priorRenderFailedIds: toolkit?.renderFailedIds,
               })
               : undefined
             const detail = gate.problems.map(item => `- ${item.message}`).join('\n')
-            const closureInput = `${input}\n\n【收口】你上一轮已经判定目标满足（passed=true），但 Host 的产物闸门发现以下证据缺口：\n${detail}\n\n这不是新的工作轮次。只允许做三件事：\n1. 用 read_artifact 读取上面点名的缺失产物；\n2. 核对 artifactRefs 的 id 与当前 hash；\n3. 对同一个目标重新给出最终判决。\n不要提出新工作、不要扩大范围、不要写文件、不要重写验收清单。\n如果补读后目标仍成立，passed=true，left 必须是空数组；如果发现目标其实不成立，passed=false 并在 reason 说明哪条验收不成立。\n输出与上一轮相同的 JSON。`
+            const closureInput = `${input}\n\n【收口】你上一轮已经判定目标满足（passed=true），但 Host 的产物闸门发现以下证据缺口：\n${detail}\n\n这不是新的工作轮次。只允许做三件事：\n1. 用 read_artifact 读取或视觉渲染上面点名的缺失产物；\n2. 核对 artifactRefs 的 id 与当前 hash；\n3. 对同一个目标重新给出最终判决。\n不要提出新工作、不要扩大范围、不要写文件、不要重写验收清单。\n如果补读后目标仍成立，passed=true，left 必须是空数组；如果发现目标其实不成立，passed=false 并在 reason 说明哪条验收不成立。\n输出与上一轮相同的 JSON。`
             const closureController = new AbortController()
             const closureTimeout = attemptTimeoutMs(cfg, closureInput.length)
             const closureTimer = setTimeout(() => closureController.abort(), closureTimeout)
@@ -2498,12 +2867,25 @@ export function apply(ctx, config) {
                 ...(toolkit?.readIds ?? []),
                 ...(closureToolkit?.readIds ?? []),
               ])
+              if (closureReadIds.size > 0) anyArtifactReads = true
+              const closureVisualReadIds = new Set([
+                ...(toolkit?.visualReadIds ?? []),
+                ...(closureToolkit?.visualReadIds ?? []),
+              ])
+              const closureRenderFailedIds = new Set([
+                ...(toolkit?.renderFailedIds ?? []),
+                ...(closureToolkit?.renderFailedIds ?? []),
+              ])
+              for (const id of closureVisualReadIds) closureRenderFailedIds.delete(id)
               let closedGate = cfg.artifactCheck
                 ? gateVerdict(closed, {
                   manifest: audit.manifest,
                   writes: audit.writes,
                   verifierReads: closureReadIds,
                   visionCapable: usedVisionCapable,
+                  officeRenderCapable: usedOfficeRenderCapable,
+                  verifierVisualReads: closureVisualReadIds,
+                  renderFailedIds: closureRenderFailedIds,
                 })
                 : closed
               if (closedGate.passed === true) {
@@ -2590,6 +2972,7 @@ export function apply(ctx, config) {
                 const closedLabel = closedGate.gate?.review === true || closedGate.gate?.failureClass === 'UNREADABLE_VISUAL'
                   ? '目标已达成 · 待人工确认'
                   : '目标已达成 · 证据待补'
+                persistManifest()
                 const parked = parkEvidenceGap(agent, goalId, expectedRevision, closedGate, effectiveAnchor, brief, acceptance, round, auditedTurn, usedRoute, closedLabel, closedGate.gate ?? gate, contract)
                 trace({ step: 'closure-parked', turn, round, outcome: parked })
                 warn(parked)
@@ -2599,6 +2982,7 @@ export function apply(ctx, config) {
               if (maintenanceSignal?.aborted) throw closureError
               const reason = String(closureError?.message ?? closureError).slice(0, 200)
               trace({ step: 'closure-failed', turn, round, reason })
+              persistManifest()
               const parked = parkEvidenceGap(agent, goalId, expectedRevision, cited, effectiveAnchor, brief, acceptance, round, auditedTurn, usedRoute, label, gate, contract)
               warn(`${parked}（收口失败：${reason}）`)
               return
@@ -2606,6 +2990,7 @@ export function apply(ctx, config) {
               clearTimeout(closureTimer)
             }
           } else {
+            persistManifest()
             const parked = parkEvidenceGap(agent, goalId, expectedRevision, cited, effectiveAnchor, brief, acceptance, round, auditedTurn, usedRoute, label, gate, contract)
             trace({
               step: 'gate-parked',
@@ -2633,6 +3018,7 @@ export function apply(ctx, config) {
         // not a second pass gate: a critical regression is already stopped by
         // the criticalUnmet check above; a non-critical one is named but does
         // not by itself turn a contract-valid pass into a fail.
+        persistManifest()
         const regressed = detectRegression(priorCriteria, finalVerdict.criteria)
         if (regressed.length > 0) {
           finalVerdict = {
@@ -2693,7 +3079,7 @@ export function apply(ctx, config) {
             // has no way to learn the audit never actually failed.
             try {
               const objective = composeObjective({
-                anchor,
+                anchor: effectiveAnchor,
                 brief,
                 carried,
                 focus: PARK.error,

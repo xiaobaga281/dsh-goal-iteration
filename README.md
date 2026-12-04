@@ -6,6 +6,12 @@
 
 ## 最近更新
 
+**2.32.0**
+
+- 接入 DSH 原生 `ctx.officeKit` 逐页视觉渲染通道：支持图像输入的验证器可通过 `read_artifact` 对 `.pdf` / `.pptx` / `.ppt` / `.docx` / `.doc` / `.xlsx` / `.xls` 按页/工作表渲染 PNG 图像做多模态排版与图表核验（大页数与单页超大 PDF 自动分批降级，`.pptx` 默认同时返回渲染图与提取文本）。
+- 零依赖补齐 `.pptx` / `.xlsx` OOXML 结构化文本提取（容忍自闭合空标签）；修复写入后成功执行校验脚本（如 `python verify_ppt.py`）误报未回读，以及 shell 输出裸中文文件名漏检问题。
+- 修复路由回退复用旧 `toolkit`、暂停/故障行在 UI 误显为「目标已迭代」、合同/证据停车恢复未清旧提示、澄清重复拼接、`read_artifact` 读回状态未持久化回 manifest 与离线回放脚本参数脱节等边界问题。
+
 **2.31.0**
 
 - 修复非首轮会话 `/goal` 被旧聊天劫持锚点、人工 `/goal edit` 被旧快照覆盖、以及合同歧义/判据异议回复后死锁三类高影响问题。
@@ -146,14 +152,14 @@
 
 **8. 产物状态：通过 = 当前磁盘成立，不是本轮说过**
 
-- 每轮结束从 `tool/call` 与 PTC 内部调用（`tool/ptc-dispatch-start` / `end`）提取写入/编辑/补丁目标（`str_replace_editor` 按 `command` 区分 `view` 读与写），从读工具和读/验证命令提取回读，从 shell 结果记录 `isError` / 可选 `exitCode` / 输出 hash 与输出尾部；再把 `present` / `deliverables/presented` 交付、成功 shell 结果点名的文件以及 DSH 原生 `workspaceChanges` 捕获的真实变更文件纳入清单（并把本轮精简 diff 摘要注入验证器）。显式删除的非锚点临时脚本会移出清单，不再永久锁死通过门；其余按当前磁盘重新 hash 对账：`fresh` / `stale` / `missing` / `unreadable`。工作区根取会话 `header.cwd`。
-- 清单原子写 `~/.dsh/goal-iteration-artifacts/<session>.json`，带 `goalId`，同一会话换目标不会继承旧清单；跨轮保留。验证器输入新增「产物现状」：锚点/账本/焦点相关与本轮写入优先，其余在字符余量内；带 hash 与有界摘录。DOCX 会从 `word/document.xml` 抽取正文，不再当成不可读二进制。
-- **通过门在 Host**：`passed:true` 必须同时满足「锚点每一项有当前证据 + 账本为空 + 关键验收项全 met + TODO 无未完成 + removed 为空 + 本轮写入都有回读/成功验证命令 + relevant 产物全部 fresh 且已有回读/验证结果 + relevant 的文本/HTML/DOCX 产物都已被验证器实际 `read_artifact` 读过 + `artifactRefs` 至少一项指向相关产物、id/hash/status 与当前文件一致」。门在裁决前会再算一次 relevant 产物的 hash，扫描后被改掉的文件同样按 stale 拒绝。验证器可以在判决里说通过，Host 不认就会降成未通过并写明原因。
-- **2.28 / 2.31 双通道收口**：门拒绝时先分三件事——目标是否达成（`outcome`）、证据是否充分（`proof`）、流程是否合规（`process`）。只有 `UNMET` 才允许新开 goal round；`MET + EVIDENCE_GAP` 只做一次同快照 closure：补读缺失产物、核对 `artifactRefs`、对同一目标重判，不写文件、不改验收、不提出新工作（2.31 起 closure 同样强制过 `quoteAnchor` 后置校验、`gateContractVerdict` 合同门禁与 `verifyCitedPaths`）。closure 成功直接完成；失败/超时 park「目标已达成 · 证据待补」，不 `resume`、不占新轮。纯文本验证器遇到图片/二进制缺口直接 park「目标已达成 · 待人工确认」；`WRITE_NOT_TRACKED` 这类流程缺口也 park。
+- 每轮结束从 `tool/call` 与 PTC 内部调用（`tool/ptc-dispatch-start` / `end`）提取写入/编辑/补丁目标（`str_replace_editor` 按 `command` 区分 `view` 读与写），从读工具、读/验证命令以及写入后直接成功执行（exit 0）的脚本本身（如 `python verify_ppt.py`、`node check.mjs`）提取回读，从 shell 结果记录 `isError` / 可选 `exitCode` / 输出 hash 与输出尾部；再把 `present` / `deliverables/presented` 交付、成功 shell 结果点名的文件（支持裸中文文件名）以及 DSH 原生 `workspaceChanges` 捕获的真实变更文件纳入清单（并把本轮精简 diff 摘要注入验证器）。显式删除的非锚点临时脚本会移出清单，不再永久锁死通过门；其余按当前磁盘重新 hash 对账：`fresh` / `stale` / `missing` / `unreadable`。工作区根取会话 `header.cwd`。
+- 清单原子写 `~/.dsh/goal-iteration-artifacts/<session>.json`，带 `goalId`，同一会话换目标不会继承旧清单；跨轮保留。验证器输入新增「产物现状」：锚点/账本/焦点相关与本轮写入优先，其余在字符余量内；带 hash 与有界摘录。DOCX / PPTX / XLSX 通过零依赖有界 ZIP 解析抽取正文、页数尺寸与工作表结构，不再当成不可读二进制。
+- **通过门在 Host**：`passed:true` 必须同时满足「锚点每一项有当前证据 + 账本为空 + 关键验收项全 met + TODO 无未完成 + removed 为空 + 本轮写入都有回读/成功验证命令或脚本运行 + relevant 产物全部 fresh 且已有回读/验证结果 + relevant 的文本/HTML/OOXML 文档（以及具备视觉通道时的图片/PDF/PPTX）都已被验证器实际 `read_artifact` 核验过 + `artifactRefs` 至少一项指向相关产物、id/hash/status 与当前文件一致」。门在裁决前会再算一次 relevant 产物的 hash，扫描后被改掉的文件同样按 stale 拒绝。验证器可以在判决里说通过，Host 不认就会降成未通过并写明原因。
+- **2.28 / 2.31 双通道收口**：门拒绝时先分三件事——目标是否达成（`outcome`）、证据是否充分（`proof`）、流程是否合规（`process`）。只有 `UNMET` 才允许新开 goal round；`MET + EVIDENCE_GAP` 只做一次同快照 closure：补读缺失产物、核对 `artifactRefs`、对同一目标重判，不写文件、不改验收、不提出新工作（2.31 起 closure 同样强制过 `quoteAnchor` 后置校验、`gateContractVerdict` 合同门禁与 `verifyCitedPaths`）。closure 成功直接完成；失败/超时 park「目标已达成 · 证据待补」，不 `resume`、不占新轮。缺乏视觉能力、缺少 `officeKit` 或遇到不支持的二进制/图片格式时直接 park「目标已达成 · 待人工确认」并说明具体缺口原因；`WRITE_NOT_TRACKED` 这类流程缺口也 park。
 - **未结账本不会被收口抹掉**：`semanticMet` 要求 `passed:true` 且没有未结账本项、没有未 met 的关键 criterion；有欠账时走正常账本路径。结构化 `criteria` / `ledger` 绑定到已 met criterion 的账本项由 Host 自动销账；`ledger` 与 `left` 同时出现取并集；全部关键 criterion 已 met 后，指向已 met criterion 的 `nextFocus` 会被丢弃，不再为「再润色一下」开新轮。关键 criterion 未 met 且没给焦点时，用 criterion 原文作为下一轮焦点。
-- 验证器还能用两个只读工具：`list_artifacts`（清单元数据）和 `read_artifact`（按 id 读文本/HTML/DOCX 片段，支持 `offset`/`limit`、`lineStart`/`lineEnd` 行号定位和 `query` 关键词检索，单次 ≤8 KB、整轮 ≤48 KB、最多 12 次；2.31 起若当前验证器模型声明 `image` 输入模态且宿主提供 `attachments` 服务，`read_artifact` 也可直接读取图片并随附 `ImageBlock` 供视觉核验）。只能读清单内、工作区内、非密钥的产物。验证器已经 `passed:true` 时，不再先做一次「未读产物」重问再进 closure；证据缺口直接交给 Host 收口。不支持工具的路由自动降级为预加载文本。
+- 验证器还能用两个只读工具：`list_artifacts`（清单元数据）和 `read_artifact`（按 id 读文本/HTML/DOCX/PPTX/XLSX 片段，支持 `offset`/`limit`、`lineStart`/`lineEnd` 行号定位和 `query` 关键词检索，单次 ≤8 KB、整轮 ≤48 KB、最多 12 次；2.31 起若当前验证器模型声明 `image` 输入模态且宿主提供 `attachments` 服务，`read_artifact` 可直接读取图片并随附 `ImageBlock`，若宿主同时提供 `officeKit` 服务，还可对 `.pdf` / `.pptx` / `.ppt` / `.docx` / `.doc` / `.xlsx` / `.xls` 按页/工作表渲染图像做视觉核验）。只能读清单内、工作区内、非密钥的产物。验证器已经 `passed:true` 时，不再先做一次「未读产物」重问再进 closure；证据缺口直接交给 Host 收口。不支持工具的路由自动降级为预加载文本。
 - 通过时先把带 reason/anchorHits/route 的通过判决写回 objective，再结束目标；展开行读到的通过理由就是这一轮实际审查的理由，不会是上一轮的失败理由。旧目标没有这段时显示空理由，不借用失败段。
-- 最后一轮和倒数第二轮会强制重新核对所有锚点相关文本/HTML/DOCX 产物（重算 hash，并把新鲜摘录放进验证器输入），防止「改 B 弄坏 A」在收口轮漏检。纯文本验证器没有视觉通道时图片仍按 `unreadable` 保守处理，不能默认通过；支持视觉模态的路由需经 `read_artifact` 实际读图后才可放行。`unchecked` 的旧文本产物可以由 closure 的 `read_artifact` 证明；`stale` 仍保守 park。
+- 最后一轮和倒数第二轮会强制重新核对所有锚点相关文本/HTML/OOXML 产物（重算 hash，并把新鲜摘录放进验证器输入），防止「改 B 弄坏 A」在收口轮漏检。纯文本验证器没有视觉通道时图片/PDF 仍按 `unreadable` 保守处理，不能默认通过；支持视觉模态（及 `officeKit`）的路由需经 `read_artifact` 实际读图/渲染后才可放行。`unchecked` 的旧文本产物可以由 closure 的 `read_artifact` 证明；`stale` 仍保守 park。
 
 ## 对话流里的那一行
 
@@ -193,7 +199,7 @@
 
 ## 诊断
 
-`~\.dsh\goal-iteration-diag.jsonl` 每次决策追加一行，每行带 `session`：`skip`（含原因）、`verify-start`、`verify-route`（含 fallback 标记、超时与 `maxTokens`）、`verify-retry`（含 `why`：回复不可读 / 没点名任何锚点条款 / 未读产物，含 `finish` / `provider` / `model` / `budgetRaised`）、`verify-aborted`（宿主取消 maintenance 时安静退出）、`route-broken`、`verdict`（含 `anchorHits`）、`cited-path-missing`（通过判决点名的文件不存在）、`artifact-scan`（本轮写入数、清单数、stale/missing/unreadable 数）、`artifact-tool-call` / `artifact-tool-denied` / `artifact-tool-cap`（验证器读了什么、被拒原因、预算耗尽）、`artifact-gate`（Host 把 passed 降级的原因）、`anchor-user-edited`（人工 `/goal edit` 同步更新锚点快照）、`anchor-clarified`（合同歧义/判据异议暂停后并入用户澄清）、`verify-failed`、`parked`、`budget-synced`（目标上限向配置跟进，`operation` 标明是建目标、点播放还是审计时）、`resume-normalized`（点播放时把停机标记归一化成真实焦点）、`acceptance-normalized`（【验收】被合同补齐 / 丢掉了合同外的 id）、`regression`（上轮 met 本轮不再成立的条目）、`focus-withheld`（合同门禁撤回了验证器的焦点，记 `rebound` / `ledgerFallback` / `stopped` 三种去向）、`criterion-dispute-parked` / `dispute-retry`（判据异议停车与重问）、`round-state-write-failed`。文件超过 `diagMaxBytes` 时丢掉旧的一半再写，不会无限长。测试里用 `DSH_GOAL_ITERATION_DIAG=0` 关闭。
+`~\.dsh\goal-iteration-diag.jsonl` 每次决策追加一行，每行带 `session`：`skip`（含原因）、`verify-start`、`verify-route`（含 fallback 标记、超时、`maxTokens`、`vision` 与 `officeRender`）、`verify-retry`（含 `why`：回复不可读 / 没点名任何锚点条款 / 未读产物，含 `finish` / `provider` / `model` / `budgetRaised`）、`verify-aborted`（宿主取消 maintenance 时安静退出）、`route-broken`、`verdict`（含 `anchorHits`）、`cited-path-missing`（通过判决点名的文件不存在）、`artifact-scan`（本轮写入数、清单数、stale/missing/unreadable 数）、`artifact-tool-call` / `artifact-tool-denied` / `artifact-tool-cap`（验证器读了什么、被拒原因、预算耗尽）、`gate-parked` / `closure` / `closure-parked` / `closure-reject` / `closure-failed`（Host 门禁与收口结果）、`anchor-user-edited`（人工 `/goal edit` 同步更新锚点快照）、`anchor-clarified`（合同歧义/判据异议暂停后并入用户澄清）、`verify-failed`、`parked`、`budget-synced`（目标上限向配置跟进，`operation` 标明是建目标、点播放还是审计时）、`resume-normalized`（点播放时把停机标记归一化成真实焦点）、`acceptance-normalized`（【验收】被合同补齐 / 丢掉了合同外的 id）、`regression`（上轮 met 本轮不再成立的条目）、`focus-withheld`（合同门禁撤回了验证器的焦点，记 `rebound` / `ledgerFallback` / `stopped` 三种去向）、`criterion-dispute-parked` / `dispute-retry`（判据异议停车与重问）、`round-state-write-failed`。文件超过 `diagMaxBytes` 时丢掉旧的一半再写，不会无限长。测试里用 `DSH_GOAL_ITERATION_DIAG=0` 关闭。
 
 ## 测试
 
@@ -202,7 +208,7 @@ npm test      # node --test tests/{logic,artifacts,host,verdict,projection,clien
 npm run replay  # node tools/replay.mjs tests/fixtures/stream-park-resume.jsonl，按真实日志逐事件打印每行说什么
 ```
 
-226 条：`logic` 纯函数（含 2.31 新增：非首轮 `/goal` 不劫持旧聊天、多轮回指续写与 `findHumanMessagesAfter`、证据尾优先截断与 PTC 采集、`citedPaths` 排除中文引号/方括号、`nextFocus.criterionIds` 多条款合并、`contractAcceptance` 实时状态标记、大条款产物改动且账本缩减时的停滞豁免，以及原有全套六段式/锚点/合同/门禁/回归/停滞测试）、`artifacts` 产物审计（含 2.31 新增：`str_replace_editor(view)` 归读、显式删除临时脚本解绑 `relevant`、`workspaceChangedFiles` 静默脚本追踪、`readArtifactSlice` 行号与关键词定位、`visionCapable` 视觉读取通过门，以及原有全套写入/回读/stale/missing/DOCX/sidecar 测试）、`host` 装配与守卫、`verdict` 判决全分支（含 2.31 新增：合同阻塞歧义澄清解死锁、人工 `/goal edit` 锚点同步、closure 合同与引文防穿透、`runMaintenance` 中止信号联动、主验证器 `max-tokens` 8192 扩容重试、未通过理由缺失路径不误报、多模态视觉验证器与 `workspaceChanges` diff 端到端链路，以及原有全套回退/收口/合同/回归/停滞测试）、`projection` 投影（含 480 字判决上限与显式 200 上限验证）、`client` 浏览器半契约（含两轮 `create_goal` 完成行 `共 2 轮` 副标题验证）。
+236 条：`logic` 纯函数（含 2.31 新增：非首轮 `/goal` 不劫持旧聊天、多轮回指续写与 `findHumanMessagesAfter`、证据尾优先截断与 PTC 采集、`citedPaths` 排除中文引号/方括号、`nextFocus.criterionIds` 多条款合并、`contractAcceptance` 实时状态标记、大条款产物改动且账本缩减时的停滞豁免，以及原有全套六段式/锚点/合同/门禁/回归/停滞测试）、`artifacts` 产物审计（含 2.31 新增：`str_replace_editor(view)` 归读、写入后执行校验脚本回读与非零退出拒绝、裸中文文件名识别、`.pptx`/`.xlsx` OOXML 解析与自闭合 XML 标签容错、显式删除临时脚本解绑 `relevant`、`workspaceChangedFiles` 静默脚本追踪、`readArtifactSlice` 行号与关键词定位、`visionCapable` / `officeRenderCapable` 视觉读取通过门，以及原有全套写入/回读/stale/missing/DOCX/sidecar 测试）、`host` 装配与守卫、`verdict` 判决全分支（含 2.31 新增：合同阻塞歧义澄清解死锁、人工 `/goal edit` 锚点同步、closure 合同与引文防穿透、`runMaintenance` 中止信号联动、主验证器 `max-tokens` 8192 扩容重试、未通过理由缺失路径不误报、多模态图片与 `officeKit` PDF/PPTX 视觉渲染端到端链路、大文档与单页超大 PDF 自动降级、不支持图片格式防空转收口、路由回退重建 `toolkit`，以及原有全套回退/收口/合同/回归/停滞测试）、`projection` 投影（含 480 字判决上限、显式 200 上限及合同/证据停车归一化验证）、`client` 浏览器半契约（含两轮 `create_goal` 完成行 `共 2 轮` 副标题、暂停/故障行 `目标已暂停` 与 `create_goal` 首轮暂停展示验证）。
 
 ## 兼容
 

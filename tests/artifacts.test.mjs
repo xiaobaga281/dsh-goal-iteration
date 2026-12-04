@@ -13,11 +13,14 @@ import {
   collectObserved,
   collectReadbacks,
   collectWrites,
+  executedScriptsInCommand,
   gateVerdict,
   isIgnoredPath,
   isSecretPath,
+  isSpreadsheetOffice,
   isVerificationCommand,
   loadManifest,
+  officeRenderExtension,
   readArtifactSlice,
   readArtifactText,
   readText,
@@ -871,5 +874,221 @@ test('visionCapable verifier allows an image artifact once visually read, and re
       { manifest, writes: [], verifierReads: new Set(['a1']), visionCapable: true },
     )
     assert.equal(verified.passed, true)
+  } finally { done() }
+})
+
+/** Build a minimal stored (method 0) ZIP archive from `[name, utf8Content]` pairs. */
+function makeZip(file, entries) {
+  const locals = []
+  const centrals = []
+  let offset = 0
+  for (const [entryName, content] of entries) {
+    const name = Buffer.from(entryName, 'utf8')
+    const data = Buffer.from(content, 'utf8')
+    const local = Buffer.alloc(30)
+    local.writeUInt32LE(0x04034b50, 0)
+    local.writeUInt16LE(20, 4)
+    local.writeUInt16LE(0, 8)
+    local.writeUInt32LE(data.length, 18)
+    local.writeUInt32LE(data.length, 22)
+    local.writeUInt16LE(name.length, 26)
+    locals.push(local, name, data)
+
+    const central = Buffer.alloc(46)
+    central.writeUInt32LE(0x02014b50, 0)
+    central.writeUInt16LE(20, 4)
+    central.writeUInt16LE(20, 6)
+    central.writeUInt16LE(0, 10)
+    central.writeUInt32LE(data.length, 20)
+    central.writeUInt32LE(data.length, 24)
+    central.writeUInt16LE(name.length, 28)
+    central.writeUInt32LE(offset, 42)
+    centrals.push(central, name)
+    offset += local.length + name.length + data.length
+  }
+  const cdSize = centrals.reduce((sum, b) => sum + b.length, 0)
+  const eocd = Buffer.alloc(22)
+  eocd.writeUInt32LE(0x06054b50, 0)
+  eocd.writeUInt16LE(entries.length, 8)
+  eocd.writeUInt16LE(entries.length, 10)
+  eocd.writeUInt32LE(cdSize, 12)
+  eocd.writeUInt32LE(offset, 16)
+  writeFileSync(file, Buffer.concat([...locals, ...centrals, eocd]))
+}
+
+test('PPTX and XLSX OOXML archives are classified as document and extracted without external tools', () => {
+  const { root, done } = workspace()
+  try {
+    const pptx = join(root, '榴见-猫山王产品手册.pptx')
+    // Deliberately order slide2 before slide1 in presentation.xml to verify slide order follows presentation.xml.
+    makeZip(pptx, [
+      ['ppt/presentation.xml', '<p:presentation><p:sldIdLst><p:sldId id="256" r:id="rId2"/><p:sldId id="257" r:id="rId1"/></p:sldIdLst><p:sldSz cx="12192000" cy="6858000"/></p:presentation>'],
+      ['ppt/_rels/presentation.xml.rels', '<Relationships><Relationship Id="rId1" Target="slides/slide1.xml"/><Relationship Id="rId2" Target="slides/slide2.xml"/></Relationships>'],
+      ['ppt/slides/slide1.xml', '<p:sld><a:p><a:r><a:t>第二页正文：核心参数 &amp; 价格</a:t></a:r></a:p></p:sld>'],
+      ['ppt/slides/slide2.xml', '<p:sld><a:p><a:r><a:t>封面：榴见猫山王</a:t></a:r></a:p></p:sld>'],
+      ['ppt/slides/_rels/slide2.xml.rels', '<Relationships><Relationship Id="rId9" Target="../notesSlides/notesSlide1.xml"/></Relationships>'],
+      ['ppt/notesSlides/notesSlide1.xml', '<p:notes><a:p><a:r><a:t>演讲备注：重点介绍产地</a:t></a:r></a:p></p:notes>'],
+    ])
+    const pptText = readArtifactText(pptx, 4000)
+    assert.ok(pptText !== undefined)
+    assert.equal(pptText.pageCount, 2)
+    assert.match(pptText.text, /共 2 页（13\.333 x 7\.500 in，16:9）/)
+    assert.ok(pptText.text.indexOf('封面：榴见猫山王') < pptText.text.indexOf('第二页正文：核心参数 & 价格'))
+    assert.match(pptText.text, /\[备注\] 演讲备注：重点介绍产地/)
+    assert.equal(officeRenderExtension(pptx), 'pptx')
+    assert.equal(isSpreadsheetOffice(pptx), false)
+
+    const xlsx = join(root, '销量报表.xlsx')
+    makeZip(xlsx, [
+      ['xl/workbook.xml', '<workbook><sheets><sheet name="季度汇总" sheetId="1" r:id="rId1"/></sheets></workbook>'],
+      ['xl/_rels/workbook.xml.rels', '<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>'],
+      ['xl/sharedStrings.xml', '<sst><si><t>品名</t></si><si><t>猫山王</t></si></sst>'],
+      ['xl/worksheets/sheet1.xml', '<worksheet><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="inlineStr"><is><t>销量</t></is></c></row><row r="2"><c r="A2" t="s"><v>1</v></c><c r="B2"><v>880</v></c></row></sheetData></worksheet>'],
+    ])
+    const xlsxText = readArtifactText(xlsx, 4000)
+    assert.ok(xlsxText !== undefined)
+    assert.match(xlsxText.text, /共 1 个工作表：季度汇总/)
+    assert.match(xlsxText.text, /A1:品名 \| B1:销量/)
+    assert.match(xlsxText.text, /A2:猫山王 \| B2:880/)
+    assert.equal(officeRenderExtension(xlsx), 'xlsx')
+    assert.equal(isSpreadsheetOffice(xlsx), true)
+
+    // Corrupt OOXML returns undefined cleanly instead of crashing.
+    const corrupt = join(root, 'broken.pptx')
+    writeFileSync(corrupt, 'not-a-zip')
+    assert.equal(readArtifactText(corrupt, 1000), undefined)
+  } finally { done() }
+})
+
+test('executing a newly written verification script counts as read-back for that script alone, and CJK shell outputs are observed', () => {
+  const { root, done } = workspace()
+  try {
+    const script = join(root, 'verify_ppt.py')
+    const data = join(root, 'notes.txt')
+    const pptx = join(root, '榴见-猫山王产品手册.pptx')
+    writeFileSync(script, 'print("slides: 8")\n')
+    writeFileSync(data, 'raw notes\n')
+    writeFileSync(pptx, 'stub')
+
+    assert.deepEqual(executedScriptsInCommand('python verify_ppt.py notes.txt'), ['verify_ppt.py'])
+    assert.deepEqual(executedScriptsInCommand('python3 -u "scripts/check.py" --strict'), ['scripts/check.py'])
+    assert.deepEqual(executedScriptsInCommand('python -c "print(\'verify_ppt.py\')"'), [])
+    assert.deepEqual(executedScriptsInCommand('node -e "console.log(\'a.js\')"'), [])
+    assert.deepEqual(executedScriptsInCommand('pwsh -NoProfile -File ./verify.ps1'), ['./verify.ps1'])
+
+    const events = eventsOf(
+      [
+        { name: 'write', args: { path: 'verify_ppt.py' }, id: 'w1' },
+        { name: 'write', args: { path: 'notes.txt' }, id: 'w2' },
+        { name: 'bash', args: { command: 'python verify_ppt.py notes.txt' }, id: 'b1' },
+      ],
+      [
+        { id: 'b1', text: 'Saved：榴见-猫山王产品手册.pptx\nslides: 8', exitCode: 0 },
+      ],
+    )
+    const scan = scanArtifacts({ events, turn: 3, root, previous: [], round: 1 })
+    const scriptItem = scan.manifest.find(item => item.path === script)
+    const dataItem = scan.manifest.find(item => item.path === data)
+    const pptItem = scan.manifest.find(item => item.path === pptx)
+    assert.equal(scriptItem?.readback, true, 'running verify_ppt.py with exit 0 certifies verify_ppt.py itself')
+    assert.equal(dataItem?.readback, false, 'arguments passed to python script must not be falsely certified as read-back')
+    assert.ok(pptItem !== undefined, 'bare CJK filename printed in shell stdout is observed')
+
+    // A non-zero exit code (even with isError: false) must NOT count as read-back.
+    const failedEvents = eventsOf(
+      [
+        { name: 'write', args: { path: 'verify_ppt.py' }, id: 'w1' },
+        { name: 'bash', args: { command: 'python verify_ppt.py' }, id: 'b1' },
+      ],
+      [
+        { id: 'b1', text: 'AssertionError', isError: false, exitCode: 1 },
+      ],
+    )
+    const failedScan = scanArtifacts({ events: failedEvents, turn: 3, root, previous: [], round: 1 })
+    assert.equal(failedScan.manifest.find(item => item.path === script)?.readback, false)
+  } finally { done() }
+})
+
+test('gateVerdict handles PDF and PPTX officeRenderCapable diagnostics and visual-read gating', () => {
+  const { root, done } = workspace()
+  try {
+    const pdf = join(root, '手册.pdf')
+    writeFileSync(pdf, '%PDF-1.7\n')
+    const pdfHash = snapshotFile(pdf).hash
+    const pdfManifest = [{ id: 'a1', path: pdf, kind: 'binary', status: 'unreadable', hash: pdfHash, readback: false, relevant: true }]
+
+    const noVision = gateVerdict(
+      { passed: true, reason: 'ok', artifactRefs: [{ id: 'a1', hash: pdfHash }] },
+      { manifest: pdfManifest, writes: [], verifierReads: new Set(), visionCapable: false, officeRenderCapable: false },
+    )
+    assert.equal(noVision.passed, false)
+    assert.equal(noVision.gate.failureClass, 'UNREADABLE_VISUAL')
+    assert.match(noVision.reason, /当前验证器模型不支持图像输入/)
+
+    const noKit = gateVerdict(
+      { passed: true, reason: 'ok', artifactRefs: [{ id: 'a1', hash: pdfHash }] },
+      { manifest: pdfManifest, writes: [], verifierReads: new Set(), visionCapable: true, officeRenderCapable: false },
+    )
+    assert.equal(noKit.passed, false)
+    assert.equal(noKit.gate.failureClass, 'UNREADABLE_VISUAL')
+    assert.match(noKit.reason, /未提供 Office\/PDF 渲染服务/)
+
+    const unreadPdf = gateVerdict(
+      { passed: true, reason: 'ok', artifactRefs: [{ id: 'a1', hash: pdfHash }] },
+      { manifest: pdfManifest, writes: [], verifierReads: new Set(), visionCapable: true, officeRenderCapable: true },
+    )
+    assert.equal(unreadPdf.passed, false)
+    assert.equal(unreadPdf.gate.repairable, true)
+    assert.deepEqual(unreadPdf.gate.problems.map(p => p.code), ['VERIFIER_NOT_READ'])
+
+    const readPdf = gateVerdict(
+      { passed: true, reason: 'ok', artifactRefs: [{ id: 'a1', hash: pdfHash }] },
+      { manifest: pdfManifest, writes: [], verifierReads: new Set(['a1']), visionCapable: true, officeRenderCapable: true },
+    )
+    assert.equal(readPdf.passed, true)
+
+    // PPTX with officeRenderCapable requires visual render unless rendering failed on the host.
+    const pptx = join(root, '手册.pptx')
+    makeZip(pptx, [['ppt/slides/slide1.xml', '<p:sld><a:p><a:r><a:t>Hello</a:t></a:r></a:p></p:sld>']])
+    const pptHash = snapshotFile(pptx).hash
+    const pptManifest = [{ id: 'a2', path: pptx, kind: 'document', status: 'fresh', hash: pptHash, readback: true, relevant: true }]
+    const textOnlyPpt = gateVerdict(
+      { passed: true, reason: 'ok', artifactRefs: [{ id: 'a2', hash: pptHash }] },
+      { manifest: pptManifest, writes: [], verifierReads: new Set(['a2']), visionCapable: true, officeRenderCapable: true, verifierVisualReads: new Set() },
+    )
+    assert.equal(textOnlyPpt.passed, false)
+    assert.equal(textOnlyPpt.gate.repairable, true)
+    assert.match(textOnlyPpt.reason, /尚未由视觉验证器渲染查看幻灯片排版/)
+
+    const renderedPpt = gateVerdict(
+      { passed: true, reason: 'ok', artifactRefs: [{ id: 'a2', hash: pptHash }] },
+      { manifest: pptManifest, writes: [], verifierReads: new Set(['a2']), visionCapable: true, officeRenderCapable: true, verifierVisualReads: new Set(['a2']) },
+    )
+    assert.equal(renderedPpt.passed, true)
+  } finally { done() }
+})
+
+test('OOXML parsers tolerate self-closing empty tags like <a:p/>, <a:t/>, <row/> and <t/> without tag bleed', () => {
+  const { root, done } = workspace()
+  try {
+    const pptx = join(root, 'selfclose.pptx')
+    makeZip(pptx, [
+      ['ppt/slides/slide1.xml', '<p:sld><a:p/><a:p><a:r><a:t/><a:t>干净文本</a:t></a:r></a:p></p:sld>'],
+    ])
+    const pt = readArtifactText(pptx, 1000)
+    assert.ok(pt !== undefined)
+    assert.ok(pt.text.includes('干净文本'))
+    assert.ok(!pt.text.includes('<a:t>'), 'self-closing <a:t/> must not bleed XML tags into extracted text')
+
+    const xlsx = join(root, 'selfclose.xlsx')
+    makeZip(xlsx, [
+      ['xl/sharedStrings.xml', '<sst><si/><si><t/><t>真实单元格</t></si></sst>'],
+      ['xl/worksheets/sheet1.xml', '<worksheet><sheetData><row r="1"/><row r="2"><c r="A2" t="s"><v>0</v></c><c r="B2" t="inlineStr"><is><t/><t>内联值</t></is></c></row></sheetData></worksheet>'],
+    ])
+    const xt = readArtifactText(xlsx, 1000)
+    assert.ok(xt !== undefined)
+    assert.ok(xt.text.includes('A2:真实单元格'))
+    assert.ok(xt.text.includes('B2:内联值'))
+    assert.ok(!xt.text.includes('<t>'), 'self-closing <t/> must not bleed XML tags into extracted cells')
   } finally { done() }
 })

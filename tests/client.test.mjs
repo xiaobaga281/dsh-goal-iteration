@@ -959,3 +959,40 @@ test('a sanitised transcript reads back exactly as the screen did', async () => 
   assert.equal(at(91), 'r1:已迭代 r2:· r3:已迭代')
   assert.equal(at(130), 'r1:已迭代 r2:· r3:已迭代 r4:已暂停')
 })
+
+test('a newest round that parked via objective edit renders 目标已暂停 (and error subtitle when broken)', () => {
+  const { captured, render, t } = boot()
+  const view = rowComponent(captured)
+  const stoppedRow = render(view, {
+    t,
+    node: { data: { turn: 2 } },
+    useProjection: faces(
+      { goal: { id: 'goal-1', phase: 'paused', objective: 'parked' }, roundsStarted: 2 },
+      { goalId: 'goal-1', roundsStarted: 2, rounds: [record(2, { landed: true, verdict: { kind: 'stopped', reason: '目标已达成 · 待人工确认', route: 'p/m' } })] },
+    ),
+  })
+  assert.match(wordsOf(stoppedRow), /^目标已暂停/)
+  assert.equal(rowElement(stoppedRow).props['data-paused'], '')
+
+  const brokenRow = render(view, {
+    t,
+    node: { data: { turn: 2 } },
+    useProjection: faces(
+      { goal: { id: 'goal-1', phase: 'paused', objective: 'broken' }, roundsStarted: 2 },
+      { goalId: 'goal-1', roundsStarted: 2, rounds: [record(2, { landed: true, verdict: { kind: 'broken', reason: 'timeout', route: 'p/m' } })] },
+    ),
+  })
+  assert.match(wordsOf(brokenRow), /^目标已暂停/)
+  assert.match(textOf(brokenRow), /目标发生错误/)
+
+  // A create_goal that parks on turn 1 (round 0) still shows its paused row so the user can expand why.
+  const initialPaused = render(view, {
+    t,
+    node: { data: { turn: 1 } },
+    useProjection: faces(
+      { goal: { id: 'goal-1', phase: 'paused', objective: 'parked' }, roundsStarted: 0 },
+      { goalId: 'goal-1', roundsStarted: 0, rounds: [record(0, { turn: 1, landed: true, verdict: { kind: 'stopped', reason: '目标合同待确认', route: '' } })] },
+    ),
+  })
+  assert.match(wordsOf(initialPaused), /^目标已暂停/)
+})

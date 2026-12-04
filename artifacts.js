@@ -34,11 +34,16 @@ const DEFAULT_PRESENT_TOOLS = ['present', 'present_files', 'show_artifact', 'del
 const IMAGE_EXT = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.tif', '.tiff', '.avif'])
 const HTML_EXT = new Set(['.html', '.htm'])
 const DOCX_EXT = new Set(['.docx'])
+const PPTX_EXT = new Set(['.pptx'])
+const XLSX_EXT = new Set(['.xlsx'])
+const DOCUMENT_EXT = new Set([...DOCX_EXT, ...PPTX_EXT, ...XLSX_EXT])
+const OFFICE_RENDER_EXT = new Set(['.pdf', '.docx', '.doc', '.odt', '.pptx', '.ppt', '.odp', '.xlsx', '.xls', '.ods'])
+const OFFICE_SPREADSHEET_EXT = new Set(['.xlsx', '.xls', '.ods'])
 const BINARY_EXT = new Set([
   ...IMAGE_EXT,
   '.pdf', '.zip', '.gz', '.tar', '.7z', '.rar', '.exe', '.dll', '.so', '.dylib', '.bin',
   '.woff', '.woff2', '.ttf', '.otf', '.mp3', '.mp4', '.mov', '.avi', '.webm', '.wav', '.flac',
-  '.xlsx', '.xls', '.doc', '.pptx', '.ppt', '.sqlite', '.db', '.class', '.jar', '.node',
+  '.xls', '.doc', '.ppt', '.ods', '.odt', '.odp', '.sqlite', '.db', '.class', '.jar', '.node',
 ])
 const SECRET_NAME = /(^\.env(\.|$)|(^|\.)env$|(^|[._-])(secret|credential|tokens?|passw(?:or)?d|api[._-]?key)([._-]|$)|id_rsa|id_ed25519|\.pem$|\.key$|\.p12$|\.pfx$|\.keystore$|\.npmrc$|\.git-credentials$)/i
 const IGNORED_SEGMENT = new Set(['node_modules', '.git', '.svn', '.hg', 'dist', 'build', 'coverage', '.next', '.nuxt', '.cache', '__pycache__'])
@@ -197,12 +202,23 @@ export function isVerificationCommand(command) {
   return runners.some(pattern => pattern.test(text))
 }
 
+/** Return the DSH `officeKit` extension name (without dot) when a file can be rendered to PNG pages. */
+export function officeRenderExtension(path) {
+  const ext = extensionOf(path)
+  return OFFICE_RENDER_EXT.has(ext) ? ext.slice(1) : undefined
+}
+
+/** Whether a renderable Office file belongs to the spreadsheet family (`sheet`/`range` instead of `pages`). */
+export function isSpreadsheetOffice(path) {
+  return OFFICE_SPREADSHEET_EXT.has(extensionOf(path))
+}
+
 /** Artifact category used by the manifest and the UI-free diagnostics. */
 function classifyArtifact(path) {
   const ext = extensionOf(path)
   if (IMAGE_EXT.has(ext)) return 'image'
   if (HTML_EXT.has(ext)) return 'html'
-  if (DOCX_EXT.has(ext)) return 'document'
+  if (DOCUMENT_EXT.has(ext)) return 'document'
   if (BINARY_EXT.has(ext)) return 'binary'
   return 'text'
 }
@@ -355,7 +371,7 @@ export function collectWrites(events, turn, root, opts = {}) {
  * Paths intentionally deleted or moved away by an explicit tool call in this
  * turn (`apply_patch` Delete/Move, or shell `rm`/`mv`/`Remove-Item`).
  */
-export function collectDeletes(events, turn, root, opts = {}) {
+function collectDeletes(events, turn, root, opts = {}) {
   const shellTools = new Set((opts.shellTools ?? DEFAULT_SHELL_TOOLS).map(item => item.toLowerCase()))
   const calls = turnCalls(events, turn)
   if (calls.length === 0) return new Set()
@@ -363,7 +379,7 @@ export function collectDeletes(events, turn, root, opts = {}) {
   const deleted = new Set()
   for (const call of calls) {
     const message = results.get(call.callId)
-    if (message !== undefined && message.isError === true) continue
+    if (isFailedToolResult(message)) continue
     if (call.name === 'apply_patch') {
       const value = parseArgs(call.arguments)
       const patch = [value.patch, value.input, value.diff, value.content]
@@ -439,14 +455,15 @@ function pathsInCommand(command) {
   // unquoted patterns below stop at the first space.
   for (const match of raw.matchAll(/["']([^"']+)["']/g)) out.push(match[1])
   const patterns = [
-    /(?<!\w)[A-Za-z]:[\\/][^\s"'`<>|，。；、）】()（）]+/g,
-    /(?<![\w:/])\/(?:[^\s"'`<>|，。；、）】()（）]+\/)*[^\s"'`<>|，。；、）】()（）]+/g,
-    /(?<![\w:/])\.{0,2}[A-Za-z0-9_.-]+[\\/][^\s"'`<>|，。；、）】()（）]+/g,
-    /(?<![\w:/])\.{1,2}[\\/][^\s"'`<>|，。；、）】()（）]+/g,
+    /(?<!\w)[A-Za-z]:[\\/][^\s"'`<>|，。；、）】()（）\[\]{}「」『』“”‘’：？！]+/g,
+    /(?<![\w:/])\/(?:[^\s"'`<>|，。；、）】()（）\[\]{}「」『』“”‘’：？！]+\/)*[^\s"'`<>|，。；、）】()（）\[\]{}「」『』“”‘’：？！]+/g,
+    /(?<![\p{L}\p{N}:/])\.{0,2}[\p{L}\p{N}_.-]+[\\/][^\s"'`<>|，。；、）】()（）\[\]{}「」『』“”‘’：？！]+/gu,
+    /(?<![\w:/])\.{1,2}[\\/][^\s"'`<>|，。；、）】()（）\[\]{}「」『』“”‘’：？！]+/g,
     // A bare relative filename has no separator, so the patterns above miss
-    // `Set-Content -Path b1.txt`. Only extensions we can recognize as files
-    // are taken; a flag or a value like `budget-one` never matches.
-    /(?<![\w:/.-])[A-Za-z0-9_.-]+\.(?:txt|md|markdown|json|jsonl|csv|tsv|html?|css|js|mjs|cjs|ts|tsx|jsx|py|ps1|sh|ya?ml|toml|ini|log|xml|sql|docx|xlsx|pptx|pdf|png|jpe?g|webp|gif|svg)(?=$|[\s"'`;,)\]])/gi,
+    // `Set-Content -Path b1.txt` or `Saved: 榴见-产品手册.pptx`. Only extensions
+    // we can recognize as files are taken; a flag or a value like `budget-one`
+    // never matches. Unicode letters allow Chinese/CJK filenames.
+    /(?<![\p{L}\p{N}:/.-])[\p{L}\p{N}_.-]+\.(?:txt|md|markdown|json|jsonl|csv|tsv|html?|css|js|mjs|cjs|ts|tsx|jsx|py|ps1|sh|ya?ml|toml|ini|log|xml|sql|docx|xlsx|pptx|doc|xls|ppt|odt|ods|odp|pdf|png|jpe?g|webp|gif|svg)(?=$|[\s"'`;,)\]。，；：、）】」』”’])/giu,
   ]
   for (const pattern of patterns) {
     for (const match of raw.matchAll(pattern)) out.push(match[0].replace(/[.,;:]+$/, ''))
@@ -454,10 +471,222 @@ function pathsInCommand(command) {
   return [...new Set(out)]
 }
 
+function isFailedToolResult(message) {
+  if (message === undefined || message === null) return false
+  if (message.isError === true) return true
+  return typeof message.exitCode === 'number' && message.exitCode !== 0
+}
+
+function isSucceededShellResult(message) {
+  if (message === undefined || message === null) return false
+  return !isFailedToolResult(message)
+}
+
+/** Split a shell command on `&&`, `||`, `;`, or newlines while respecting quotes. */
+function splitShellSegments(command) {
+  const text = String(command ?? '')
+  const segments = []
+  let cur = ''
+  let quote = ''
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i]
+    if (quote !== '') {
+      cur += ch
+      if (ch === quote && text[i - 1] !== '\\') quote = ''
+      continue
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch
+      cur += ch
+      continue
+    }
+    if (ch === '\n' || ch === ';') {
+      if (cur.trim() !== '') segments.push(cur.trim())
+      cur = ''
+      continue
+    }
+    if ((ch === '&' && text[i + 1] === '&') || (ch === '|' && text[i + 1] === '|')) {
+      if (cur.trim() !== '') segments.push(cur.trim())
+      cur = ''
+      i += 1
+      continue
+    }
+    cur += ch
+  }
+  if (cur.trim() !== '') segments.push(cur.trim())
+  return segments
+}
+
+/** Tokenize one shell segment into unquoted words. */
+function tokenizeShellSegment(segment) {
+  const tokens = []
+  let cur = ''
+  let quote = ''
+  let hasToken = false
+  for (let i = 0; i < segment.length; i += 1) {
+    const ch = segment[i]
+    if (quote !== '') {
+      if (ch === quote) quote = ''
+      else cur += ch
+      continue
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch
+      hasToken = true
+      continue
+    }
+    if (/\s/.test(ch)) {
+      if (hasToken) {
+        tokens.push(cur)
+        cur = ''
+        hasToken = false
+      }
+      continue
+    }
+    cur += ch
+    hasToken = true
+  }
+  if (hasToken) tokens.push(cur)
+  return tokens
+}
+
 /**
- * Read-backs of one turn: explicit read-tool calls, and shell commands that
- * actually read or verify a path. A write is not its own read-back, and a
- * command that merely prints a filename does not prove the file was read.
+ * Extract script files directly executed by a shell command (e.g.
+ * `python verify_ppt.py`, `node check.mjs`, `pwsh -File verify.ps1`).
+ * Only returns the executed script itself — never data/output arguments — so
+ * running a newly written helper script counts as verifying that script without
+ * falsely certifying files merely passed on its command line.
+ */
+export function executedScriptsInCommand(command, root = undefined) {
+  const out = []
+  let cwd = root
+  for (const segment of splitShellSegments(command)) {
+    const tokens = tokenizeShellSegment(segment)
+    if (tokens.length === 0) continue
+    let idx = 0
+    while (idx < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[idx])) idx += 1
+    if (idx < tokens.length && tokens[idx].toLowerCase() === 'env') {
+      idx += 1
+      while (idx < tokens.length && (/^-/.test(tokens[idx]) || /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[idx]))) idx += 1
+    }
+    if (idx >= tokens.length) continue
+    const firstLower = tokens[idx].toLowerCase()
+    if ((firstLower === 'cd' || firstLower === 'set-location' || firstLower === 'sl' || firstLower === 'pushd') && idx + 1 < tokens.length) {
+      let dirIdx = idx + 1
+      if (tokens[dirIdx]?.toLowerCase() === '/d' || tokens[dirIdx]?.toLowerCase() === '-path') dirIdx += 1
+      if (dirIdx < tokens.length && cwd !== undefined) {
+        cwd = resolveArtifactPath(cwd, tokens[dirIdx]) || cwd
+      }
+      continue
+    }
+    if ((firstLower === 'uv' || firstLower === 'poetry' || firstLower === 'pipenv') && tokens[idx + 1]?.toLowerCase() === 'run') {
+      idx += 2
+      while (idx < tokens.length && tokens[idx].startsWith('-')) idx += 1
+    } else if (firstLower === 'npx') {
+      idx += 1
+      while (idx < tokens.length && tokens[idx].startsWith('-')) idx += 1
+    }
+    if (idx >= tokens.length) continue
+    const cmdRaw = tokens[idx]
+    const cmdBase = basename(cmdRaw).toLowerCase().replace(/\.exe$/, '')
+    const record = (scriptToken) => {
+      if (typeof scriptToken !== 'string' || scriptToken.trim() === '') return
+      out.push(cwd !== undefined ? resolveArtifactPath(cwd, scriptToken) : scriptToken)
+    }
+    if (cmdBase === 'python' || cmdBase === 'python3' || cmdBase === 'py') {
+      let inlineOrModule = false
+      for (let i = idx + 1; i < tokens.length; i += 1) {
+        const tok = tokens[i]
+        const lower = tok.toLowerCase()
+        if (lower === '-c' || lower === '-m' || lower.startsWith('-c') || lower.startsWith('-m')) {
+          inlineOrModule = true
+          break
+        }
+        if (lower === '-w' || lower === '-x' || lower === '--check-hash-based-pycs') {
+          i += 1
+          continue
+        }
+        if (tok.startsWith('-')) continue
+        if (/\.pyw?$/i.test(tok)) record(tok)
+        break
+      }
+      if (inlineOrModule) continue
+    } else if (cmdBase === 'node' || cmdBase === 'bun' || cmdBase === 'tsx' || cmdBase === 'ts-node') {
+      let i = idx + 1
+      if (cmdBase === 'bun' && tokens[i]?.toLowerCase() === 'run') i += 1
+      let inline = false
+      for (; i < tokens.length; i += 1) {
+        const tok = tokens[i]
+        const lower = tok.toLowerCase()
+        if (lower === '-e' || lower === '--eval' || lower === '-p' || lower === '--print') {
+          inline = true
+          break
+        }
+        if (lower === '-r' || lower === '--require' || lower === '--import' || lower === '--loader' || lower === '--conditions') {
+          i += 1
+          continue
+        }
+        if (tok.startsWith('-')) continue
+        if (/\.(?:js|mjs|cjs|ts|mts|cts)$/i.test(tok)) record(tok)
+        break
+      }
+      if (inline) continue
+    } else if (cmdBase === 'deno' && tokens[idx + 1]?.toLowerCase() === 'run') {
+      for (let i = idx + 2; i < tokens.length; i += 1) {
+        const tok = tokens[i]
+        if (tok.startsWith('-')) continue
+        if (/\.(?:js|mjs|cjs|ts|mts|cts)$/i.test(tok)) record(tok)
+        break
+      }
+    } else if (cmdBase === 'pwsh' || cmdBase === 'powershell') {
+      let inline = false
+      for (let i = idx + 1; i < tokens.length; i += 1) {
+        const tok = tokens[i]
+        const lower = tok.toLowerCase()
+        if (lower === '-c' || lower === '-command' || lower === '-encodedcommand' || lower === '-ec') {
+          inline = true
+          break
+        }
+        if (lower === '-f' || lower === '-file') {
+          const next = tokens[i + 1]
+          if (next !== undefined && /\.ps1$/i.test(next)) record(next)
+          break
+        }
+        if (lower === '-executionpolicy' || lower === '-ep' || lower === '-workingdirectory') {
+          i += 1
+          continue
+        }
+        if (tok.startsWith('-')) continue
+        if (/\.ps1$/i.test(tok)) record(tok)
+        break
+      }
+      if (inline) continue
+    } else if (cmdBase === 'bash' || cmdBase === 'sh' || cmdBase === 'zsh') {
+      let inline = false
+      for (let i = idx + 1; i < tokens.length; i += 1) {
+        const tok = tokens[i]
+        const lower = tok.toLowerCase()
+        if (lower === '-c' || /^-[a-z]*c[a-z]*$/.test(lower)) {
+          inline = true
+          break
+        }
+        if (tok.startsWith('-')) continue
+        if (/\.(?:sh|bash)$/i.test(tok)) record(tok)
+        break
+      }
+      if (inline) continue
+    } else if (/\.(?:py|sh|bash|ps1)$/i.test(cmdRaw) && (cmdRaw.includes('/') || cmdRaw.includes('\\'))) {
+      record(cmdRaw)
+    }
+  }
+  return [...new Set(out.filter(Boolean))]
+}
+
+/**
+ * Read-backs of one turn: explicit read-tool calls, shell commands that
+ * actually read or verify a path, and successful executions of a script file
+ * itself (e.g. `python verify_ppt.py`). A write is not its own read-back, and
+ * a command that merely prints a filename does not prove the file was read.
  */
 export function collectReadbacks(events, turn, root, opts = {}) {
   const readTools = new Set((opts.readTools ?? DEFAULT_READ_TOOLS).map(item => item.toLowerCase()))
@@ -468,21 +697,26 @@ export function collectReadbacks(events, turn, root, opts = {}) {
   const results = turnResults(events, turn)
   for (const call of calls) {
     const message = results.get(call.callId)
-    if (message !== undefined && message.isError === true) continue
+    if (isFailedToolResult(message)) continue
     if (readTools.has(call.name) || isStrReplaceView(call.name, call.arguments)) {
       for (const raw of pathsOfCall(call.name, call.arguments)) {
         const path = resolveArtifactPath(root, raw)
         if (path !== '') out.push({ path, tool: call.name, seq: call.seq, kind: 'read' })
       }
     } else if (shellTools.has(call.name)) {
-      // A command with no result did not finish; it cannot certify a file.
-      if (message === undefined || message === null) continue
+      // A command with no result did not finish; a non-zero exit failed.
+      if (!isSucceededShellResult(message)) continue
       const command = commandOf(call.arguments)
-      if (!isReadCommand(command)) continue
-      const named = [...pathsOfCall(call.name, call.arguments), ...pathsInCommand(command)]
-      for (const raw of named) {
-        const path = resolveArtifactPath(root, raw)
-        if (path !== '') out.push({ path, tool: call.name, seq: call.seq, kind: 'command', command })
+      if (isReadCommand(command)) {
+        const named = [...pathsOfCall(call.name, call.arguments), ...pathsInCommand(command)]
+        for (const raw of named) {
+          const path = resolveArtifactPath(root, raw)
+          if (path !== '') out.push({ path, tool: call.name, seq: call.seq, kind: 'command', command })
+        }
+      }
+      for (const scriptPath of executedScriptsInCommand(command, root)) {
+        const path = resolveArtifactPath(root, scriptPath)
+        if (path !== '') out.push({ path, tool: call.name, seq: call.seq, kind: 'exec', command })
       }
     }
   }
@@ -520,8 +754,7 @@ export function collectObserved(events, turn, root, opts = {}) {
   for (const call of calls) {
     if (!shellTools.has(call.name) && !presentTools.has(call.name)) continue
     const message = results.get(call.callId)
-    if (message === undefined || message === null) continue
-    if (message.isError === true) continue
+    if (!isSucceededShellResult(message)) continue
     const raw = []
     if (presentTools.has(call.name)) raw.push(...pathsOfCall(call.name, call.arguments))
     if (shellTools.has(call.name)) {
@@ -669,17 +902,40 @@ export function readText(path, maxChars = 4000) {
   }
 }
 
+/** Decode common XML character entities (decoding `&amp;` last to avoid double-unescaping). */
+function decodeXmlEntities(text) {
+  return String(text ?? '')
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => {
+      const cp = Number.parseInt(hex, 16)
+      return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : ''
+    })
+    .replace(/&#(\d+);/g, (_, dec) => {
+      const cp = Number.parseInt(dec, 10)
+      return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : ''
+    })
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;|&#39;/g, "'")
+    .replace(/&amp;/g, '&')
+}
+
 /**
- * Extract `word/document.xml` from a DOCX and flatten it to readable text.
- * DOCX is a ZIP, not an opaque binary for the verifier: a story or report must
- * be readable without shelling out to Python, or the artifact gate would reject
- * every Word deliverable as "unreadable".
+ * Bounded, zero-dependency ZIP reader for OOXML documents (`.docx`/`.pptx`/`.xlsx`).
+ * Uses Central Directory sizes so data-descriptor archives (Python `zipfile`,
+ * `python-pptx`, `openpyxl`) decode reliably, and caps per-entry & total
+ * decompressed bytes against zip bombs.
  */
-function readDocxText(path, maxChars = 4000) {
+function readZipEntries(path, predicate, {
+  maxFileBytes = 64 * 1024 * 1024,
+  maxEntries = 4096,
+  maxEntryBytes = 4 * 1024 * 1024,
+  maxTotalBytes = 12 * 1024 * 1024,
+} = {}) {
   let buffer
   try {
     const stat = statSync(path)
-    if (!stat.isFile() || stat.size > 64 * 1024 * 1024) return undefined
+    if (!stat.isFile() || stat.size > maxFileBytes || stat.size < 22) return undefined
     buffer = readFileSync(path)
   } catch {
     return undefined
@@ -692,55 +948,311 @@ function readDocxText(path, maxChars = 4000) {
     }
     if (eocd < 0) return undefined
     const entries = buffer.readUInt16LE(eocd + 10)
-    let cursor = buffer.readUInt32LE(eocd + 16)
-    let target
-    for (let index = 0; index < entries; index += 1) {
-      if (buffer.readUInt32LE(cursor) !== 0x02014b50) return undefined
+    const cdOffset = buffer.readUInt32LE(eocd + 16)
+    if (entries === 0xffff || cdOffset === 0xffffffff || cdOffset >= buffer.length) return undefined
+    let cursor = cdOffset
+    let totalBytes = 0
+    const out = new Map()
+    const limit = Math.min(entries, maxEntries)
+    for (let index = 0; index < limit; index += 1) {
+      if (cursor + 46 > buffer.length || buffer.readUInt32LE(cursor) !== 0x02014b50) return undefined
       const method = buffer.readUInt16LE(cursor + 10)
       const compressedSize = buffer.readUInt32LE(cursor + 20)
+      const uncompressedSize = buffer.readUInt32LE(cursor + 24)
       const nameLength = buffer.readUInt16LE(cursor + 28)
       const extraLength = buffer.readUInt16LE(cursor + 30)
       const commentLength = buffer.readUInt16LE(cursor + 32)
       const localOffset = buffer.readUInt32LE(cursor + 42)
-      const name = buffer.subarray(cursor + 46, cursor + 46 + nameLength).toString('utf8')
-      if (name === 'word/document.xml') {
-        target = { method, compressedSize, localOffset }
-        break
+      const nameEnd = cursor + 46 + nameLength
+      if (nameEnd > buffer.length) return undefined
+      const name = buffer.subarray(cursor + 46, nameEnd).toString('utf8').replace(/\\/g, '/')
+      cursor = nameEnd + extraLength + commentLength
+      if (!predicate(name)) continue
+      if (compressedSize === 0xffffffff || localOffset === 0xffffffff) continue
+      if (uncompressedSize > maxEntryBytes || totalBytes + uncompressedSize > maxTotalBytes) continue
+      if (localOffset + 30 > buffer.length || buffer.readUInt32LE(localOffset) !== 0x04034b50) continue
+      const localNameLen = buffer.readUInt16LE(localOffset + 26)
+      const localExtraLen = buffer.readUInt16LE(localOffset + 28)
+      const dataStart = localOffset + 30 + localNameLen + localExtraLen
+      const dataEnd = dataStart + compressedSize
+      if (dataEnd > buffer.length) continue
+      const raw = buffer.subarray(dataStart, dataEnd)
+      let decoded
+      if (method === 0) {
+        if (raw.length > maxEntryBytes) continue
+        decoded = raw
+      } else if (method === 8) {
+        decoded = inflateRawSync(raw, { maxOutputLength: maxEntryBytes })
+      } else {
+        continue
       }
-      cursor += 46 + nameLength + extraLength + commentLength
+      totalBytes += decoded.length
+      if (totalBytes > maxTotalBytes) break
+      out.set(name, decoded.toString('utf8'))
     }
-    if (target === undefined || target.compressedSize === 0xffffffff) return undefined
-    const local = target.localOffset
-    if (buffer.readUInt32LE(local) !== 0x04034b50) return undefined
-    const nameLength = buffer.readUInt16LE(local + 26)
-    const extraLength = buffer.readUInt16LE(local + 28)
-    const dataStart = local + 30 + nameLength + extraLength
-    const raw = buffer.subarray(dataStart, dataStart + target.compressedSize)
-    const xml = target.method === 0
-      ? raw.toString('utf8')
-      : inflateRawSync(raw).toString('utf8')
-    const text = xml
-      .replace(/<w:tab[^>]*\/>/g, '\t')
-      .replace(/<w:(?:br|cr)[^>]*\/>/g, '\n')
-      .replace(/<\/w:p>/g, '\n')
-      .replace(/<[^>]+>/g, '')
-      .replace(/&lt;/g, '<')
-      .replace(/&gt;/g, '>')
-      .replace(/&quot;/g, '"')
-      .replace(/&#39;/g, "'")
-      .replace(/&amp;/g, '&')
-      .replace(/\n{3,}/g, '\n\n')
-      .trim()
-    const truncated = text.length > maxChars
-    return { text: truncated ? text.slice(0, maxChars) : text, truncated, size: buffer.length }
+    return { entries: out, size: buffer.length }
   } catch {
     return undefined
   }
 }
 
-/** Read a text/HTML/DOCX artifact through one bounded text view. */
+/** Parse `<Relationship Id="..." Target="..."/>` pairs from an OOXML `.rels` file. */
+function parseXmlRels(xml) {
+  const map = new Map()
+  for (const match of String(xml ?? '').matchAll(/<Relationship\b([^>]+)\/?\s*>/g)) {
+    const attrs = match[1]
+    const id = /\bId="([^"]+)"/.exec(attrs)?.[1]
+    const target = /\bTarget="([^"]+)"/.exec(attrs)?.[1]
+    if (id && target) map.set(id, target)
+  }
+  return map
+}
+
+/** Resolve an OOXML relationship target relative to a base folder (e.g. `ppt/`). */
+function resolveOoxmlTarget(baseDir, target) {
+  const clean = String(target ?? '').replace(/\\/g, '/')
+  if (clean.startsWith('/')) return clean.replace(/^\/+/, '')
+  const parts = `${baseDir}${clean}`.split('/')
+  const stack = []
+  for (const part of parts) {
+    if (part === '' || part === '.') continue
+    if (part === '..') stack.pop()
+    else stack.push(part)
+  }
+  return stack.join('/')
+}
+
+/**
+ * Extract `word/document.xml` from a DOCX and flatten it to readable text.
+ * DOCX is a ZIP, not an opaque binary for the verifier: a story or report must
+ * be readable without shelling out to Python, or the artifact gate would reject
+ * every Word deliverable as "unreadable".
+ */
+function readDocxText(path, maxChars = 4000) {
+  const zip = readZipEntries(path, name => name === 'word/document.xml')
+  const xml = zip?.entries.get('word/document.xml')
+  if (xml === undefined) return undefined
+  const text = decodeXmlEntities(
+    xml
+      .replace(/<w:tab[^>]*\/>/g, '\t')
+      .replace(/<w:(?:br|cr)[^>]*\/>/g, '\n')
+      .replace(/<\/w:p>/g, '\n')
+      .replace(/<[^>]+>/g, ''),
+  )
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+  const truncated = text.length > maxChars
+  return { text: truncated ? text.slice(0, maxChars) : text, truncated, size: zip.size }
+}
+
+/** Extract paragraphs from a DrawingML slide or notes XML (`<a:p>` -> `<a:t>`). */
+function extractDrawingMlText(xml) {
+  const lines = []
+  for (const para of String(xml ?? '').matchAll(/<a:p(?:\s[^>]*)?(?<!\/)>([\s\S]*?)<\/a:p>/g)) {
+    const body = para[1]
+      .replace(/<a:tab[^>]*\/>/g, '\t')
+      .replace(/<a:br[^>]*\/>/g, '\n')
+    let buf = ''
+    for (const run of body.matchAll(/<a:t(?:\s[^>]*)?(?<!\/)>([\s\S]*?)<\/a:t>/g)) {
+      buf += decodeXmlEntities(run[1])
+    }
+    const cleaned = buf.replace(/[ \t]+\n/g, '\n').trim()
+    if (cleaned !== '') lines.push(cleaned)
+  }
+  return lines.join('\n')
+}
+
+/**
+ * Extract slide dimensions, slide count, per-slide text, and speaker notes from
+ * a PPTX archive without external dependencies.
+ */
+function readPptxText(path, maxChars = 4000) {
+  const zip = readZipEntries(
+    path,
+    name => name === 'ppt/presentation.xml'
+      || name === 'ppt/_rels/presentation.xml.rels'
+      || /^ppt\/slides\/slide\d+\.xml$/.test(name)
+      || /^ppt\/slides\/_rels\/slide\d+\.xml\.rels$/.test(name)
+      || /^ppt\/notesSlides\/notesSlide\d+\.xml$/.test(name),
+  )
+  if (zip === undefined) return undefined
+  const presXml = zip.entries.get('ppt/presentation.xml') ?? ''
+  const presRels = parseXmlRels(zip.entries.get('ppt/_rels/presentation.xml.rels') ?? '')
+  // Slide order from presentation.xml `<p:sldIdLst>`, falling back to slideN.xml numbering.
+  const orderedSlides = []
+  const seenSlides = new Set()
+  for (const match of presXml.matchAll(/<p:sldId\b[^>]*\br:id="([^"]+)"[^>]*\/?>/g)) {
+    const target = presRels.get(match[1])
+    if (target === undefined) continue
+    const full = resolveOoxmlTarget('ppt/', target)
+    if (zip.entries.has(full) && !seenSlides.has(full)) {
+      seenSlides.add(full)
+      orderedSlides.push(full)
+    }
+  }
+  const fallbackSlides = [...zip.entries.keys()]
+    .filter(name => /^ppt\/slides\/slide\d+\.xml$/.test(name) && !seenSlides.has(name))
+    .sort((a, b) => Number(a.match(/slide(\d+)\.xml$/)?.[1] ?? 0) - Number(b.match(/slide(\d+)\.xml$/)?.[1] ?? 0))
+  orderedSlides.push(...fallbackSlides)
+  if (orderedSlides.length === 0) return undefined
+
+  let sizeLabel = ''
+  const sldSz = /<p:sldSz\b([^>]+)\/?>/.exec(presXml)?.[1]
+  if (sldSz !== undefined) {
+    const cx = Number(/\bcx="(\d+)"/.exec(sldSz)?.[1])
+    const cy = Number(/\bcy="(\d+)"/.exec(sldSz)?.[1])
+    if (Number.isFinite(cx) && Number.isFinite(cy) && cx > 0 && cy > 0) {
+      const w = (cx / 914400).toFixed(3)
+      const h = (cy / 914400).toFixed(3)
+      const ratio = cx / cy
+      const aspect = Math.abs(ratio - 16 / 9) < 0.03 ? '，16:9'
+        : (Math.abs(ratio - 4 / 3) < 0.03 ? '，4:3' : '')
+      sizeLabel = `（${w} x ${h} in${aspect}）`
+    }
+  }
+
+  const sections = [`【PPTX 概览】共 ${orderedSlides.length} 页${sizeLabel}`]
+  for (let i = 0; i < orderedSlides.length; i += 1) {
+    const slidePath = orderedSlides[i]
+    const slideXml = zip.entries.get(slidePath) ?? ''
+    const slideText = extractDrawingMlText(slideXml)
+    let notesText = ''
+    const relsPath = slidePath.replace(/^ppt\/slides\/(slide\d+\.xml)$/, 'ppt/slides/_rels/$1.rels')
+    const slideRels = parseXmlRels(zip.entries.get(relsPath) ?? '')
+    for (const target of slideRels.values()) {
+      if (!target.includes('notesSlide')) continue
+      const notesFull = resolveOoxmlTarget('ppt/slides/', target)
+      const notesXml = zip.entries.get(notesFull)
+      if (notesXml !== undefined) {
+        notesText = extractDrawingMlText(notesXml)
+        break
+      }
+    }
+    const body = slideText !== '' ? slideText : '（本页未提取到正文文本，可能为纯图片/图形页）'
+    sections.push(`--- Slide ${i + 1} ---\n${body}${notesText !== '' ? `\n[备注] ${notesText}` : ''}`)
+  }
+  const text = sections.join('\n\n')
+  const truncated = text.length > maxChars
+  return {
+    text: truncated ? text.slice(0, maxChars) : text,
+    truncated,
+    size: zip.size,
+    pageCount: orderedSlides.length,
+  }
+}
+
+/** Extract sheet names and bounded tabular cell values from an XLSX archive. */
+function readXlsxText(path, maxChars = 4000) {
+  const zip = readZipEntries(
+    path,
+    name => name === 'xl/workbook.xml'
+      || name === 'xl/_rels/workbook.xml.rels'
+      || name === 'xl/sharedStrings.xml'
+      || /^xl\/worksheets\/sheet\d+\.xml$/.test(name),
+  )
+  if (zip === undefined) return undefined
+  const wbXml = zip.entries.get('xl/workbook.xml') ?? ''
+  const wbRels = parseXmlRels(zip.entries.get('xl/_rels/workbook.xml.rels') ?? '')
+  const sharedStrings = []
+  const ssXml = zip.entries.get('xl/sharedStrings.xml')
+  if (ssXml !== undefined) {
+    for (const si of ssXml.matchAll(/<si(?:\s[^>]*)?(?<!\/)>([\s\S]*?)<\/si>/g)) {
+      let val = ''
+      for (const t of si[1].matchAll(/<t(?:\s[^>]*)?(?<!\/)>([\s\S]*?)<\/t>/g)) {
+        val += decodeXmlEntities(t[1])
+      }
+      sharedStrings.push(val)
+    }
+  }
+  const sheets = []
+  const seen = new Set()
+  for (const match of wbXml.matchAll(/<sheet\b([^>]+)\/?>/g)) {
+    const attrs = match[1]
+    const name = decodeXmlEntities(/\bname="([^"]+)"/.exec(attrs)?.[1] ?? '')
+    const rId = /\br:id="([^"]+)"/.exec(attrs)?.[1]
+    const target = rId ? wbRels.get(rId) : undefined
+    if (!target) continue
+    const full = resolveOoxmlTarget('xl/', target)
+    if (zip.entries.has(full) && !seen.has(full)) {
+      seen.add(full)
+      sheets.push({ name: name || basename(full), path: full })
+    }
+  }
+  const fallbackSheets = [...zip.entries.keys()]
+    .filter(name => /^xl\/worksheets\/sheet\d+\.xml$/.test(name) && !seen.has(name))
+    .sort((a, b) => Number(a.match(/sheet(\d+)\.xml$/)?.[1] ?? 0) - Number(b.match(/sheet(\d+)\.xml$/)?.[1] ?? 0))
+  for (const full of fallbackSheets) {
+    sheets.push({ name: basename(full, '.xml'), path: full })
+  }
+  if (sheets.length === 0) return undefined
+
+  const lines = [`【XLSX 概览】共 ${sheets.length} 个工作表：${sheets.map(s => s.name).join('、')}`]
+  let used = lines[0].length
+  let hitCap = false
+  for (const sheet of sheets) {
+    const header = `\n--- Sheet: ${sheet.name} ---`
+    lines.push(header)
+    used += header.length + 1
+    const xml = zip.entries.get(sheet.path) ?? ''
+    let rowCount = 0
+    for (const rowMatch of xml.matchAll(/<row(?:\s([^>]*))?(?<!\/)>([\s\S]*?)<\/row>/g)) {
+      const rowNum = /\br="(\d+)"/.exec(rowMatch[1] ?? '')?.[1] ?? String(rowCount + 1)
+      const cells = []
+      for (const cellMatch of rowMatch[2].matchAll(/<c(?:\s([^>]*))?(?<!\/)>([\s\S]*?)<\/c>/g)) {
+        const attrs = cellMatch[1] ?? ''
+        const inner = cellMatch[2]
+        const ref = /\br="([^"]+)"/.exec(attrs)?.[1] ?? ''
+        const type = /\bt="([^"]+)"/.exec(attrs)?.[1] ?? ''
+        let value = ''
+        if (type === 's') {
+          const idx = Number(/<v>([^<]*)<\/v>/.exec(inner)?.[1])
+          value = Number.isInteger(idx) && idx >= 0 && idx < sharedStrings.length ? sharedStrings[idx] : ''
+        } else if (type === 'inlineStr') {
+          for (const t of inner.matchAll(/<t(?:\s[^>]*)?(?<!\/)>([\s\S]*?)<\/t>/g)) value += decodeXmlEntities(t[1])
+        } else if (type === 'b') {
+          const raw = /<v>([^<]*)<\/v>/.exec(inner)?.[1]
+          value = raw === '1' ? 'TRUE' : (raw === '0' ? 'FALSE' : '')
+        } else {
+          const raw = /<v>([^<]*)<\/v>/.exec(inner)?.[1]
+          if (raw !== undefined) value = decodeXmlEntities(raw)
+          else {
+            const formula = /<f[^>]*>([^<]*)<\/f>/.exec(inner)?.[1]
+            if (formula !== undefined) value = `=${decodeXmlEntities(formula)}`
+          }
+        }
+        const trimmed = value.replace(/\r?\n/g, ' ').trim()
+        if (trimmed !== '') cells.push(ref !== '' ? `${ref}:${trimmed}` : trimmed)
+      }
+      if (cells.length === 0) continue
+      rowCount += 1
+      const line = `R${rowNum}: ${cells.join(' | ')}`
+      lines.push(line)
+      used += line.length + 1
+      if (used > maxChars + 512) {
+        hitCap = true
+        break
+      }
+    }
+    if (rowCount === 0) lines.push('（空工作表）')
+    if (hitCap) break
+  }
+  const text = lines.join('\n')
+  const truncated = hitCap || text.length > maxChars
+  return {
+    text: text.length > maxChars ? text.slice(0, maxChars) : text,
+    truncated,
+    size: zip.size,
+    pageCount: sheets.length,
+  }
+}
+
+/** Read a text/HTML/DOCX/PPTX/XLSX artifact through one bounded text view. */
 export function readArtifactText(path, maxChars = 4000) {
-  return DOCX_EXT.has(extensionOf(path)) ? readDocxText(path, maxChars) : readText(path, maxChars)
+  const ext = extensionOf(path)
+  if (DOCX_EXT.has(ext)) return readDocxText(path, maxChars)
+  if (PPTX_EXT.has(ext)) return readPptxText(path, maxChars)
+  if (XLSX_EXT.has(ext)) return readXlsxText(path, maxChars)
+  return readText(path, maxChars)
 }
 
 /**
@@ -875,9 +1387,10 @@ export function scanArtifacts({ events, turn, root, previous, anchor, carried, f
     // result, and a file going stale after its round is exactly the regression
     // this audit exists to catch. Current focus only adds new relevance.
     const relevant = old?.relevant === true || written.has(key) || wsChanged.has(key) || seen?.presented === true || namesPath(context, path)
-    // The last (and penultimate) round refreshes every relevant text/HTML/DOCX
-    // artifact, not just the change set: a file nothing touched this round is
-    // exactly the one a stale audit would otherwise trust on old evidence.
+    // The last (and penultimate) round refreshes every relevant text/HTML/OOXML
+    // (DOCX/PPTX/XLSX) artifact, not just the change set: a file nothing
+    // touched this round is exactly the one a stale audit would otherwise trust
+    // on old evidence.
     const forcedRead = forceRefresh && relevant && (kind === 'text' || kind === 'html' || kind === 'document')
       && readArtifactText(path, 1) !== undefined
     // A read *before* the write says nothing about the bytes the write left.
@@ -929,8 +1442,13 @@ function capManifest(manifest, max, priorityPaths) {
   return keep.map((item, index) => ({ ...item, id: `a${index + 1}` }))
 }
 
-/** One compact line plus, for fresh relevant text/HTML/DOCX, a bounded excerpt. */
-export function artifactSection(manifest, { maxChars = 8000, maxArtifacts = 24 } = {}) {
+/** One compact line plus, for fresh relevant text/HTML/OOXML docs, a bounded excerpt. */
+export function artifactSection(manifest, {
+  maxChars = 8000,
+  maxArtifacts = 24,
+  visionCapable = false,
+  officeRenderCapable = false,
+} = {}) {
   // Relevant files lead: the section may have to drop rows, and a row the gate
   // will demand a reference to must not be the one that got dropped.
   const list = (Array.isArray(manifest) ? manifest : [])
@@ -938,11 +1456,27 @@ export function artifactSection(manifest, { maxChars = 8000, maxArtifacts = 24 }
     .sort((a, b) => (b.relevant === true ? 1 : 0) - (a.relevant === true ? 1 : 0))
     .slice(0, maxArtifacts)
   if (list.length === 0) return ''
-  const lines = ['【产物现状】（当前磁盘上的状态，不是上一轮的口头结论；stale/missing/unreadable/unchecked 不能算完成）']
+  const headerHint = officeRenderCapable
+    ? '当前磁盘上的状态，不是上一轮的口头结论；支持 read_artifact 读取文本/文档及视觉查验图片与 PDF/Office 页面'
+    : (visionCapable
+      ? '当前磁盘上的状态，不是上一轮的口头结论；支持 read_artifact 读取文本/文档及视觉查验图片'
+      : '当前磁盘上的状态，不是上一轮的口头结论；stale/missing/unreadable/unchecked 不能算完成')
+  const lines = [`【产物现状】（${headerHint}）`]
   let used = 0
   for (const item of list) {
+    const officeExt = officeRenderExtension(item.path)
+    let hint = ''
+    if (item.kind === 'image' && visionCapable) {
+      hint = ', 可用 read_artifact 视觉查验'
+    } else if (item.kind === 'binary' && officeExt !== undefined && officeRenderCapable) {
+      hint = ', 可用 read_artifact 视觉渲染查验'
+    } else if (item.kind === 'document' && officeExt !== undefined) {
+      hint = officeRenderCapable
+        ? ', 支持 read_artifact 视觉渲染与文本提取'
+        : (PPTX_EXT.has(extensionOf(item.path)) ? ', 仅文本提取（无视觉排版通道）' : '')
+    }
     const head = `- ${item.id} ${item.kind} [${item.status}] ${item.path}`
-    const meta = `(hash ${String(item.hash ?? 'none')}${item.size !== undefined ? `, ${item.size}B` : ''}, 第 ${item.round} 轮${item.readback ? ', 已回读' : ', 未回读'})`
+    const meta = `(hash ${String(item.hash ?? 'none')}${item.size !== undefined ? `, ${item.size}B` : ''}, 第 ${item.round} 轮${item.readback ? ', 已回读' : ', 未回读'}${hint})`
     const line = `${head} ${meta}`
     if (used + line.length > maxChars) break
     lines.push(line)
@@ -967,7 +1501,15 @@ export function artifactSection(manifest, { maxChars = 8000, maxArtifacts = 24 }
  * no read-back, a changed file, a deleted file, or a missing `artifactRefs`
  * entry turns `passed` into `false` before the goal is completed.
  */
-export function gateVerdict(verdict, { manifest, writes, verifierReads, visionCapable = false }) {
+export function gateVerdict(verdict, {
+  manifest,
+  writes,
+  verifierReads,
+  visionCapable = false,
+  officeRenderCapable = false,
+  verifierVisualReads = undefined,
+  renderFailedIds = undefined,
+}) {
   if (verdict.passed !== true) return verdict
   const problems = []
   const list = Array.isArray(manifest) ? manifest : []
@@ -975,6 +1517,12 @@ export function gateVerdict(verdict, { manifest, writes, verifierReads, visionCa
   const readIds = verifierReads instanceof Set
     ? verifierReads
     : new Set(Array.isArray(verifierReads) ? verifierReads : [])
+  const visualReadIds = verifierVisualReads instanceof Set
+    ? verifierVisualReads
+    : (Array.isArray(verifierVisualReads) ? new Set(verifierVisualReads) : undefined)
+  const failedRenderSet = renderFailedIds instanceof Set
+    ? renderFailedIds
+    : new Set(Array.isArray(renderFailedIds) ? renderFailedIds : [])
   // One re-hash per path, shared by the relevance sweep and the reference check.
   const liveCache = new Map()
   const liveOf = (path) => {
@@ -991,7 +1539,31 @@ export function gateVerdict(verdict, { manifest, writes, verifierReads, visionCa
     problems.push({ code, message, ...extra })
   }
   const isVisual = item => item !== undefined && (item.kind === 'image' || item.kind === 'binary')
-  const isVisionVerifiedImage = item => item !== undefined && item.kind === 'image' && visionCapable === true && readIds.has(item.id)
+  const isRenderableBinary = item => item !== undefined && item.kind === 'binary' && officeRenderExtension(item.path) !== undefined
+  const isVisionVerifiedVisual = item => item !== undefined && (
+    (item.kind === 'image' && visionCapable === true && readIds.has(item.id))
+    || (isRenderableBinary(item) && officeRenderCapable === true && readIds.has(item.id))
+  )
+  const visualGapMessage = (item) => {
+    const name = basename(item.path)
+    if (item.kind === 'image') {
+      if (visionCapable && failedRenderSet.has(item.id)) {
+        return `${name} 是图片，但格式或大小不受当前视觉通道支持（unreadable）`
+      }
+      return `${name} 是图片，但当前验证器模型不支持图像输入（unreadable）`
+    }
+    const officeExt = officeRenderExtension(item.path)
+    if (officeExt !== undefined) {
+      if (!visionCapable) {
+        return `${name} 是可渲染文档（.${officeExt}），但当前验证器模型不支持图像输入（unreadable）`
+      }
+      if (!officeRenderCapable) {
+        return `${name} 是可渲染文档（.${officeExt}），但当前宿主未提供 Office/PDF 渲染服务（unreadable）`
+      }
+      return `${name} 渲染失败，当前无法完成视觉核验（unreadable）`
+    }
+    return `${name} 是二进制文件，当前没有可核验通道（unreadable）`
+  }
   for (const write of Array.isArray(writes) ? writes : []) {
     const item = byPath.get(pathKey(write.path))
     if (item === undefined) {
@@ -1006,12 +1578,15 @@ export function gateVerdict(verdict, { manifest, writes, verifierReads, visionCa
     const live = liveOf(item.path)
     if (live === undefined || item.status === 'missing') {
       add('ARTIFACT_MISSING', `${basename(item.path)} 已不存在（missing）`, { artifactId: item.id, artifactPath: item.path, kind: item.kind })
-    } else if (live.hash === undefined || (item.status === 'unreadable' && !isVisionVerifiedImage(item))) {
-      if (item.kind === 'image' && visionCapable === true && live.hash !== undefined) {
+    } else if (live.hash === undefined || (item.status === 'unreadable' && !isVisionVerifiedVisual(item))) {
+      if (item.kind === 'image' && visionCapable === true && live.hash !== undefined && !failedRenderSet.has(item.id)) {
         // Vision-capable route can inspect this image directly via read_artifact.
         add('VERIFIER_NOT_READ', `图片产物 ${item.id}（${basename(item.path)}）尚未由视觉验证器读取`, { artifactId: item.id, artifactPath: item.path, kind: item.kind })
+      } else if (isRenderableBinary(item) && officeRenderCapable === true && live.hash !== undefined && !failedRenderSet.has(item.id)) {
+        // Vision + officeKit route can render PDF / legacy Office pages directly.
+        add('VERIFIER_NOT_READ', `文档产物 ${item.id}（${basename(item.path)}）尚未由视觉验证器渲染查验`, { artifactId: item.id, artifactPath: item.path, kind: item.kind })
       } else if (isVisual(item)) {
-        add('ARTIFACT_UNREADABLE_VISUAL', `${basename(item.path)} 是图片/二进制，当前没有视觉核验通道（unreadable）`, { artifactId: item.id, artifactPath: item.path, kind: item.kind })
+        add('ARTIFACT_UNREADABLE_VISUAL', visualGapMessage(item), { artifactId: item.id, artifactPath: item.path, kind: item.kind })
       } else {
         add('ARTIFACT_UNREADABLE', `${basename(item.path)} 无法核验（unreadable）`, { artifactId: item.id, artifactPath: item.path, kind: item.kind })
       }
@@ -1032,8 +1607,16 @@ export function gateVerdict(verdict, { manifest, writes, verifierReads, visionCa
   if (verifierReads !== undefined) {
     for (const item of relevant) {
       if (item.status === 'missing') continue
-      if ((item.kind === 'text' || item.kind === 'html' || item.kind === 'document') && !readIds.has(item.id)) {
-        add('VERIFIER_NOT_READ', `产物 ${item.id}（${basename(item.path)}）尚未由验证器读取正文`, { artifactId: item.id, artifactPath: item.path, kind: item.kind })
+      if (item.kind === 'text' || item.kind === 'html' || item.kind === 'document') {
+        if (!readIds.has(item.id)) {
+          add('VERIFIER_NOT_READ', `产物 ${item.id}（${basename(item.path)}）尚未由验证器读取正文`, { artifactId: item.id, artifactPath: item.path, kind: item.kind })
+        } else if (officeRenderCapable === true
+          && PPTX_EXT.has(extensionOf(item.path))
+          && visualReadIds !== undefined
+          && !visualReadIds.has(item.id)
+          && !failedRenderSet.has(item.id)) {
+          add('VERIFIER_NOT_READ', `演示文稿 ${item.id}（${basename(item.path)}）尚未由视觉验证器渲染查看幻灯片排版`, { artifactId: item.id, artifactPath: item.path, kind: item.kind })
+        }
       }
     }
   }
@@ -1048,14 +1631,15 @@ export function gateVerdict(verdict, { manifest, writes, verifierReads, visionCa
         const live = liveOf(item.path)
         if (live === undefined || live.hash === undefined) {
           if (isVisual(item)) {
-            add('REF_UNREADABLE_VISUAL', `${item.id} 是图片/二进制，当前没有视觉核验通道`, { artifactId: item.id, artifactPath: item.path, kind: item.kind })
+            add('REF_UNREADABLE_VISUAL', visualGapMessage(item), { artifactId: item.id, artifactPath: item.path, kind: item.kind })
           } else {
             add('REF_UNREADABLE', `${item.id} 无法核验（unreadable）`, { artifactId: item.id, artifactPath: item.path, kind: item.kind })
           }
         } else if (!hashMatches(ref.hash, live.hash) || (item.hash !== undefined && item.hash !== live.hash)) {
           add('REF_HASH_MISMATCH', `${item.id} 的哈希与当前文件不一致`, { artifactId: item.id, artifactPath: item.path, kind: item.kind })
         } else if (item.status !== 'fresh' && !readIds.has(item.id)) {
-          if (item.kind === 'image' && visionCapable === true) {
+          if ((item.kind === 'image' && visionCapable === true && !failedRenderSet.has(item.id))
+            || (isRenderableBinary(item) && officeRenderCapable === true && !failedRenderSet.has(item.id))) {
             if (item.relevant) citedRelevant = true
           } else {
             add('REF_NOT_FRESH', `${item.id} 当前状态是 ${item.status}，不能据此通过`, { artifactId: item.id, artifactPath: item.path, kind: item.kind })

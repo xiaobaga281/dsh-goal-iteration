@@ -37,6 +37,10 @@ export const PARK = {
   stalled: '（停滞：',
   budget: '（预算用尽：',
   verifier: '（验证器本轮没能给出可读判决',
+  /** Notices written when parking on a human question or an evidence/visual gap. */
+  contract: '（目标合同待确认：',
+  dispute: '（合同判据待确认：',
+  evidence: '（目标已达成 · ',
 }
 
 /**
@@ -152,8 +156,8 @@ export const DEFAULT_VERIFIER_SYSTEM = [
   '只有目标本身不满足时才给 passed:false；没读全不是目标未完成。',
   '对写文件类工作，「产物现状」才是当前事实：状态为 stale（本轮之外被改动）、missing（已删除）、unreadable（无法读取）、unchecked（无法对账）的产物不能算完成；',
   '写入之后没有回读、没有测试/渲染/命令结果，也不能算完成——写入参数只说明写了什么，不说明磁盘上现在是什么。',
-  '可以通过 list_artifacts / read_artifact 只读工具核对清单里的文本/HTML/DOCX 产物（若当前路由支持图像输入，read_artifact 也可直接查看图片产物）；read_artifact 支持按行范围（lineStart/lineEnd）或关键词（query）定位大文件，避免盲目从头翻页。',
-  '判 passed 之前，尽量对【产物现状】里每个 relevant 的 text/html/docx 产物逐个调用 read_artifact 读到正文；如果确实读不到，passed 仍按目标是否满足来判，证据缺口写进 missing，由 Host 收口。',
+  '可以通过 list_artifacts / read_artifact 只读工具核对清单里的文本/HTML/DOCX/PPTX/XLSX 产物；若当前验证器路由支持图像输入，read_artifact 也可直接查看图片产物，并在宿主提供 officeKit 时对 PDF/PPTX/PPT/DOCX/DOC/XLSX/XLS 按页渲染图像进行视觉核验（可传 pages、sheet、range、mode:"render" 检查排版、图表与文字完整度）；文本类文件支持按行范围（lineStart/lineEnd）或关键词（query）定位，避免盲目从头翻页。',
+  '判 passed 之前，尽量对【产物现状】里每个 relevant 的文本/文档及可视觉查验产物（图片/PDF/PPTX）逐个调用 read_artifact 核验；如果确实读不到，passed 仍按目标是否满足来判，证据缺口写进 missing，由 Host 收口。',
   'passed:true 只用于锚点目标本身已满足：只要还有未结账本项、或关键 criterion 尚未 met，passed 必须为 false；只有“目标已满足、仅产物证据没读全”才可 true，由 Host 做一次性收口。',
   '判 passed:false 也要先读相关产物；reason 必须引用你实际读到的正文内容，或明确指出哪一条验收在正文里不成立。不得只凭“清单没有 id/hash/状态”判内容失败——那是审计链未覆盖，不是故事或文档内容的结论。',
   '输入里的「上一轮验收状态」是你上轮自己的判决：上轮 met 的条目，本轮只要有产物写入就必须重新读正文确认没被改坏；被改坏就降级为 unmet 并写进 left。',
@@ -786,10 +790,12 @@ export function parkedObjective(text) {
   const section = parseObjective(text).focus
   // A notice, when there is one, is the first line; the focus follows it.
   const notice = ['stalled', 'budget', 'verifier'].find((kind) => section.startsWith(PARK[kind]))
+  const questionOrEvidence = ['contract', 'dispute', 'evidence'].find((kind) => section.startsWith(PARK[kind]))
   const lineEnd = section.indexOf('\n')
   const focus = notice === undefined ? section : (lineEnd < 0 ? '' : section.slice(lineEnd + 1).trim())
   if (focus.startsWith(PARK.error)) return { parked: true, kind: 'error', focus: '' }
   if (focus.startsWith(PARK.stopped)) return { parked: true, kind: 'stopped', focus: '' }
+  if (questionOrEvidence !== undefined) return { parked: true, kind: 'stopped', focus: '' }
   if (notice !== undefined) return { parked: true, kind: notice, focus }
   return { parked: false, kind: '', focus: section }
 }
@@ -1933,7 +1939,7 @@ function verdictOf(operation, objective) {
   const parked = parkedObjective(objective)
   const kind = parked.parked
     ? (parked.kind === 'error' ? 'broken' : 'stopped')
-    : (stated?.kind === 'passed' ? 'passed' : 'failed')
+    : (stated?.kind === 'passed' || stated?.kind === 'stopped' || stated?.kind === 'broken' ? stated.kind : 'failed')
   return { kind, anchorHits: stated?.anchorHits ?? [], reason: stated?.reason ?? '', route: stated?.route ?? '' }
 }
 

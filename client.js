@@ -184,8 +184,6 @@ window.__ModuleLoader__.load({
       `[data-done]>.${P}lab .${P}nxt,[data-done] .${P}hl .${P}lab .${P}nxt,`,
       `[data-complete]>.${P}lab .${P}nxt,[data-complete] .${P}hl .${P}lab .${P}nxt{`,
       `opacity:1;transform:none;filter:none}`,
-      // An older iteration would have kept the same words at rest — but there is
-      // no older row: every round before the newest one draws nothing at all.
       // Landing is a hand-over, not a cut. The sweep does not get chopped off
       // mid-stroke: it runs one last full pass and leaves off the right edge,
       // so the eye reads it as the row being delivered rather than dropped.
@@ -424,15 +422,16 @@ window.__ModuleLoader__.load({
     //   rounds  how many rounds the goal has started. A close on a goal that
     //           really iterated (≥2) is a completion, not a no-op.
     //
-    //   newest  phase     landed  rounds  what the line says
-    //   yes     complete  any     ≥2      目标已完成    — the iterated goal closed
-    //   yes     complete  any     1       目标无需迭代  — one round, never rewritten
-    //   any     any       yes     any     目标已迭代    — written back; what happened
-    //                                     afterwards belongs to a later round
-    //   no      any       no      any     （不画）
-    //   yes     paused    no      any     目标已暂停    — this is where it stopped
-    //   yes     blocked   no      any     目标受阻
-    //   yes     active    no      any     目标自迭代    — the audit is still out
+    //   newest  phase     landed  rounds  verdict          what the line says
+    //   yes     complete  any     iter    any              目标已完成    — the iterated goal closed
+    //   yes     complete  any     single  any              目标无需迭代  — one round, never rewritten
+    //   yes     paused    any     any     stopped|broken   目标已暂停    — audit parked/broke here
+    //   any     any       yes     any     other            目标已迭代    — written back; what happened
+    //                                                      afterwards belongs to a later round
+    //   no      any       no      any     any              （不画）
+    //   yes     paused    no      any     any              目标已暂停    — this is where it stopped
+    //   yes     blocked   no      any     any              目标受阻
+    //   yes     active    no      any     any              目标自迭代    — the audit is still out
     //
     // The first round is a round like any other here. Its audit is the one that
     // decides whether there is a second round at all, so the line above the
@@ -468,11 +467,12 @@ window.__ModuleLoader__.load({
      * round, and how many rounds the goal has started. `none` means the row
      * draws nothing.
      */
-    const resolveRow = (phase, landed, newest, roundsStarted, iterated = roundsStarted >= 2) => {
+    const resolveRow = (phase, landed, newest, roundsStarted, iterated = roundsStarted >= 2, verdictKind = '') => {
       if (!newest) return landed ? 'done' : 'none'
       if (phase === 'complete') {
         return iterated ? 'complete' : 'noop'
       }
+      if (phase === 'paused' && (verdictKind === 'stopped' || verdictKind === 'broken')) return 'paused'
       if (landed) return 'done'
       if (phase === 'paused') return 'paused'
       if (phase === 'blocked') return 'blocked'
@@ -513,7 +513,10 @@ window.__ModuleLoader__.load({
       const goalRounds = rounds.filter((item) => Number(item?.round) > 0)
       const initial = rounds.find((item) => Number(item?.turn) === turn && Number(item?.round) === 0)
       const round = goalRounds.find((item) => Number(item?.turn) === turn)
-        ?? (phase === 'complete' && roundsStarted === 0 && goalRounds.length === 0 ? initial : undefined)
+        ?? (roundsStarted === 0 && goalRounds.length === 0
+          && (phase === 'complete' || phase === 'paused' || phase === 'blocked')
+          ? initial
+          : undefined)
       if (round === undefined) return null
 
       // Each row is judged on the round it belongs to, not on "now": a later
@@ -525,11 +528,11 @@ window.__ModuleLoader__.load({
       // single round is the no-iteration case.
       const hasInitial = rounds.some((item) => Number(item?.round) === 0)
       const iterated = hasInitial ? roundsStarted >= 1 : roundsStarted >= 2
-      const kind = resolveRow(phase, round.landed === true, newest, roundsStarted, iterated)
+      const verdict = round.verdict ?? null
+      const kind = resolveRow(phase, round.landed === true, newest, roundsStarted, iterated, verdict?.kind ?? '')
       if (kind === 'none') return null
 
       const look = LOOK[kind]
-      const verdict = round.verdict ?? null
       const view = verdict === null ? null : (VERDICT_LOOK[verdict.kind] ?? VERDICT_LOOK.failed)
       // Which of the user's words the audit checked this round against. Nothing
       // to show before 2.24, or on a row the verifier never judged.

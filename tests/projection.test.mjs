@@ -812,3 +812,32 @@ test('a resume keeps a five-part objective five-part', () => {
   // A live objective is returned untouched: nothing to normalize.
   assert.deepEqual(unparkObjective('随手写的目标', 2000), { changed: false, kind: '', text: '随手写的目标' })
 })
+
+test('contract-question and evidence-gap parks are recognized as stopped and cleanly unparked on resume', () => {
+  for (const [notice, focus] of [
+    [`${PARK.contract}导出格式未定；确认后按播放继续）`, '先确认：导出格式未定'],
+    [`${PARK.dispute}r1：缺少口径；确认后按播放继续）`, '先确认 r1：缺少口径'],
+    [`${PARK.evidence}待人工确认：图片未核验；不再开新轮，补证据或确认后按播放继续）`, '目标已达成；先补证据或人工确认，不重新铺开工作。'],
+  ]) {
+    const obj = composeObjective({
+      anchor: ANCHOR,
+      carried: ['补齐图表'],
+      focus,
+      notice,
+      verdict: { kind: 'stopped', reason: '需人工确认', route: 'p/m' },
+    }, 2000)
+    const unparks = unparkObjective(obj, 2000)
+    assert.equal(unparks.changed, true)
+    assert.equal(unparks.kind, 'stopped')
+    assert.equal(parseObjective(unparks.text).focus, '逐条销账：补齐图表')
+
+    // Projection fold must record `stopped`, never downgrade it to `failed`.
+    let state = emptyRounds()
+    state = foldRounds(state, { type: 'goal/change', data: { kind: 'goal/change', operation: 'create', goal: { id: 'g1', objective: ANCHOR } } })
+    state = foldRounds(state, { type: 'turn/start', data: { turn: 1 } })
+    state = foldRounds(state, { type: 'user/message', data: { turn: 1, source: { kind: 'goal', goalId: 'g1', round: 1 } } })
+    state = foldRounds(state, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+    state = foldRounds(state, { type: 'goal/change', data: { kind: 'goal/change', operation: 'edit', goal: { id: 'g1', objective: obj } } })
+    assert.equal(state.rounds[0].verdict?.kind, 'stopped')
+  }
+})

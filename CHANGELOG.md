@@ -1,5 +1,24 @@
 # 变更记录
 
+## 2.32.0 — PDF/Office 逐页视觉核验、PPTX/XLSX 解析与校验脚本回读修复
+
+**这次更新后，你会看到**
+
+* **PDF 与 Office 文档正式接入视觉核验通道。** 可选注入 DSH 原生 `ctx.officeKit` 渲染引擎（兼容 `ctx.get('officeKit')`）；当验证器模型声明支持 `image` 模态且宿主具备 `officeKit` + `attachments` 时，`read_artifact` 可对 `.pdf` / `.pptx` / `.ppt` / `.docx` / `.doc` / `.xlsx` / `.xls` 按页或工作表渲染 PNG 图像并返回 `ImageBlock`（支持 `mode` / `pages` / `sheet` / `range` / `dpi`），真正审阅幻灯片与 PDF 排版、文字和图表质量。对 `.pptx` 默认同时返回渲染图与提取文本；大页数或单页超大 PDF 自动分批/降 DPI 重试并提示翻页，渲染失败对 `.pptx` 自动降级回纯文本；缺少视觉能力、宿主未提供 `officeKit` 或遇到不支持的图片格式（如 `.bmp`/`.tiff`）时，门禁明确区分原因并直接停车交人工确认，不再空转收口。
+* **零依赖支持 `.pptx` 与 `.xlsx` 结构化文本解析。** 抽象带大小与解包上限保护的通用 `readZipEntries`（按 Central Directory 读真实压缩长度，容忍 `<a:t/>` / `<a:p/>` / `<row/>` / `<t/>` 等自闭合空标签），`.pptx` 按 `presentation.xml` 真实页序提取页数、画布尺寸（16:9 / 4:3）、每页文案与演讲者备注，`.xlsx` 提取表名、共享字符串与单元格值；纯文本验证器也能直接核验内容。
+* **不再误杀自写校验脚本，中文文件名不再漏检。** 写入脚本后直接以 `python` / `node` / `pwsh` / `bash` 成功执行该脚本本身（exit 0，如 `python verify_ppt.py`）计为对该脚本的有效回读（不误标命令行参数文件，且拒绝 `-c`/`-e` 内联执行与非零退出码）；shell 输出扫描升级为 Unicode 匹配，裸中文相对文件名可正常入账。
+* **全插件深度审查与状态修复。** 路由回退/重试按路由重建 `toolkit`（避免视觉能力串用或读取预算跨重试不重置）；合同歧义、判据异议与待人工确认暂停正确归类为 `stopped`、在 UI 最新行显示琥珀色「目标已暂停」（故障时正确展示「目标发生错误」副标题，不再被 `landed` 误显为绿色「目标已迭代」），并在点播放恢复后自动剥离旧暂停提示；首轮即暂停的 `create_goal` 同样展示暂停行；`tools/replay.mjs` 对齐 `client.js` 全参数；锚点 sidecar 记录 `resolvedQuestionSeq` 防止后续对话重复拼接 `【用户补充确认】`；空锚点不再先 `disarm` 再跳过或写空 sidecar；`read_artifact` 读回状态在各路径持久化回 manifest；诊断日志遵循 `DSH_GOAL_ITERATION_HOME` 并自动建目录。
+
+**使用时注意**
+
+* 图片与 PDF/Office 视觉核验需要验证器模型声明 `image` 输入模态（PDF/Office 逐页渲染还需宿主提供 `officeKit`）；未满足时门禁会明确提示缺失项并保持「目标已达成 · 待人工确认」停车行为。
+* `officeKit` 与 `attachments`、`workspaceChanges` 一样为可选宿主注入，旧宿主与纯单测环境自动降级，无破坏性变更。
+* 本次修改包含 `client.js`，桌面端 DSH 升级后需完全退出宿主进程再重启以加载新前端脚本。
+
+**验证**
+
+* 236 条测试全部通过（在 2.31.0 / 226 条基线上新增 10 条单元测试与端到端集成测试，覆盖 `.pptx`/`.xlsx` OOXML 解析与自闭合 XML 标签容错、自写校验脚本运行回读与非零退出拒绝、裸中文文件名识别、`officeKit` PDF/PPTX 多模态视觉渲染、大文档与单页超大 PDF 自动降级、不支持 `.bmp` 图片防空转收口、路由回退重建 `toolkit`、合同/证据停车归一化及暂停/故障行 UI 状态）；`npm run replay` 回放测试通过；`npm pack --dry-run` 打包检查通过。
+
 ## 2.31.0 — 锚点防劫持与澄清解死锁，迭代反馈升级，接入宿主变更快照与视觉核验
 
 **这次更新后，你会看到**

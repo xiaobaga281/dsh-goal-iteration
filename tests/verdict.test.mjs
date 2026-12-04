@@ -249,7 +249,7 @@ async function* answerTurn(text, finish = 'stop') {
  * A fake cordis context plus a fake goal/session/agent triple.
  * @param reply - verifier text; a function receives the request input.
  */
-function harness({ reply, goal = makeGoal(), events = makeEvents(), config = {}, contract, contractFinish = 'stop', preloadContract, workspaceChanges, attachments, resolveModelInfo } = {}) {
+function harness({ reply, goal = makeGoal(), events = makeEvents(), config = {}, contract, contractFinish = 'stop', preloadContract, workspaceChanges, attachments, officeKit, resolveModelInfo } = {}) {
   // Every fixture reuses goal-1. A contract cached by the previous test would
   // otherwise decide this test's requirements before its own reply is seen.
   rmSync(join(process.env.DSH_GOAL_ITERATION_HOME, 'goal-iteration-contracts'), { recursive: true, force: true })
@@ -303,6 +303,7 @@ function harness({ reply, goal = makeGoal(), events = makeEvents(), config = {},
         agentDefaultModel: undefined,
         workspaceChanges: names.includes('workspaceChanges') ? workspaceChanges : undefined,
         attachments: names.includes('attachments') ? attachments : undefined,
+        officeKit: names.includes('officeKit') ? officeKit : undefined,
         effect(fn) { fn(); return () => {} },
       })
     },
@@ -1994,6 +1995,417 @@ test('a vision-capable verifier reads PNG artifacts via attachments and receives
     assert.equal(sawImageBlock, true, 'tool result message carried an ImageBlock to the vision verifier')
     assert.equal(sawDiffSection, true, 'workspaceChanges summary reached the verifier input')
     assert.equal(h.state.goal.phase, 'complete')
+  } finally {
+    rmSync(cwd, { recursive: true, force: true })
+  }
+})
+
+/** Minimal stored ZIP writer for integration tests of PPTX visual + text auditing. */
+function writeStoredZip(file, entries) {
+  const locals = []
+  const centrals = []
+  let offset = 0
+  for (const [entryName, content] of entries) {
+    const name = Buffer.from(entryName, 'utf8')
+    const data = Buffer.from(content, 'utf8')
+    const local = Buffer.alloc(30)
+    local.writeUInt32LE(0x04034b50, 0)
+    local.writeUInt16LE(20, 4)
+    local.writeUInt32LE(data.length, 18)
+    local.writeUInt32LE(data.length, 22)
+    local.writeUInt16LE(name.length, 26)
+    locals.push(local, name, data)
+
+    const central = Buffer.alloc(46)
+    central.writeUInt32LE(0x02014b50, 0)
+    central.writeUInt16LE(20, 4)
+    central.writeUInt16LE(20, 6)
+    central.writeUInt32LE(data.length, 20)
+    central.writeUInt32LE(data.length, 24)
+    central.writeUInt16LE(name.length, 28)
+    central.writeUInt32LE(offset, 42)
+    centrals.push(central, name)
+    offset += local.length + name.length + data.length
+  }
+  const cdSize = centrals.reduce((sum, b) => sum + b.length, 0)
+  const eocd = Buffer.alloc(22)
+  eocd.writeUInt32LE(0x06054b50, 0)
+  eocd.writeUInt16LE(entries.length, 8)
+  eocd.writeUInt16LE(entries.length, 10)
+  eocd.writeUInt32LE(cdSize, 12)
+  eocd.writeUInt32LE(offset, 16)
+  writeFileSync(file, Buffer.concat([...locals, ...centrals, eocd]))
+}
+
+test('PPTX + PDF + verify_ppt.py pass end-to-end through DSH officeKit visual rendering without false readback errors', async () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'gi-office-vision-'))
+  try {
+    const pyPath = join(cwd, 'verify_ppt.py')
+    const pptPath = join(cwd, '榴见-猫山王产品手册.pptx')
+    const pdfPath = join(cwd, '榴见-猫山王产品手册.pdf')
+    writeFileSync(pyPath, 'print("slides: 2, size: 13.333 x 7.500 in")\n')
+    writeStoredZip(pptPath, [
+      ['ppt/presentation.xml', '<p:presentation><p:sldIdLst><p:sldId id="256" r:id="rId1"/><p:sldId id="257" r:id="rId2"/></p:sldIdLst><p:sldSz cx="12192000" cy="6858000"/></p:presentation>'],
+      ['ppt/_rels/presentation.xml.rels', '<Relationships><Relationship Id="rId1" Target="slides/slide1.xml"/><Relationship Id="rId2" Target="slides/slide2.xml"/></Relationships>'],
+      ['ppt/slides/slide1.xml', '<p:sld><a:p><a:r><a:t>封面：榴见猫山王</a:t></a:r></a:p></p:sld>'],
+      ['ppt/slides/slide2.xml', '<p:sld><a:p><a:r><a:t>第二页：产品参数</a:t></a:r></a:p></p:sld>'],
+    ])
+    writeFileSync(pdfPath, '%PDF-1.7\n%%EOF\n')
+
+    const pyHash = snapshotFile(pyPath).hash
+    const pptHash = snapshotFile(pptPath).hash
+    const pdfHash = snapshotFile(pdfPath).hash
+    const pngStub = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0])
+
+    const events = [
+      { seq: 1, type: 'turn/start', data: { turn: 1 }, cwd },
+      { seq: 2, type: 'user/message', data: { turn: 1, source: { kind: 'goal', round: 1 }, message: { content: [{ type: 'text', text: 'go' }] } } },
+      { seq: 3.1, type: 'tool/call', data: { name: 'write', arguments: JSON.stringify({ file_path: 'verify_ppt.py' }), callId: 'w1' } },
+      { seq: 3.2, type: 'tool/result', data: { callId: 'w1', message: { toolCallId: 'w1', isError: false, content: [{ type: 'text', text: 'ok' }] } } },
+      { seq: 3.3, type: 'tool/call', data: { name: 'bash', arguments: JSON.stringify({ command: 'python verify_ppt.py' }), callId: 'b1' } },
+      { seq: 3.4, type: 'tool/result', data: { callId: 'b1', message: { toolCallId: 'b1', isError: false, exitCode: 0, content: [{ type: 'text', text: 'slides: 2, size: 13.333 x 7.500 in\n榴见-猫山王产品手册.pptx\n榴见-猫山王产品手册.pdf' }] } } },
+      { seq: 3.5, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '已生成产品手册 PPTX 与 PDF 并用 verify_ppt.py 校对' }] } } },
+      { seq: 3.9, type: 'workspace/changes', data: { turn: 1 } },
+      { seq: 4, type: 'turn/end', data: { turn: 1, reason: { kind: 'stop' } } },
+    ]
+
+    const renderCalls = []
+    let attSeq = 0
+    const h = harness({
+      events,
+      resolveModelInfo: async () => ({ inputModalities: ['text', 'image'] }),
+      workspaceChanges: {
+        summary: () => ({
+          turn: 1, cwd, total: 3, added: 1, deleted: 0,
+          files: [
+            { path: 'verify_ppt.py', display: 'verify_ppt.py', added: 1, deleted: 0, binary: false },
+            { path: '榴见-猫山王产品手册.pptx', display: '榴见-猫山王产品手册.pptx', added: 0, deleted: 0, binary: true },
+            { path: '榴见-猫山王产品手册.pdf', display: '榴见-猫山王产品手册.pdf', added: 0, deleted: 0, binary: true },
+          ],
+        }),
+        diff: async () => undefined,
+      },
+      attachments: {
+        imageLimits: { maxImagesPerMessage: 8, maxImageBytes: 5 * 1024 * 1024, maxMessageImageBytes: 20 * 1024 * 1024 },
+        async saveImages(items) {
+          return items.map(item => ({
+            attachmentId: `att-${++attSeq}`,
+            mediaType: item.mediaType,
+            bytes: item.data.byteLength,
+            width: 1280,
+            height: 720,
+          }))
+        },
+      },
+      officeKit: {
+        async renderImages(req, signal) {
+          assert.ok(signal instanceof AbortSignal, 'officeKit.renderImages must receive AbortSignal')
+          const readRes = await req.source.read(signal, 10 * 1024 * 1024)
+          assert.ok(readRes.bytes.byteLength > 0)
+          renderCalls.push({ ext: req.extension, pages: req.pages, dpi: req.dpi })
+          return {
+            pageCount: 2,
+            dpi: req.dpi ?? 144,
+            missingFonts: [],
+            images: [
+              { png: pngStub, width: 1280, height: 720, page: 1 },
+              { png: pngStub, width: 1280, height: 720, page: 2 },
+            ],
+          }
+        },
+      },
+    })
+
+    const imageIdsSeen = []
+    let sawExtractedPptxText = false
+    h.ctx.llm.stream = async function* (req) {
+      h.state.requests = (h.state.requests ?? 0) + 1
+      for (const msg of req?.messages ?? []) {
+        for (const block of Array.isArray(msg.content) ? msg.content : []) {
+          if (block.type === 'image' && block.attachment?.attachmentId) imageIdsSeen.push(block.attachment.attachmentId)
+          if (block.type === 'text' && block.text.includes('封面：榴见猫山王')) sawExtractedPptxText = true
+        }
+      }
+      if (h.state.requests === 1) {
+        // Call read_artifact in parallel on all three tracked artifacts (sorted by path).
+        yield { type: 'tool-call-delta', index: 0, id: 't1', name: 'read_artifact', argumentsDelta: '{"id":"a1"}' }
+        yield { type: 'block-end', index: 0, block: { type: 'tool-call', id: 't1', name: 'read_artifact', arguments: '{"id":"a1"}' } }
+        yield { type: 'tool-call-delta', index: 1, id: 't2', name: 'read_artifact', argumentsDelta: '{"id":"a2"}' }
+        yield { type: 'block-end', index: 1, block: { type: 'tool-call', id: 't2', name: 'read_artifact', arguments: '{"id":"a2"}' } }
+        yield { type: 'tool-call-delta', index: 2, id: 't3', name: 'read_artifact', argumentsDelta: '{"id":"a3"}' }
+        yield { type: 'block-end', index: 2, block: { type: 'tool-call', id: 't3', name: 'read_artifact', arguments: '{"id":"a3"}' } }
+        yield { type: 'finish', reason: { kind: 'tool-calls' } }
+        return
+      }
+      const firstText = req.messages[0].content[0].text
+      const idFor = (name) => {
+        const line = firstText.split('\n').find(l => l.startsWith('- a') && l.includes(name))
+        return /- (a\d+)/.exec(line ?? '')?.[1]
+      }
+      yield* answerTurn(JSON.stringify({
+        passed: true,
+        reason: '已视觉查验 PPTX 与 PDF 全部 2 页排版并核对 verify_ppt.py',
+        anchorHits: [HIT],
+        criteria: [{ id: 'c1', status: 'met', critical: true }],
+        left: [],
+        artifactRefs: [
+          { id: idFor('verify_ppt.py'), hash: pyHash },
+          { id: idFor('.pptx'), hash: pptHash },
+          { id: idFor('.pdf'), hash: pdfHash },
+        ],
+      }))
+    }
+
+    await runTurn(h)
+    assert.deepEqual(renderCalls.map(c => c.ext).sort(), ['pdf', 'pptx'])
+    assert.equal(sawExtractedPptxText, true, 'PPTX visual render also carries extracted OOXML text')
+    assert.ok(imageIdsSeen.length >= 4, 'all rendered PNG pages reached the verifier as ImageBlocks')
+    assert.equal(h.state.goal.phase, 'complete', `goal should complete cleanly, got: ${h.state.goal.objective}`)
+  } finally {
+    rmSync(cwd, { recursive: true, force: true })
+  }
+})
+
+test('officeKit render auto-batches large PDFs on output-too-large and gracefully falls back on PPTX render error', async () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'gi-office-fallback-'))
+  try {
+    const pdfPath = join(cwd, 'big.pdf')
+    const pptPath = join(cwd, 'deck.pptx')
+    writeFileSync(pdfPath, '%PDF-1.7\n')
+    writeStoredZip(pptPath, [
+      ['ppt/slides/slide1.xml', '<p:sld><a:p><a:r><a:t>降级后仍可读到的 PPT 文本</a:t></a:r></a:p></p:sld>'],
+    ])
+    const pdfHash = snapshotFile(pdfPath).hash
+    const pptHash = snapshotFile(pptPath).hash
+    const pngStub = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0])
+    const events = [
+      { seq: 1, type: 'turn/start', data: { turn: 1 }, cwd },
+      { seq: 2, type: 'user/message', data: { turn: 1, source: { kind: 'goal', round: 1 }, message: { content: [{ type: 'text', text: 'go' }] } } },
+      { seq: 3.1, type: 'tool/call', data: { name: 'present', arguments: JSON.stringify({ files: [{ path: 'big.pdf' }, { path: 'deck.pptx' }] }), callId: 'p1' } },
+      { seq: 3.2, type: 'tool/result', data: { callId: 'p1', message: { toolCallId: 'p1', isError: false, content: [{ type: 'text', text: 'ok' }] } } },
+      { seq: 3.3, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '交付 big.pdf 与 deck.pptx' }] } } },
+      { seq: 4, type: 'turn/end', data: { turn: 1, reason: { kind: 'stop' } } },
+    ]
+    const pdfAttempts = []
+    const h = harness({
+      events,
+      resolveModelInfo: async () => ({ inputModalities: ['text', 'image'] }),
+      attachments: {
+        imageLimits: { maxImagesPerMessage: 4 },
+        async saveImage(input) {
+          return { attachmentId: 'att-fb', mediaType: input.mediaType, bytes: input.data.byteLength, width: 800, height: 600 }
+        },
+      },
+      officeKit: {
+        async renderImages(req) {
+          if (req.extension === 'pptx') {
+            const err = new Error('LibreOffice engine unavailable')
+            err.code = 'unavailable'
+            throw err
+          }
+          pdfAttempts.push({ pages: req.pages, dpi: req.dpi })
+          if (req.pages === undefined) {
+            const err = new Error('too many pages')
+            err.code = 'output-too-large'
+            throw err
+          }
+          return {
+            pageCount: 20,
+            dpi: req.dpi,
+            missingFonts: [],
+            images: req.pages.map(p => ({ png: pngStub, width: 800, height: 600, page: p })),
+          }
+        },
+      },
+    })
+    let sawPaginationHint = false
+    let sawPptFallbackText = false
+    h.ctx.llm.stream = async function* (req) {
+      h.state.requests = (h.state.requests ?? 0) + 1
+      for (const msg of req?.messages ?? []) {
+        for (const block of Array.isArray(msg.content) ? msg.content : []) {
+          if (block.type === 'text' && block.text.includes('共 20 页，本批已渲染第 1, 2, 3, 4 页')) sawPaginationHint = true
+          if (block.type === 'text' && block.text.includes('降级后仍可读到的 PPT 文本')) sawPptFallbackText = true
+        }
+      }
+      if (h.state.requests === 1) {
+        yield { type: 'tool-call-delta', index: 0, id: 'r1', name: 'read_artifact', argumentsDelta: '{"id":"a1"}' }
+        yield { type: 'block-end', index: 0, block: { type: 'tool-call', id: 'r1', name: 'read_artifact', arguments: '{"id":"a1"}' } }
+        yield { type: 'tool-call-delta', index: 1, id: 'r2', name: 'read_artifact', argumentsDelta: '{"id":"a2"}' }
+        yield { type: 'block-end', index: 1, block: { type: 'tool-call', id: 'r2', name: 'read_artifact', arguments: '{"id":"a2"}' } }
+        yield { type: 'finish', reason: { kind: 'tool-calls' } }
+        return
+      }
+      const firstText = req.messages[0].content[0].text
+      const idFor = (name) => /- (a\d+)/.exec(firstText.split('\n').find(l => l.startsWith('- a') && l.includes(name)) ?? '')?.[1]
+      yield* answerTurn(JSON.stringify({
+        passed: true,
+        reason: '已渲染 PDF 首页批并核验 PPTX 降级文本',
+        anchorHits: [HIT],
+        criteria: [{ id: 'c1', status: 'met', critical: true }],
+        left: [],
+        artifactRefs: [
+          { id: idFor('big.pdf'), hash: pdfHash },
+          { id: idFor('deck.pptx'), hash: pptHash },
+        ],
+      }))
+    }
+    await runTurn(h)
+    assert.equal(pdfAttempts.length, 2, 'PDF retries once with bounded page batch after output-too-large')
+    assert.deepEqual(pdfAttempts[1].pages, [1, 2, 3, 4])
+    assert.equal(sawPaginationHint, true)
+    assert.equal(sawPptFallbackText, true)
+    assert.equal(h.state.goal.phase, 'complete')
+  } finally {
+    rmSync(cwd, { recursive: true, force: true })
+  }
+})
+
+test('falling back from a text-only configured route to a vision session route rebuilds the toolkit with vision enabled', async () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'gi-route-vision-fb-'))
+  try {
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0])
+    writeFileSync(join(cwd, 'shot.png'), png)
+    const hash = snapshotFile(join(cwd, 'shot.png')).hash
+    const events = [
+      ...artifactEvents(cwd, 1, 'shot.png'),
+      { seq: 0.5, type: 'request/header', data: { header: { config: { provider: 'vision-prov', model: 'vision-m' } } } },
+    ]
+    let sawImageOnFallback = false
+    const h = harness({
+      events,
+      config: { provider: 'text-prov', model: 'text-m' },
+      resolveModelInfo: async (provider) => ({
+        inputModalities: provider === 'vision-prov' ? ['text', 'image'] : ['text'],
+      }),
+      attachments: {
+        imageLimits: { maxImageBytes: 1024 * 1024 },
+        async saveImage(input) {
+          return { attachmentId: 'att-fb-img', mediaType: input.mediaType, bytes: input.data.byteLength, width: 64, height: 64 }
+        },
+      },
+    })
+    h.ctx.llm.stream = async function* (req) {
+      if (req.provider === 'text-prov') {
+        const err = new Error('text route down')
+        err.routeUnreachable = true
+        throw err
+      }
+      h.state.fbCalls = (h.state.fbCalls ?? 0) + 1
+      for (const msg of req.messages ?? []) {
+        if (Array.isArray(msg.content) && msg.content.some(b => b.type === 'image' && b.attachment?.attachmentId === 'att-fb-img')) {
+          sawImageOnFallback = true
+        }
+      }
+      if (h.state.fbCalls === 1) {
+        yield* toolTurn('read_artifact', '{"id":"a1"}', 'vfb1')
+        return
+      }
+      yield* answerTurn(JSON.stringify({
+        passed: true,
+        reason: '回退到视觉路由后已查看 shot.png',
+        anchorHits: [HIT],
+        criteria: [{ id: 'c1', status: 'met', critical: true }],
+        left: [],
+        artifactRefs: [{ id: 'a1', hash }],
+      }))
+    }
+    await runTurn(h)
+    assert.equal(sawImageOnFallback, true, 'fallback vision route must get a fresh vision-capable toolkit')
+    assert.equal(h.state.goal.phase, 'complete')
+  } finally {
+    rmSync(cwd, { recursive: true, force: true })
+  }
+})
+
+test('1-page oversized PDF falls back down to page [1] @ 96 DPI and unsupported BMP image parks directly without closure loop', async () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'gi-edge-visual-'))
+  try {
+    const pdfPath = join(cwd, 'poster.pdf')
+    const bmpPath = join(cwd, 'raw.bmp')
+    writeFileSync(pdfPath, '%PDF-1.7\n')
+    writeFileSync(bmpPath, Buffer.from([0x42, 0x4d, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]))
+    const pdfHash = snapshotFile(pdfPath).hash
+    const bmpHash = snapshotFile(bmpPath).hash
+    const pngStub = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0])
+
+    // 1-page PDF rejects all-pages (output-too-large) and rejects [1,2,3,4] / [1,2] (out-of-range), succeeds on [1] @ 96 DPI.
+    const pdfEvents = [
+      { seq: 1, type: 'turn/start', data: { turn: 1 }, cwd },
+      { seq: 2, type: 'user/message', data: { turn: 1, source: { kind: 'goal', round: 1 }, message: { content: [{ type: 'text', text: 'go' }] } } },
+      { seq: 3.1, type: 'tool/call', data: { name: 'present', arguments: JSON.stringify({ files: [{ path: 'poster.pdf' }] }), callId: 'p1' } },
+      { seq: 3.2, type: 'tool/result', data: { callId: 'p1', message: { toolCallId: 'p1', isError: false, content: [{ type: 'text', text: 'ok' }] } } },
+      { seq: 3.3, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '交付 poster.pdf' }] } } },
+      { seq: 4, type: 'turn/end', data: { turn: 1, reason: { kind: 'stop' } } },
+    ]
+    const seenPdfPages = []
+    const hPdf = harness({
+      events: pdfEvents,
+      resolveModelInfo: async () => ({ inputModalities: ['text', 'image'] }),
+      attachments: {
+        imageLimits: { maxImagesPerMessage: 4 },
+        async saveImages(items) {
+          return items.map(item => ({ attachmentId: 'att-p1', mediaType: item.mediaType, bytes: item.data.byteLength, width: 600, height: 800 }))
+        },
+      },
+      officeKit: {
+        async renderImages(req) {
+          seenPdfPages.push({ pages: req.pages, dpi: req.dpi })
+          if (req.pages === undefined) {
+            const err = new Error('output too large'); err.code = 'output-too-large'; throw err
+          }
+          if (req.pages.some(p => p > 1)) {
+            const err = new Error('page out of range'); err.code = 'invalid-request'; throw err
+          }
+          return { pageCount: 1, dpi: req.dpi, missingFonts: [], images: [{ png: pngStub, width: 600, height: 800, page: 1 }] }
+        },
+      },
+    })
+    hPdf.ctx.llm.stream = async function* () {
+      hPdf.state.n = (hPdf.state.n ?? 0) + 1
+      if (hPdf.state.n === 1) { yield* toolTurn('read_artifact', '{"id":"a1"}', 't1'); return }
+      yield* answerTurn(JSON.stringify({
+        passed: true, reason: '已渲染单页 poster.pdf', anchorHits: [HIT],
+        criteria: [{ id: 'c1', status: 'met', critical: true }], left: [],
+        artifactRefs: [{ id: 'a1', hash: pdfHash }],
+      }))
+    }
+    await runTurn(hPdf)
+    assert.deepEqual(seenPdfPages.at(-1), { pages: [1], dpi: 96 })
+    assert.equal(hPdf.state.goal.phase, 'complete')
+
+    // Unsupported BMP image under visionCapable verifier parks directly for human review (no wasted closure retry).
+    const bmpEvents = [
+      { seq: 1, type: 'turn/start', data: { turn: 1 }, cwd },
+      { seq: 2, type: 'user/message', data: { turn: 1, source: { kind: 'goal', round: 1 }, message: { content: [{ type: 'text', text: 'go' }] } } },
+      { seq: 3.1, type: 'tool/call', data: { name: 'present', arguments: JSON.stringify({ files: [{ path: 'raw.bmp' }] }), callId: 'p2' } },
+      { seq: 3.2, type: 'tool/result', data: { callId: 'p2', message: { toolCallId: 'p2', isError: false, content: [{ type: 'text', text: 'ok' }] } } },
+      { seq: 3.3, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '交付 raw.bmp' }] } } },
+      { seq: 4, type: 'turn/end', data: { turn: 1, reason: { kind: 'stop' } } },
+    ]
+    const hBmp = harness({
+      goal: makeGoal({ id: 'goal-bmp' }),
+      events: bmpEvents,
+      resolveModelInfo: async () => ({ inputModalities: ['text', 'image'] }),
+      attachments: {
+        imageLimits: { maxImageBytes: 1024 * 1024 },
+        async saveImage(input) { return { attachmentId: 'never', mediaType: input.mediaType, bytes: 0, width: 1, height: 1 } },
+      },
+    })
+    let bmpStreamCalls = 0
+    hBmp.ctx.llm.stream = async function* () {
+      bmpStreamCalls += 1
+      if (bmpStreamCalls === 1) { yield* toolTurn('read_artifact', '{"id":"a1"}', 'b1'); return }
+      yield* answerTurn(JSON.stringify({
+        passed: true, reason: 'BMP 格式不支持视觉读图，待人工确认', anchorHits: [HIT],
+        criteria: [{ id: 'c1', status: 'met', critical: true }], left: [],
+        artifactRefs: [{ id: 'a1', hash: bmpHash }],
+      }))
+    }
+    await runTurn(hBmp)
+    assert.equal(bmpStreamCalls, 2, 'must NOT trigger a closure retry after BMP format failure')
+    assert.equal(hBmp.state.goal.phase, 'paused')
+    assert.match(hBmp.state.goal.objective, /格式或大小不受当前视觉通道支持/)
   } finally {
     rmSync(cwd, { recursive: true, force: true })
   }
