@@ -1,6 +1,6 @@
 {
   "name": "dsh-goal-iteration",
-  "version": "2.30.1",
+  "version": "2.31.0",
   "description": "目标自迭代：以用户原话锚点为不可改写基准，先用独立合同拆出验收项，再由验证器逐条对照证据判决；通过才收工，未通过自动续轮。 · Goal self-iteration: the user's own words stay verbatim, an independent contract fixes the acceptance items, and a verifier judges evidence against it before completing or continuing.",
   "type": "module",
   "main": "./index.js",

@@ -85,6 +85,100 @@ function isWriteCommand(command) {
   return writers.test(text)
 }
 
+/** A command that intentionally deletes or renames a file. */
+function isDeleteCommand(command) {
+  const text = String(command ?? '').toLowerCase()
+  const at = '(?:^|&&|\\|\\||;|\\n)'
+  const deleters = new RegExp(`${at}\\s*(?:rm|del|erase|remove-item|ri|unlink|mv|move-item|rename-item|ren)\\b`)
+  return deleters.test(text)
+}
+
+/**
+ * `str_replace_editor` is a multi-command tool in DSH: `view` is a pure read,
+ * while `create`, `str_replace`, `insert`, and `undo_edit` mutate the file.
+ */
+function isStrReplaceView(name, args) {
+  if (name !== 'str_replace_editor') return false
+  const cmd = String(parseArgs(args).command ?? '').trim().toLowerCase()
+  return cmd === 'view'
+}
+
+/**
+ * Normalized tool calls inside one turn, covering both native `tool/call`
+ * events and PTC inner calls (`tool/ptc-dispatch-start`).
+ */
+function turnCalls(events, turn) {
+  const start = turnStart(events, turn)
+  const end = turnEnd(events, turn)
+  if (start < 0) return []
+  const out = []
+  for (const event of events) {
+    if (event.seq <= start) continue
+    if (end >= 0 && event.seq > end) break
+    if (event.type === 'tool/call') {
+      out.push({
+        seq: event.seq,
+        name: String(event.data?.name ?? '').toLowerCase(),
+        arguments: event.data?.arguments,
+        callId: event.data?.callId,
+      })
+    } else if (event.type === 'tool/ptc-dispatch-start') {
+      out.push({
+        seq: event.seq,
+        name: String(event.data?.name ?? '').toLowerCase(),
+        arguments: event.data?.arguments,
+        callId: event.data?.subCallId ?? event.data?.callId,
+      })
+    }
+  }
+  return out
+}
+
+/** Normalized tool results keyed by call id for native and PTC calls. */
+function turnResults(events, turn) {
+  const start = turnStart(events, turn)
+  const end = turnEnd(events, turn)
+  const results = new Map()
+  if (start < 0) return results
+  for (const event of events) {
+    if (event.seq <= start) continue
+    if (end >= 0 && event.seq > end) break
+    if (event.type === 'tool/result') {
+      const id = event.data?.message?.toolCallId ?? event.data?.message?.callId ?? event.data?.callId
+      if (typeof id === 'string') results.set(id, event.data?.message)
+    } else if (event.type === 'tool/ptc-dispatch-end') {
+      const id = event.data?.subCallId ?? event.data?.callId
+      if (typeof id === 'string') {
+        results.set(id, {
+          name: event.data?.name,
+          isError: event.data?.isError === true,
+          exitCode: event.data?.exitCode,
+          content: Array.isArray(event.data?.content)
+            ? event.data.content
+            : (typeof event.data?.output === 'string' ? [{ type: 'text', text: event.data.output }] : []),
+        })
+      }
+    }
+  }
+  return results
+}
+
+/** Identify supported raster image bytes by magic signature (aligned with DSH `read_image`). */
+export function sniffImageMediaType(data) {
+  if (!(data instanceof Uint8Array) || data.byteLength < 12) return undefined
+  if (data[0] === 0x89 && data[1] === 0x50 && data[2] === 0x4e && data[3] === 0x47
+    && data[4] === 0x0d && data[5] === 0x0a && data[6] === 0x1a && data[7] === 0x0a) {
+    return 'image/png'
+  }
+  if (data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff) return 'image/jpeg'
+  const head6 = Buffer.from(data.subarray(0, 6)).toString('ascii')
+  if (head6 === 'GIF87a' || head6 === 'GIF89a') return 'image/gif'
+  const head4 = Buffer.from(data.subarray(0, 4)).toString('ascii')
+  const webp = Buffer.from(data.subarray(8, 12)).toString('ascii')
+  if (head4 === 'RIFF' && webp === 'WEBP') return 'image/webp'
+  return undefined
+}
+
 /**
  * A command that actually runs a check. `echo test` is not a verification: a
  * bare word match would let a round print the word and call it a test run.
@@ -238,27 +332,69 @@ function pathsOfCall(name, args) {
  */
 export function collectWrites(events, turn, root, opts = {}) {
   const writeTools = new Set((opts.writeTools ?? DEFAULT_WRITE_TOOLS).map(item => item.toLowerCase()))
-  const start = turnStart(events, turn)
-  const end = turnEnd(events, turn)
-  if (start < 0) return []
+  const calls = turnCalls(events, turn)
+  if (calls.length === 0) return []
   const out = []
-  for (const event of events) {
-    if (event.seq <= start) continue
-    if (end >= 0 && event.seq > end) break
-    if (event.type !== 'tool/call') continue
-    const name = String(event.data?.name ?? '').toLowerCase()
-    if (!writeTools.has(name)) continue
-    for (const raw of pathsOfCall(name, event.data?.arguments)) {
+  for (const call of calls) {
+    if (!writeTools.has(call.name)) continue
+    if (isStrReplaceView(call.name, call.arguments)) continue
+    for (const raw of pathsOfCall(call.name, call.arguments)) {
       const path = resolveArtifactPath(root, raw)
       if (path === '') continue
       // Untrackable by design: a secret, a cache/build directory, or a path
       // outside the workspace. Keeping them out of `writes` also keeps the
       // gate from demanding a manifest entry that the scanner will never make.
       if (isSecretPath(path) || isIgnoredPath(path, root) || !withinRoot(root, path)) continue
-      out.push({ path, tool: name, seq: event.seq })
+      out.push({ path, tool: call.name, seq: call.seq })
     }
   }
   return dedupeByPath(out)
+}
+
+/**
+ * Paths intentionally deleted or moved away by an explicit tool call in this
+ * turn (`apply_patch` Delete/Move, or shell `rm`/`mv`/`Remove-Item`).
+ */
+export function collectDeletes(events, turn, root, opts = {}) {
+  const shellTools = new Set((opts.shellTools ?? DEFAULT_SHELL_TOOLS).map(item => item.toLowerCase()))
+  const calls = turnCalls(events, turn)
+  if (calls.length === 0) return new Set()
+  const results = turnResults(events, turn)
+  const deleted = new Set()
+  for (const call of calls) {
+    const message = results.get(call.callId)
+    if (message !== undefined && message.isError === true) continue
+    if (call.name === 'apply_patch') {
+      const value = parseArgs(call.arguments)
+      const patch = [value.patch, value.input, value.diff, value.content]
+        .filter(item => typeof item === 'string').join('\n')
+      for (const match of patch.matchAll(/^\*\*\* Delete File:\s*(.+)$/gm)) {
+        const path = resolveArtifactPath(root, match[1].trim())
+        if (path !== '') deleted.add(pathKey(path))
+      }
+      // `*** Update File: old` followed by `*** Move to: new` deletes `old`.
+      let lastUpdated = ''
+      for (const line of patch.split('\n')) {
+        const upd = /^\*\*\* Update File:\s*(.+)$/.exec(line)
+        if (upd) { lastUpdated = upd[1].trim(); continue }
+        const mov = /^\*\*\* Move to:\s*(.+)$/.exec(line)
+        if (mov && lastUpdated !== '') {
+          const oldPath = resolveArtifactPath(root, lastUpdated)
+          const newPath = resolveArtifactPath(root, mov[1].trim())
+          if (oldPath !== '' && pathKey(oldPath) !== pathKey(newPath)) deleted.add(pathKey(oldPath))
+          lastUpdated = ''
+        }
+      }
+    } else if (shellTools.has(call.name) && message !== undefined && message !== null) {
+      const command = commandOf(call.arguments)
+      if (!isDeleteCommand(command)) continue
+      for (const raw of pathsInCommand(command)) {
+        const path = resolveArtifactPath(root, raw)
+        if (path !== '') deleted.add(pathKey(path))
+      }
+    }
+  }
+  return deleted
 }
 
 function dedupeByPath(items) {
@@ -326,102 +462,87 @@ function pathsInCommand(command) {
 export function collectReadbacks(events, turn, root, opts = {}) {
   const readTools = new Set((opts.readTools ?? DEFAULT_READ_TOOLS).map(item => item.toLowerCase()))
   const shellTools = new Set((opts.shellTools ?? DEFAULT_SHELL_TOOLS).map(item => item.toLowerCase()))
-  const start = turnStart(events, turn)
-  const end = turnEnd(events, turn)
-  if (start < 0) return []
+  const calls = turnCalls(events, turn)
+  if (calls.length === 0) return []
   const out = []
-  // A failed read is not a read-back. Results are keyed by call id: a read
-  // tool call with no result is left alone because partial transcripts exist,
-  // but a shell command needs a result, and any `isError` cancels the read.
-  const results = new Map()
-  for (const event of events) {
-    if (event.seq <= start) continue
-    if (end >= 0 && event.seq > end) break
-    if (event.type !== 'tool/result') continue
-    const id = event.data?.message?.toolCallId ?? event.data?.message?.callId ?? event.data?.callId
-    if (typeof id === 'string') results.set(id, event.data?.message)
-  }
-  for (const event of events) {
-    if (event.seq <= start) continue
-    if (end >= 0 && event.seq > end) break
-    if (event.type !== 'tool/call') continue
-    const name = String(event.data?.name ?? '').toLowerCase()
-    const message = results.get(event.data?.callId)
+  const results = turnResults(events, turn)
+  for (const call of calls) {
+    const message = results.get(call.callId)
     if (message !== undefined && message.isError === true) continue
-    if (readTools.has(name)) {
-      for (const raw of pathsOfCall(name, event.data?.arguments)) {
+    if (readTools.has(call.name) || isStrReplaceView(call.name, call.arguments)) {
+      for (const raw of pathsOfCall(call.name, call.arguments)) {
         const path = resolveArtifactPath(root, raw)
-        if (path !== '') out.push({ path, tool: name, seq: event.seq, kind: 'read' })
+        if (path !== '') out.push({ path, tool: call.name, seq: call.seq, kind: 'read' })
       }
-    } else if (shellTools.has(name)) {
+    } else if (shellTools.has(call.name)) {
       // A command with no result did not finish; it cannot certify a file.
       if (message === undefined || message === null) continue
-      const command = commandOf(event.data?.arguments)
+      const command = commandOf(call.arguments)
       if (!isReadCommand(command)) continue
-      const named = [...pathsOfCall(name, event.data?.arguments), ...pathsInCommand(command)]
+      const named = [...pathsOfCall(call.name, call.arguments), ...pathsInCommand(command)]
       for (const raw of named) {
         const path = resolveArtifactPath(root, raw)
-        if (path !== '') out.push({ path, tool: name, seq: event.seq, kind: 'command', command })
+        if (path !== '') out.push({ path, tool: call.name, seq: call.seq, kind: 'command', command })
       }
     }
   }
   return out
 }
 
-/** Files a turn surfaced without a write tool: an explicit `present` call, or a
- * successful shell result that names an output file. Python/docx builders are
- * the normal case here — the write happens inside the script, not in a tool
- * call the scanner can see. These are candidates, not writes; the pass gate
- * still requires a read-back before they can support a verdict. */
+/** Files a turn surfaced without a write tool: an explicit `present` call, a
+ * durable `deliverables/presented` event, or a successful shell result that
+ * names an output file. Python/docx builders are the normal case here — the
+ * write happens inside the script, not in a tool call the scanner can see. */
 export function collectObserved(events, turn, root, opts = {}) {
   const shellTools = new Set((opts.shellTools ?? DEFAULT_SHELL_TOOLS).map(item => item.toLowerCase()))
   const presentTools = new Set((opts.presentTools ?? DEFAULT_PRESENT_TOOLS).map(item => item.toLowerCase()))
   const start = turnStart(events, turn)
   const end = turnEnd(events, turn)
   if (start < 0) return []
-  const results = new Map()
-  for (const event of events) {
-    if (event.seq <= start) continue
-    if (end >= 0 && event.seq > end) break
-    if (event.type !== 'tool/result') continue
-    const id = event.data?.message?.toolCallId ?? event.data?.message?.callId ?? event.data?.callId
-    if (typeof id === 'string') results.set(id, event.data?.message)
-  }
+  const calls = turnCalls(events, turn)
+  const results = turnResults(events, turn)
   const seen = new Map()
-  for (const event of events) {
-    if (event.seq <= start) continue
-    if (end >= 0 && event.seq > end) break
-    if (event.type !== 'tool/call') continue
-    const name = String(event.data?.name ?? '').toLowerCase()
-    if (!shellTools.has(name) && !presentTools.has(name)) continue
-    const message = results.get(event.data?.callId)
+  const record = (rawPath, seq, presented) => {
+    const path = resolveArtifactPath(root, rawPath)
+    if (path === '') return
+    if (isSecretPath(path) || isIgnoredPath(path, root) || !withinRoot(root, path)) return
+    try {
+      if (!statSync(path).isFile()) return
+    } catch { return }
+    const key = pathKey(path)
+    const previous = seen.get(key)
+    seen.set(key, {
+      path,
+      seq,
+      presented: previous?.presented === true || presented,
+    })
+  }
+  for (const call of calls) {
+    if (!shellTools.has(call.name) && !presentTools.has(call.name)) continue
+    const message = results.get(call.callId)
     if (message === undefined || message === null) continue
     if (message.isError === true) continue
     const raw = []
-    if (presentTools.has(name)) raw.push(...pathsOfCall(name, event.data?.arguments))
-    if (shellTools.has(name) && message !== undefined && message !== null) {
-      raw.push(...pathsOfCall(name, event.data?.arguments))
+    if (presentTools.has(call.name)) raw.push(...pathsOfCall(call.name, call.arguments))
+    if (shellTools.has(call.name)) {
+      raw.push(...pathsOfCall(call.name, call.arguments))
       raw.push(...pathsInCommand(textOfMessage(message)))
       // A writer that prints only "written" still named its target in the
       // command. Treat that path as observed, not as a write: the pass gate
       // must still see a read-back before it can certify the file.
-      const command = commandOf(event.data?.arguments)
+      const command = commandOf(call.arguments)
       if (isWriteCommand(command)) raw.push(...pathsInCommand(command))
     }
-    for (const item of raw) {
-      const path = resolveArtifactPath(root, item)
-      if (path === '') continue
-      if (isSecretPath(path) || isIgnoredPath(path, root) || !withinRoot(root, path)) continue
-      try {
-        if (!statSync(path).isFile()) continue
-      } catch { continue }
-      const key = pathKey(path)
-      const previous = seen.get(key)
-      seen.set(key, {
-        path,
-        seq: event.seq,
-        presented: previous?.presented === true || presentTools.has(name),
-      })
+    for (const item of raw) record(item, call.seq, presentTools.has(call.name))
+  }
+  // Native `dsh-tool-present` also writes `deliverables/presented` with
+  // already-resolved file paths.
+  for (const event of events) {
+    if (event.seq <= start) continue
+    if (end >= 0 && event.seq > end) break
+    if (event.type !== 'deliverables/presented') continue
+    for (const file of Array.isArray(event.data?.files) ? event.data.files : []) {
+      if (typeof file?.path === 'string') record(file.path, event.seq, true)
     }
   }
   return [...seen.values()]
@@ -429,44 +550,38 @@ export function collectObserved(events, turn, root, opts = {}) {
 
 /**
  * Runtime checks the round actually ran: shell command, exit signal, output
- * hash and round. Only evidence the round itself produced is kept; the verifier
- * can never invent a command here.
+ * hash, bounded output tail, and round. Only evidence the round itself
+ * produced is kept; the verifier can never invent a command here.
  */
 export function collectChecks(events, turn, opts = {}) {
   const shellTools = new Set((opts.shellTools ?? DEFAULT_SHELL_TOOLS).map(item => item.toLowerCase()))
-  const start = turnStart(events, turn)
-  const end = turnEnd(events, turn)
-  if (start < 0) return []
-  const results = new Map()
-  for (const event of events) {
-    if (event.seq <= start) continue
-    if (end >= 0 && event.seq > end) break
-    if (event.type !== 'tool/result') continue
-    const id = event.data?.message?.toolCallId ?? event.data?.message?.callId ?? event.data?.callId
-    if (typeof id === 'string') results.set(id, event.data?.message)
-  }
+  const calls = turnCalls(events, turn)
+  if (calls.length === 0) return []
+  const results = turnResults(events, turn)
   const out = []
-  for (const event of events) {
-    if (event.seq <= start) continue
-    if (end >= 0 && event.seq > end) break
-    if (event.type !== 'tool/call') continue
-    const name = String(event.data?.name ?? '').toLowerCase()
-    if (!shellTools.has(name)) continue
-    const command = commandOf(event.data?.arguments)
+  for (const call of calls) {
+    if (!shellTools.has(call.name)) continue
+    const command = commandOf(call.arguments)
     if (command.trim() === '') continue
-    const message = results.get(event.data?.callId)
+    const message = results.get(call.callId)
     // A call with no result did not run (or its result is outside this turn);
     // treating it as "ok" would let a write borrow a command it never finished.
     if (message === undefined || message === null) continue
     const exitCode = typeof message.exitCode === 'number' ? message.exitCode : undefined
     const ok = message.isError !== true && (exitCode === undefined || exitCode === 0)
+    const rawOutput = textOfMessage(message)
+    const trimmed = rawOutput.trim()
+    const outputTail = trimmed === ''
+      ? ''
+      : (trimmed.length > 320 ? `…${trimmed.slice(-320)}` : trimmed).replace(/\r\n/g, '\n')
     out.push({
       command: command.slice(0, 500),
       ok,
       exitCode,
-      outputHash: shortHash(textOfMessage(message)),
+      outputHash: shortHash(rawOutput),
+      ...(outputTail !== '' ? { outputTail } : {}),
       round: opts.round ?? turn,
-      seq: event.seq,
+      seq: call.seq,
     })
   }
   return out.slice(-8)
@@ -629,6 +744,68 @@ export function readArtifactText(path, maxChars = 4000) {
 }
 
 /**
+ * Targeted slice reader for `read_artifact`: supports line-range (`lineStart` /
+ * `lineEnd`), case-insensitive `query` search (with ±2 context lines), or
+ * classic `offset` / `limit` slicing. Bounded to prevent reading giant files.
+ */
+export function readArtifactSlice(path, { offset = 0, limit = 4000, lineStart, lineEnd, query } = {}) {
+  const hasQuery = typeof query === 'string' && query.trim() !== ''
+  const hasLines = Number.isFinite(Number(lineStart)) && Number(lineStart) >= 1
+  if (hasQuery || hasLines) {
+    const full = readArtifactText(path, 200000)
+    if (full === undefined) return undefined
+    const lines = full.text.split('\n')
+    if (hasQuery) {
+      const needle = query.trim().toLowerCase()
+      const matched = new Set()
+      for (let i = 0; i < lines.length; i += 1) {
+        if (lines[i].toLowerCase().includes(needle)) {
+          for (let j = Math.max(0, i - 2); j <= Math.min(lines.length - 1, i + 2); j += 1) matched.add(j)
+        }
+      }
+      if (matched.size === 0) {
+        return { text: `（未找到包含「${query.trim()}」的行；文件共 ${lines.length} 行）`, truncated: full.truncated, mode: 'query' }
+      }
+      const ordered = [...matched].sort((a, b) => a - b)
+      const out = []
+      let prev = -2
+      for (const idx of ordered) {
+        if (idx > prev + 1 && prev >= 0) out.push('…')
+        out.push(`${idx + 1}: ${lines[idx]}`)
+        prev = idx
+      }
+      const joined = out.join('\n')
+      return {
+        text: joined.length > limit ? joined.slice(0, limit) : joined,
+        truncated: full.truncated || joined.length > limit,
+        mode: 'query',
+      }
+    }
+    const startIdx = Math.max(0, Math.floor(Number(lineStart)) - 1)
+    const endIdx = Number.isFinite(Number(lineEnd)) && Number(lineEnd) >= Number(lineStart)
+      ? Math.min(lines.length, Math.floor(Number(lineEnd)))
+      : Math.min(lines.length, startIdx + 120)
+    if (startIdx >= lines.length) return { text: '', truncated: false, mode: 'lines', eof: true, totalLines: lines.length }
+    const joined = lines.slice(startIdx, endIdx).map((line, i) => `${startIdx + i + 1}: ${line}`).join('\n')
+    return {
+      text: joined.length > limit ? joined.slice(0, limit) : joined,
+      truncated: full.truncated || endIdx < lines.length || joined.length > limit,
+      mode: 'lines',
+      totalLines: lines.length,
+    }
+  }
+  const text = readArtifactText(path, offset + limit)
+  if (text === undefined) return undefined
+  const raw = text.text.slice(offset, offset + limit)
+  if (raw === '') return { text: '', truncated: false, mode: 'offset', eof: true }
+  return {
+    text: raw,
+    truncated: offset > 0 || text.truncated || offset + limit < text.text.length,
+    mode: 'offset',
+  }
+}
+
+/**
  * Build the manifest for this round and reconcile it with the previous one.
  *
  * `fresh` means the file's current bytes were observed in this round (written
@@ -636,12 +813,28 @@ export function readArtifactText(path, maxChars = 4000) {
  * audited turn — or was deleted — becomes `stale`/`missing`, which is the whole
  * point: the ledger is not the file.
  */
-export function scanArtifacts({ events, turn, root, previous, anchor, carried, focus, round, opts = {} }) {
+export function scanArtifacts({ events, turn, root, previous, anchor, carried, focus, round, workspaceChangedFiles, opts = {} }) {
   const writes = collectWrites(events, turn, root, opts)
   const readbacks = collectReadbacks(events, turn, root, opts)
   const observed = collectObserved(events, turn, root, opts)
+  const deletedByTool = collectDeletes(events, turn, root, opts)
   const written = new Set(writes.map(item => pathKey(item.path)))
   const observedByPath = new Map(observed.map(item => [pathKey(item.path), item]))
+  // Host-native `dsh-workspace-changes` catches script/redirection/PTC writes
+  // that regex scanning of shell commands cannot see. Merge any existing
+  // changed files inside the workspace so they are tracked as relevant.
+  const wsChanged = new Set()
+  for (const file of Array.isArray(workspaceChangedFiles) ? workspaceChangedFiles : []) {
+    const raw = typeof file === 'string' ? file : file?.path
+    const path = resolveArtifactPath(root, raw)
+    if (path === '' || isSecretPath(path) || isIgnoredPath(path, root) || !withinRoot(root, path)) continue
+    try {
+      if (!statSync(path).isFile()) continue
+    } catch { continue }
+    const key = pathKey(path)
+    wsChanged.add(key)
+    if (!observedByPath.has(key)) observedByPath.set(key, { path, seq: turnEnd(events, turn), presented: false, workspaceChanged: true })
+  }
   const readSeq = new Map()
   for (const item of readbacks) {
     const key = pathKey(item.path)
@@ -671,11 +864,17 @@ export function scanArtifacts({ events, turn, root, previous, anchor, carried, f
     const write = writes.find(item => pathKey(item.path) === key)
     const seen = observedByPath.get(key)
     const stat = snapshotFile(path)
+    // An intentionally deleted temporary/renamed file (via explicit delete/move
+    // tool call) that was never presented and is not named by the anchor/ledger
+    // should not permanently lock the goal in `ARTIFACT_MISSING`.
+    if (stat === undefined && deletedByTool.has(key) && old?.presented !== true && !namesPath(context, path)) {
+      continue
+    }
     const kind = classifyArtifact(path)
     // Once tracked, an artifact stays relevant: it is part of the accumulated
     // result, and a file going stale after its round is exactly the regression
     // this audit exists to catch. Current focus only adds new relevance.
-    const relevant = old?.relevant === true || written.has(key) || seen?.presented === true || namesPath(context, path)
+    const relevant = old?.relevant === true || written.has(key) || wsChanged.has(key) || seen?.presented === true || namesPath(context, path)
     // The last (and penultimate) round refreshes every relevant text/HTML/DOCX
     // artifact, not just the change set: a file nothing touched this round is
     // exactly the one a stale audit would otherwise trust on old evidence.
@@ -685,13 +884,13 @@ export function scanArtifacts({ events, turn, root, previous, anchor, carried, f
     // Without a write, any read this round is a valid read-back.
     const readThis = forcedRead
       || (write === undefined ? readSeq.has(key) : (readSeq.get(key) ?? -1) > write.seq)
-    const commandVerified = write !== undefined
-      && successfulChecks.some(item => item.seq > write.seq)
+    const commandVerified = (write !== undefined || wsChanged.has(key))
+      && successfulChecks.some(item => write === undefined || item.seq > write.seq)
     let status
     if (stat === undefined) status = 'missing'
     else if (stat.hash === undefined) status = 'unreadable'
     else if (kind === 'image' || kind === 'binary') status = 'unreadable'
-    else if (written.has(key)) status = 'fresh'
+    else if (written.has(key) || wsChanged.has(key)) status = 'fresh'
     else if (old === undefined || old.hash === undefined) status = readThis ? 'fresh' : 'unchecked'
     else if (readThis) status = 'fresh'
     else if (old.hash !== stat.hash) status = 'stale'
@@ -700,11 +899,12 @@ export function scanArtifacts({ events, turn, root, previous, anchor, carried, f
       id: old?.id ?? `a${manifest.length + 1}`,
       path,
       kind,
-      round: write?.seq !== undefined ? (round ?? turn) : (old?.round ?? round ?? turn),
+      round: (write?.seq !== undefined || wsChanged.has(key)) ? (round ?? turn) : (old?.round ?? round ?? turn),
       hash: stat?.hash,
       size: stat?.size,
-      checkKind: readThis ? 'read' : (write !== undefined ? (commandVerified ? 'command' : 'write') : (old?.checkKind ?? 'none')),
-      readback: readThis || commandVerified || (write === undefined && old?.readback === true),
+      checkKind: readThis ? 'read' : ((write !== undefined || wsChanged.has(key)) ? (commandVerified ? 'command' : 'write') : (old?.checkKind ?? 'none')),
+      readback: readThis || commandVerified || (write === undefined && !wsChanged.has(key) && old?.readback === true),
+      presented: old?.presented === true || seen?.presented === true,
       status,
       relevant,
     })
@@ -767,7 +967,7 @@ export function artifactSection(manifest, { maxChars = 8000, maxArtifacts = 24 }
  * no read-back, a changed file, a deleted file, or a missing `artifactRefs`
  * entry turns `passed` into `false` before the goal is completed.
  */
-export function gateVerdict(verdict, { manifest, writes, verifierReads }) {
+export function gateVerdict(verdict, { manifest, writes, verifierReads, visionCapable = false }) {
   if (verdict.passed !== true) return verdict
   const problems = []
   const list = Array.isArray(manifest) ? manifest : []
@@ -791,6 +991,7 @@ export function gateVerdict(verdict, { manifest, writes, verifierReads }) {
     problems.push({ code, message, ...extra })
   }
   const isVisual = item => item !== undefined && (item.kind === 'image' || item.kind === 'binary')
+  const isVisionVerifiedImage = item => item !== undefined && item.kind === 'image' && visionCapable === true && readIds.has(item.id)
   for (const write of Array.isArray(writes) ? writes : []) {
     const item = byPath.get(pathKey(write.path))
     if (item === undefined) {
@@ -805,8 +1006,11 @@ export function gateVerdict(verdict, { manifest, writes, verifierReads }) {
     const live = liveOf(item.path)
     if (live === undefined || item.status === 'missing') {
       add('ARTIFACT_MISSING', `${basename(item.path)} 已不存在（missing）`, { artifactId: item.id, artifactPath: item.path, kind: item.kind })
-    } else if (live.hash === undefined || item.status === 'unreadable') {
-      if (isVisual(item)) {
+    } else if (live.hash === undefined || (item.status === 'unreadable' && !isVisionVerifiedImage(item))) {
+      if (item.kind === 'image' && visionCapable === true && live.hash !== undefined) {
+        // Vision-capable route can inspect this image directly via read_artifact.
+        add('VERIFIER_NOT_READ', `图片产物 ${item.id}（${basename(item.path)}）尚未由视觉验证器读取`, { artifactId: item.id, artifactPath: item.path, kind: item.kind })
+      } else if (isVisual(item)) {
         add('ARTIFACT_UNREADABLE_VISUAL', `${basename(item.path)} 是图片/二进制，当前没有视觉核验通道（unreadable）`, { artifactId: item.id, artifactPath: item.path, kind: item.kind })
       } else {
         add('ARTIFACT_UNREADABLE', `${basename(item.path)} 无法核验（unreadable）`, { artifactId: item.id, artifactPath: item.path, kind: item.kind })
@@ -827,6 +1031,7 @@ export function gateVerdict(verdict, { manifest, writes, verifierReads }) {
   const relevant = list.filter(entry => entry.relevant)
   if (verifierReads !== undefined) {
     for (const item of relevant) {
+      if (item.status === 'missing') continue
       if ((item.kind === 'text' || item.kind === 'html' || item.kind === 'document') && !readIds.has(item.id)) {
         add('VERIFIER_NOT_READ', `产物 ${item.id}（${basename(item.path)}）尚未由验证器读取正文`, { artifactId: item.id, artifactPath: item.path, kind: item.kind })
       }
@@ -850,7 +1055,11 @@ export function gateVerdict(verdict, { manifest, writes, verifierReads }) {
         } else if (!hashMatches(ref.hash, live.hash) || (item.hash !== undefined && item.hash !== live.hash)) {
           add('REF_HASH_MISMATCH', `${item.id} 的哈希与当前文件不一致`, { artifactId: item.id, artifactPath: item.path, kind: item.kind })
         } else if (item.status !== 'fresh' && !readIds.has(item.id)) {
-          add('REF_NOT_FRESH', `${item.id} 当前状态是 ${item.status}，不能据此通过`, { artifactId: item.id, artifactPath: item.path, kind: item.kind })
+          if (item.kind === 'image' && visionCapable === true) {
+            if (item.relevant) citedRelevant = true
+          } else {
+            add('REF_NOT_FRESH', `${item.id} 当前状态是 ${item.status}，不能据此通过`, { artifactId: item.id, artifactPath: item.path, kind: item.kind })
+          }
         } else if (item.relevant) citedRelevant = true
       }
     }

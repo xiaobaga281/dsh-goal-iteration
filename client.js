@@ -564,8 +564,9 @@ window.__ModuleLoader__.load({
       // rounds it took, and a parked row explains itself when the audit — not the
       // person — is what stopped it.
       const why = kind === 'paused' && verdict?.kind === 'broken' ? t('label.error') : ''
-      const sub = (kind === 'complete' || kind === 'noop') && Number.isFinite(roundsStarted) && roundsStarted >= 2
-        ? t('label.finishedRounds').replace('{rounds}', String(roundsStarted))
+      const displayRounds = hasInitial ? roundsStarted + 1 : roundsStarted
+      const sub = kind === 'complete' && Number.isFinite(displayRounds) && displayRounds >= 2
+        ? t('label.finishedRounds').replace('{rounds}', String(displayRounds))
         : why
 
       // What the audit said, in the order a person reads it. No panel and no

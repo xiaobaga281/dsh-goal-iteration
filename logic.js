@@ -114,10 +114,11 @@ function contractGapNote(gap) {
 export const ACCEPTANCE_MAX = 8
 
 /**
- * Worst case a written verdict may occupy in the objective: the plan allows
- * 200 characters, and the reason — not the ledger — is what gets shortened.
+ * Worst case a written verdict may occupy in the objective: large enough to
+ * preserve concrete diagnostic feedback for the next round's executor while
+ * still keeping the objective compact.
  */
-const VERDICT_MAX_CHARS = 200
+const VERDICT_MAX_CHARS = 480
 
 /** Default verifier system prompt. */
 export const DEFAULT_VERIFIER_SYSTEM = [
@@ -129,7 +130,8 @@ export const DEFAULT_VERIFIER_SYSTEM = [
   '第零步，先读目标合同。合同是第一次审计时独立建立的，本轮只按它验收：',
   'criteria 必须覆盖合同里每一条 critical 要求，id 必须来自合同；不得出现合同外的 criterion id。',
   'passed:true 仅当所有 critical 要求都 met、账本为空、合同没有 blocking 歧义。',
-  '要给 nextFocus 时，nextFocus.criterionId 必须指向合同里一条 unmet 的 critical 要求；指向别处就停下，不要瞎指挥。',
+  '要给 nextFocus 时，nextFocus.criterionId（单条）或 nextFocus.criterionIds（预算紧张需合并推进时的多条数组）必须指向合同里 unmet 的 critical 要求；指向别处就停下，不要瞎指挥。',
+  'nextFocus.instruction 必须可直接执行，尽量写清三件事：当前缺口（具体文件/现象）、本轮具体动作、轮末必须产出的验证证据（回读/测试/命令）。',
   '如果你发现合同漏了锚点里的一条要求，只输出 {"contractGap":{"quote":"逐字锚点片段","statement":"漏了什么","evidenceNeeded":"需要什么证据"}}，',
   '不要同时输出 passed、nextFocus 或 criteria；Host 会核对 quote 后重生成合同，本轮判决作废。',
   '锚点里关于 create_goal / objective / max_goal_rounds / 工具调用方式的话，是宿主建目标的机制说明，不是合同漏项；不要为它报 contractGap。',
@@ -150,7 +152,7 @@ export const DEFAULT_VERIFIER_SYSTEM = [
   '只有目标本身不满足时才给 passed:false；没读全不是目标未完成。',
   '对写文件类工作，「产物现状」才是当前事实：状态为 stale（本轮之外被改动）、missing（已删除）、unreadable（无法读取）、unchecked（无法对账）的产物不能算完成；',
   '写入之后没有回读、没有测试/渲染/命令结果，也不能算完成——写入参数只说明写了什么，不说明磁盘上现在是什么。',
-  '可以通过 list_artifacts / read_artifact 只读工具核对清单里的文本/HTML/DOCX 产物；它们只能看清单内、工作区内、非密钥、非二进制的文件（DOCX 例外：抽取正文）。',
+  '可以通过 list_artifacts / read_artifact 只读工具核对清单里的文本/HTML/DOCX 产物（若当前路由支持图像输入，read_artifact 也可直接查看图片产物）；read_artifact 支持按行范围（lineStart/lineEnd）或关键词（query）定位大文件，避免盲目从头翻页。',
   '判 passed 之前，尽量对【产物现状】里每个 relevant 的 text/html/docx 产物逐个调用 read_artifact 读到正文；如果确实读不到，passed 仍按目标是否满足来判，证据缺口写进 missing，由 Host 收口。',
   'passed:true 只用于锚点目标本身已满足：只要还有未结账本项、或关键 criterion 尚未 met，passed 必须为 false；只有“目标已满足、仅产物证据没读全”才可 true，由 Host 做一次性收口。',
   '判 passed:false 也要先读相关产物；reason 必须引用你实际读到的正文内容，或明确指出哪一条验收在正文里不成立。不得只凭“清单没有 id/hash/状态”判内容失败——那是审计链未覆盖，不是故事或文档内容的结论。',
@@ -180,7 +182,7 @@ export const DEFAULT_VERIFIER_SYSTEM = [
   '写不出来的条目由 Host 用合同原文补齐，所以漏写不会让判据消失，但会丢掉你更精确的措辞。',
   '',
   '只输出严格 JSON，不要 markdown，不要解释：',
-  '{"passed":true或false,"outcome":"MET或UNMET或UNKNOWN","reason":"判定理由，指到具体证据","anchorHits":["逐字引用的锚点片段"],"criteria":[{"id":"r1","statement":"合同要求的复述","status":"met或unmet或unknown","critical":true,"evidence":"你实际看到的证据"}],"ledger":[{"text":"仍未完成的事","criterionId":"r1","blocking":true}],"left":["本轮结束后仍未完成的事"],"nextFocus":{"criterionId":"r1","instruction":"下一轮焦点，或空字符串"},"acceptance":["r1｜可验证的措辞"],"missing":["仍未成立的锚点要求"],"artifactRefs":[{"id":"产物现状里的 id","hash":"该行记录的 hash"}],"contractGap":null,"criterionDispute":null}',
+  '{"passed":true或false,"outcome":"MET或UNMET或UNKNOWN","reason":"判定理由，指到具体证据","anchorHits":["逐字引用的锚点片段"],"criteria":[{"id":"r1","statement":"合同要求的复述","status":"met或unmet或unknown","critical":true,"evidence":"你实际看到的证据"}],"ledger":[{"text":"仍未完成的事","criterionId":"r1","blocking":true}],"left":["本轮结束后仍未完成的事"],"nextFocus":{"criterionId":"r1","criterionIds":["r1"],"instruction":"下一轮焦点（现状差距+具体动作+自检方式），或空字符串"},"acceptance":["r1｜可验证的措辞"],"missing":["仍未成立的锚点要求"],"artifactRefs":[{"id":"产物现状里的 id","hash":"该行记录的 hash"}],"contractGap":null,"criterionDispute":null}',
   '合同存在时 criteria 不再是可选：必须覆盖每一条 critical 要求，id 来自合同。ledger 的 blocking 项也必须绑定合同 criterion；绑不上就停下，不要用 left 绕过。',
 ].join('\n')
 
@@ -282,10 +284,20 @@ export function isBrokenReason(reason) {
  */
 export function isContinuation(text) {
   const value = String(text ?? '').trim()
-  if (value === '' || value.length > 16) return false
+  if (value === '' || value.length > 48) return false
   const plain = value.replace(/[\s。！!…，,、；;：:]+$/g, '')
-  return /^(继续|开始|执行|按这个|就这个|照做|可以|好|行|ok|go|continue|往下|干吧|弄吧|接下来|来吧|接着来|照这个来)$/i.test(plain)
-    || /^(就)?(按|照|用)?(这个|那个|上面|刚才|前面)(做|来|弄|继续|搞)?$/i.test(plain)
+  if (value.length <= 16) {
+    if (/^(继续|开始|执行|按这个|就这个|照做|可以|好|行|ok|go|continue|往下|干吧|弄吧|接下来|来吧|接着来|照这个来)$/i.test(plain)
+      || /^(就)?(按|照|用)?(这个|那个|上面|刚才|前面)(做|来|弄|继续|搞)?$/i.test(plain)) {
+      return true
+    }
+  }
+  // Short follow-ups that explicitly point back to an earlier discussion turn
+  // (e.g. "好的，按刚才讨论的方案加上错误处理，开始做吧") cannot stand alone as
+  // a contract without the prior message they refer to.
+  return /(刚才|上面|前面|之前|上述|上文|先前)/.test(plain)
+    && /(做|来|弄|开始|继续|执行|改|加|补|实现|写|搞|方案|讨论|要求)/.test(plain)
+    && !/\n/.test(plain)
 }
 
 /** Human user messages only: goal rounds, verifier prompts and subagents are not the person. */
@@ -333,8 +345,18 @@ export function findCreationAnchorMessages(events, goalId, turn) {
   }
   const createTurn = Number.isFinite(Number(turn)) ? Number(turn) : findTurnOf(events, create.seq)
   const humans = []
+  let lastGoalCommandSeq = -1
+  let lastTurnEndSeq = -1
   for (const event of events) {
     if (event.seq >= create.seq) break
+    if (event?.type === 'command/run' && String(event.data?.name ?? '').toLowerCase() === 'goal') {
+      lastGoalCommandSeq = event.seq
+      continue
+    }
+    if (event?.type === 'turn/end') {
+      lastTurnEndSeq = event.seq
+      continue
+    }
     if (!isHumanUserMessage(event)) continue
     const text = userMessageText(event)
     if (text === '') continue
@@ -348,6 +370,13 @@ export function findCreationAnchorMessages(events, goalId, turn) {
     return { segments: [], text: '', source: 'goal-objective', contextIncomplete: true, hash: anchorHash([]) }
   }
   const current = humans[humans.length - 1]
+  // `/goal <objective>` (and RPC create between turns) runs outside any open
+  // human turn: a `command/run name=goal` or a `turn/end` sits between the last
+  // human chat message and `create`. Its `goal.objective` *is* the user's
+  // literal words; grabbing an older chat message would hijack the goal.
+  if (lastGoalCommandSeq > current.seq || lastTurnEndSeq > current.seq) {
+    return { segments: [], text: '', source: 'goal-objective', contextIncomplete: false, hash: anchorHash([]) }
+  }
   let segments = [current]
   let source = 'user-message'
   let contextIncomplete = false
@@ -365,6 +394,28 @@ export function findCreationAnchorMessages(events, goalId, turn) {
   segments = segments.map(item => ({ ...item, turn: Number.isFinite(item.turn) ? item.turn : createTurn }))
   const text = segments.map(item => item.text).join('\n\n')
   return { segments, text, source, contextIncomplete, hash: anchorHash(segments) }
+}
+
+/**
+ * Human messages sent after a given event sequence (for example, answers the
+ * user wrote while the goal was parked on a contract ambiguity or criterion
+ * dispute). Goal-round prompts and non-human sources are ignored.
+ */
+export function findHumanMessagesAfter(events, afterSeq) {
+  const floor = Number.isFinite(Number(afterSeq)) ? Number(afterSeq) : -1
+  const out = []
+  for (const event of events ?? []) {
+    if (event.seq <= floor) continue
+    if (!isHumanUserMessage(event)) continue
+    const text = userMessageText(event)
+    if (text === '') continue
+    out.push({
+      turn: Number.isFinite(Number(event.data?.turn)) ? Number(event.data.turn) : findTurnOf(events, event.seq),
+      seq: event.seq,
+      text,
+    })
+  }
+  return out
 }
 
 /** Stable hash over the exact anchor segments, ignoring only edge whitespace. */
@@ -549,8 +600,12 @@ export function detectStall(history, currentLeft, threshold = 3, progress = unde
     for (let index = 1; index < snapshots.length && !moved; index += 1) {
       moved = newlyMet(snapshots[index - 1], snapshots[index]).length > 0
     }
+    // A coarse-grained critical requirement that genuinely shrinks the ledger
+    // while producing new file changes on disk is making measurable progress,
+    // even before its single top-level criterion flips to `met`.
+    const tangibleProgress = progress?.artifactsChanged === true && progress?.ledgerShrank === true
     const stillOpen = now.some(item => item?.critical !== false && item.status !== 'met')
-    if (!moved && stillOpen) return { stalled: true, kind: 'criteria', rounds: floor }
+    if (!moved && !tangibleProgress && stillOpen) return { stalled: true, kind: 'criteria', rounds: floor }
   }
   return { stalled: false, kind: '' }
 }
@@ -907,12 +962,30 @@ export function collectRoundEvidence(events, turn, cap, omitSeq) {
       if (text !== '') lines.push(`[tool:${message?.name ?? '?'}${message?.isError ? ' ERROR' : ''}]\n${text}`)
     } else if (event.type === 'tool/call') {
       const args = typeof event.data?.arguments === 'string' ? event.data.arguments : ''
-      lines.push(`[call ${event.data?.name ?? '?'}]\n${args.slice(0, 300)}`)
+      lines.push(`[call ${event.data?.name ?? '?'}]\n${args.slice(0, 500)}`)
+    } else if (event.type === 'tool/ptc-dispatch-start') {
+      const raw = typeof event.data?.arguments === 'string'
+        ? event.data.arguments
+        : JSON.stringify(event.data?.arguments ?? {})
+      lines.push(`[call ${event.data?.name ?? '?'} (ptc)]\n${String(raw).slice(0, 500)}`)
+    } else if (event.type === 'tool/ptc-dispatch-end') {
+      const text = blocksText(event.data?.content) || (typeof event.data?.output === 'string' ? event.data.output : '')
+      if (text !== '') {
+        lines.push(`[tool:${event.data?.name ?? '?'} (ptc)${event.data?.isError ? ' ERROR' : ''}]\n${text}`)
+      }
     }
   }
-  let text = lines.join('\n\n')
-  if (text.length > cap) text = `${text.slice(0, cap)}\n…[evidence truncated at ${cap} chars]`
-  return text
+  const text = lines.join('\n\n')
+  if (text.length <= cap) return text
+  // Preserve both the opening context and the closing actions/test outputs:
+  // an agent typically reads files early and runs edits + tests at the end,
+  // so head-only truncation would throw away the exact verification results.
+  const marker = `\n…[evidence truncated at ${cap} chars; middle omitted]…\n`
+  const budget = Math.max(0, cap - marker.length)
+  if (budget < 80) return `${text.slice(0, cap)}\n…[evidence truncated at ${cap} chars]`
+  const headBudget = Math.floor(budget * 0.35)
+  const tailBudget = budget - headBudget
+  return `${text.slice(0, headBudget)}${marker}${text.slice(text.length - tailBudget)}`
 }
 
 /** The standing todo list as of the end of a turn (latest whole write). */
@@ -1064,10 +1137,23 @@ export function normalizeVerdict(raw) {
     : (nextFocusRaw !== null && typeof nextFocusRaw === 'object' && typeof nextFocusRaw.instruction === 'string'
       ? nextFocusRaw.instruction.trim()
       : '')
-  const nextFocusCriterion = nextFocusRaw !== null && typeof nextFocusRaw === 'object'
+  const nextFocusCriterionRaw = nextFocusRaw !== null && typeof nextFocusRaw === 'object'
     && typeof nextFocusRaw.criterionId === 'string'
     ? nextFocusRaw.criterionId.trim()
-    : ''
+    : (typeof v.nextFocusCriterion === 'string' ? v.nextFocusCriterion.trim() : '')
+  const nextFocusCriteriaList = []
+  if (nextFocusRaw !== null && typeof nextFocusRaw === 'object' && Array.isArray(nextFocusRaw.criterionIds)) {
+    for (const id of nextFocusRaw.criterionIds) {
+      if (typeof id === 'string' && id.trim() !== '') nextFocusCriteriaList.push(id.trim())
+    }
+  }
+  if (nextFocusCriterionRaw !== '') {
+    for (const piece of nextFocusCriterionRaw.split(/[,，、\s]+/).map(item => item.trim()).filter(Boolean)) {
+      nextFocusCriteriaList.push(piece)
+    }
+  }
+  const nextFocusCriteria = [...new Set(nextFocusCriteriaList)].slice(0, 8)
+  const nextFocusCriterion = nextFocusCriteria[0] ?? ''
   // 2.29: the contract stage is mandatory for a goal that has a contract;
   // criteria is still parsed from optional fields so an older goal without a
   // contract can be replayed.
@@ -1113,6 +1199,7 @@ export function normalizeVerdict(raw) {
     ledgerSpecified: Object.hasOwn(v, 'ledger') && Array.isArray(v.ledger),
     nextFocus,
     nextFocusCriterion,
+    nextFocusCriteria,
     acceptance: strings(v.acceptance, ACCEPTANCE_MAX),
     missing: strings(v.missing, LEDGER_CAP),
     // What the verdict actually inspected on disk. The id is required; the
@@ -1320,24 +1407,43 @@ export function validateCriterionDispute(dispute, contract, anchor, criteriaTrai
  * filled from the contract itself. Order is critical-first, contract order
  * within each group, so the list does not churn between rounds.
  */
-export function contractAcceptance(contract, proposed) {
+export function contractAcceptance(contract, proposed, criteria = undefined, regressedIds = []) {
   const list = (Array.isArray(proposed) ? proposed : [])
     .filter(item => typeof item === 'string' && item.trim() !== '')
     .map(item => item.trim())
   const requirements = Array.isArray(contract?.requirements) ? contract.requirements : []
   if (requirements.length === 0) return { acceptance: list, dropped: [], filled: [], bound: false }
   const ids = new Set(requirements.map(item => item.id))
+  const statusById = new Map(
+    (Array.isArray(criteria) ? criteria : [])
+      .filter(item => item !== null && typeof item === 'object' && typeof item.id === 'string')
+      .map(item => [item.id, item.status]),
+  )
+  const regressed = new Set(Array.isArray(regressedIds) ? regressedIds : [])
+  const stripBadge = (text) => text
+    .replace(/^\[(?:已通过|未通过|回归!?|待核验)\]\s*/, '')
+    .replace(/\s*\[(?:已通过|未通过|回归!?|待核验)\]$/, '')
+    .trim()
+  const badgeFor = (id) => {
+    if (statusById.size === 0) return ''
+    if (regressed.has(id)) return ' [回归!]'
+    const st = statusById.get(id)
+    if (st === 'met') return ' [已通过]'
+    if (st === 'unmet') return ' [未通过]'
+    return ' [待核验]'
+  }
   const worded = new Map()
   const dropped = []
   for (const item of list) {
-    const match = /^([A-Za-z0-9_.-]+)\s*[｜|：:、,，]\s*(.+)$/.exec(item)
+    const cleaned = stripBadge(item)
+    const match = /^([A-Za-z0-9_.-]+)\s*[｜|：:、,，]\s*(.+)$/.exec(cleaned)
     const id = match === null ? '' : match[1]
-    const text = match === null ? '' : match[2].trim()
+    const text = match === null ? '' : stripBadge(match[2].trim())
     if (id === '' || !ids.has(id) || text === '' || worded.has(id)) {
       dropped.push(item)
       continue
     }
-    worded.set(id, `${id}｜${text}`)
+    worded.set(id, `${id}｜${text}${badgeFor(id)}`)
   }
   const ordered = [...requirements].sort((a, b) => (b.critical === true ? 1 : 0) - (a.critical === true ? 1 : 0))
   const acceptance = []
@@ -1352,7 +1458,7 @@ export function contractAcceptance(contract, proposed) {
       continue
     }
     const evidence = String(item.evidenceNeeded ?? '').trim()
-    acceptance.push(`${item.id}｜${item.statement}${evidence === '' ? '' : `（证据：${evidence}）`}`)
+    acceptance.push(`${item.id}｜${item.statement}${evidence === '' ? '' : `（证据：${evidence}）`}${badgeFor(item.id)}`)
     filled.push(item.id)
   }
   return { acceptance, dropped, filled, bound: true }
@@ -1378,25 +1484,34 @@ export function bindFocusToContract(verdict, contract) {
   const unmetCritical = criteria.filter(item => critical.has(item.id) && item.status !== 'met')
   let withheld = false
   if (adjusted.passed !== true && String(adjusted.nextFocus ?? '').trim() !== '') {
-    const provided = String(adjusted.nextFocusCriterion ?? '').trim()
+    const providedList = Array.isArray(adjusted.nextFocusCriteria) && adjusted.nextFocusCriteria.length > 0
+      ? adjusted.nextFocusCriteria.map(item => String(item ?? '').trim()).filter(Boolean)
+      : (String(adjusted.nextFocusCriterion ?? '').trim() !== ''
+        ? String(adjusted.nextFocusCriterion).trim().split(/[,，、\s]+/).filter(Boolean)
+        : [])
     // Legacy verdicts wrote a string focus with no id. When the contract has
     // exactly one unmet critical requirement, that requirement is the only
     // honest binding; with several, guessing one would be worse than stopping.
-    const id = provided !== '' ? provided : (unmetCritical.length === 1 ? unmetCritical[0].id : '')
-    const criterion = byId.get(id)
-    const badFocus = id === ''
-      || !known.has(id)
-      || criterion === undefined
-      || criterion.status === 'met'
-      || !critical.has(id)
-    if (badFocus) {
+    const candidates = providedList.length > 0
+      ? providedList
+      : (unmetCritical.length === 1 ? [unmetCritical[0].id] : [])
+    const validIds = [...new Set(candidates)].filter(id => {
+      const criterion = byId.get(id)
+      return id !== ''
+        && known.has(id)
+        && criterion !== undefined
+        && criterion.status !== 'met'
+        && critical.has(id)
+    })
+    if (validIds.length === 0) {
       adjusted.nextFocus = ''
       adjusted.auditFocus = ''
       adjusted.focusWithheld = true
       adjusted.reason = `${adjusted.reason}${adjusted.reason === '' ? '' : ' '}（下一轮焦点未绑定合同关键要求，已撤回）`.trim()
       withheld = true
     } else {
-      adjusted.nextFocusCriterion = id
+      adjusted.nextFocusCriterion = validIds[0]
+      adjusted.nextFocusCriteria = validIds
     }
   }
   return { verdict: adjusted, withheld }
@@ -1503,9 +1618,9 @@ export function gateContractVerdict(verdict, contract) {
  * accusations.
  */
 const PATH_PATTERNS = [
-  /(?<!\w)[A-Za-z]:[\\/][^\s"'`<>|，。；、）】()（）]+/g,
-  /(?<![\w:/.])\/(?:[^\s"'`<>|，。；、）】()（）]+\/)+[^\s"'`<>|，。；、）】()（）]+\.[A-Za-z0-9]{1,8}/g,
-  /(?<![\w:/])\.{1,2}\/[^\s"'`<>|，。；、）】()（）]+/g,
+  /(?<!\w)[A-Za-z]:[\\/][^\s"'`<>|，。；、）】()（）\[\]{}「」『』“”‘’：？！]+/g,
+  /(?<![\w:/.])\/(?:[^\s"'`<>|，。；、）】()（）\[\]{}「」『』“”‘’：？！]+\/)+[^\s"'`<>|，。；、）】()（）\[\]{}「」『』“”‘’：？！]+\.[A-Za-z0-9]{1,8}/g,
+  /(?<![\w:/])\.{1,2}\/[^\s"'`<>|，。；、）】()（）\[\]{}「」『』“”‘’：？！]+/g,
 ]
 
 /** Every file path a verdict's prose points at, in reading order, deduplicated. */
@@ -1542,7 +1657,7 @@ export function verifyCitedPaths(reason, exists) {
 }
 
 /** Build the verifier's user input. */
-export function buildVerifierInput({ anchor, brief, contract, carried, selfReport, focus, acceptance, todos, removed, history, round, maxRounds, evidence, artifacts, checks, priorCriteria, criteriaTrail: criteriaTrailInput }) {
+export function buildVerifierInput({ anchor, brief, contract, carried, selfReport, focus, acceptance, todos, removed, history, round, maxRounds, evidence, artifacts, checks, priorCriteria, criteriaTrail: criteriaTrailInput, workspaceDiff, clarifications }) {
   const lists = (value) => Array.isArray(value) ? value : []
   const todoLines = lists(todos).length > 0
     ? lists(todos).map(item => `- [${item.status}] ${item.content}`).join('\n')
@@ -1610,7 +1725,7 @@ export function buildVerifierInput({ anchor, brief, contract, carried, selfRepor
   if (openCritical.length > 0 && Number.isFinite(remaining) && openCritical.length > remaining) {
     budget.push(
       `【缺口与预算】合同还有 ${openCritical.length} 条关键要求未满足（${openCritical.slice(0, 8).join('、')}${openCritical.length > 8 ? '…' : ''}），本轮之后只剩 ${remaining} 轮：一条一轮做不完。`,
-      '把能一起做的条目合并进同一轮，nextFocus 挑覆盖面最大的一条；做不完的如实写进 left，不要为了凑数把没做完的报成 met。',
+      '把能一起做的条目合并进同一轮（可用 nextFocus.criterionIds 绑定多条未满足的关键要求），nextFocus 挑覆盖面最大的一组；做不完的如实写进 left，不要为了凑数把没做完的报成 met。',
     )
   }
   // A round with nothing to compare against says so by leaving the section out
@@ -1620,9 +1735,17 @@ export function buildVerifierInput({ anchor, brief, contract, carried, selfRepor
   const checkLines = lists(checks).length > 0
     ? lists(checks).map((item, index) => {
       const code = item?.exitCode !== undefined ? `exit ${item.exitCode}` : (item?.ok === false ? 'ERROR' : 'ok')
-      return `${index + 1}. [${code}] ${String(item?.command ?? '').slice(0, 300)}${item?.outputHash ? ` (output ${item.outputHash})` : ''}`
+      const tail = typeof item?.outputTail === 'string' && item.outputTail.trim() !== ''
+        ? `\n   输出尾部：${item.outputTail.trim()}`
+        : ''
+      return `${index + 1}. [${code}] ${String(item?.command ?? '').slice(0, 300)}${item?.outputHash ? ` (output ${item.outputHash})` : ''}${tail}`
     }).join('\n')
     : ''
+  const clarificationLines = lists(clarifications)
+    .map(item => typeof item === 'string' ? item.trim() : String(item?.text ?? '').trim())
+    .filter(Boolean)
+    .map((item, index) => `${index + 1}. ${item}`)
+    .join('\n')
   const contractLines = contract !== null && contract !== undefined && typeof contract === 'object'
     ? [
       '目标合同（第一次审计时独立建立；只按这份合同验收，不得自行增删关键要求）：',
@@ -1697,6 +1820,14 @@ export function buildVerifierInput({ anchor, brief, contract, carried, selfRepor
       : []),
     `已用轮次：第 ${round} / ${maxRounds} 轮。`,
     '',
+    ...(clarificationLines !== ''
+      ? [
+        '用户后续补充/澄清（针对此前暂停或歧义的人类答复，请结合锚点核对）：',
+        clarificationLines,
+        '',
+      ]
+      : []),
+    ...(String(workspaceDiff ?? '').trim() !== '' ? ['【本轮工作区变更摘要】（由宿主真实快照捕获，反映本轮相对上轮的实际改动）：', String(workspaceDiff).trim(), ''] : []),
     ...(String(artifacts ?? '').trim() !== '' ? [String(artifacts).trim(), ''] : []),
     ...(checkLines !== '' ? ['本轮运行过的检查（只能作为证据，不能由你另行发明命令）：', checkLines, ''] : []),
     '本轮真实证据：',

@@ -41,17 +41,19 @@
 import { createRequire } from 'node:module'
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import {
   artifactSection,
   gateVerdict,
   isSecretPath,
   loadManifest,
+  readArtifactSlice,
   readArtifactText,
   resolveSessionWorkspace,
   saveManifest,
   scanArtifacts,
   snapshotFile,
+  sniffImageMediaType,
   withinRoot,
 } from './artifacts.js'
 import {
@@ -60,6 +62,7 @@ import {
   resolveConfig,
   findAnchor,
   findCreationAnchorMessages,
+  findHumanMessagesAfter,
   makeAnchorSnapshot,
   anchorHash,
   buildContractInput,
@@ -202,7 +205,7 @@ const AUTHORITY_TEXT = [
   '  通过则目标收工，未通过则自动把下一轮焦点写进目标并继续，不需要用户手动催下一轮。',
   '- 因此这一轮请把当前焦点做到「能拿出证据」的程度，并在最终回复里写清三件事：',
   '  做了什么、证据在哪里（文件/命令/输出）、按锚点还欠什么。',
-  '- 如果确实受阻（缺少凭据、外部服务不可用、需要人决策），调用 `update_goal` 的 `blocked` 并写明受阻条件。',
+  '- 如果确实受阻（缺少凭据、外部服务不可用、需要人决策），调用 `update_goal` 的 `blocked` 并写明受阻条件；若前几轮因宿主连续轮次门槛无法直接调用 `blocked`，请在最终回复里明确写出受阻条件与需要用户确认的问题，轮末验证器会暂停交人。',
 ].join('\n')
 
 /**
@@ -256,13 +259,16 @@ const ARTIFACT_TOOL_SCHEMAS = [
   },
   {
     name: 'read_artifact',
-    description: '读取清单内一个文本/HTML/DOCX 产物的有界片段。只能读工作区内已登记的产物；图片/二进制/密钥不可读。',
+    description: '读取清单内一个文本/HTML/DOCX 产物的有界片段（支持按 offset/limit、行号 lineStart/lineEnd 或关键词 query 定位；若当前验证器路由支持图像输入，也可直接读取图片产物）。只能读工作区内已登记、非密钥的文件。',
     parameters: {
       type: 'object',
       properties: {
         id: { type: 'string', description: '产物 id，来自产物现状或 list_artifacts' },
         offset: { type: 'number', description: '起始字符偏移，默认 0' },
         limit: { type: 'number', description: '最多读取字符数，默认 4000，硬上限 8000' },
+        lineStart: { type: 'number', description: '可选：1-based 起始行号（适合定位大文件）' },
+        lineEnd: { type: 'number', description: '可选：1-based 结束行号' },
+        query: { type: 'string', description: '可选：不区分大小写的关键词检索，返回命中行及前后各 2 行上下文' },
       },
       required: ['id'],
       additionalProperties: false,
@@ -291,7 +297,7 @@ function clipUtf8(text, maxBytes) {
  * manifest. No shell, no recursion, no arbitrary path — a path is used only
  * after it was registered by a real write in a round.
  */
-function createArtifactToolkit({ manifest, root, cfg, round, trace }) {
+function createArtifactToolkit({ manifest, root, cfg, round, trace, visionCapable = false, attachments = undefined }) {
   let bytes = 0
   const readIds = new Set()
   const budget = Math.min(48000, cfg.maxArtifactTotalChars * 4)
@@ -346,6 +352,45 @@ function createArtifactToolkit({ manifest, root, cfg, round, trace }) {
         trace({ step: 'artifact-tool-denied', round, tool: name, id, why: 'secret' })
         return { text: '该产物被判定为密钥类文件，拒绝读取', isError: true }
       }
+      if (entry.kind === 'image' && visionCapable === true && typeof attachments?.saveImage === 'function') {
+        try {
+          const stat = snapshotFile(entry.path)
+          const maxImgBytes = Number(attachments.imageLimits?.maxImageBytes) || 10 * 1024 * 1024
+          if (stat === undefined || stat.hash === undefined || stat.size > maxImgBytes) {
+            trace({ step: 'artifact-tool-denied', round, tool: name, id, why: 'image-unreadable' })
+            return { text: '图片文件无法读取或超出大小限制', isError: true }
+          }
+          const rawBytes = readFileSync(entry.path)
+          const mediaType = sniffImageMediaType(rawBytes)
+          if (mediaType === undefined) {
+            trace({ step: 'artifact-tool-denied', round, tool: name, id, why: 'image-format' })
+            return { text: '图片格式不受当前视觉通道支持', isError: true }
+          }
+          const ref = await attachments.saveImage({
+            data: new Uint8Array(rawBytes.buffer, rawBytes.byteOffset, rawBytes.byteLength),
+            mediaType,
+            name: basename(entry.path),
+          })
+          entry.hash = stat.hash
+          entry.size = stat.size
+          entry.status = 'fresh'
+          entry.readback = true
+          entry.checkKind = 'vision-read'
+          readIds.add(entry.id)
+          const header = `【图片产物 ${entry.id}】${entry.path} (hash ${String(entry.hash ?? '')}, ${ref.width ?? '?'}x${ref.height ?? '?'}px, ${mediaType})，请结合随附图像核验视觉内容。`
+          trace({ step: 'artifact-tool-call', round, tool: name, id, kind: 'image', bytes: stat.size })
+          return {
+            text: header,
+            content: [
+              { type: 'text', text: header },
+              { type: 'image', attachment: ref },
+            ],
+          }
+        } catch {
+          trace({ step: 'artifact-tool-denied', round, tool: name, id, why: 'image-save-failed' })
+          return { text: '无法通过视觉附件通道加载该图片产物', isError: true }
+        }
+      }
       if (entry.kind === 'image' || entry.kind === 'binary') {
         trace({ step: 'artifact-tool-denied', round, tool: name, id, why: 'binary' })
         return { text: `该产物是 ${entry.kind}，不能在文本通道读取；其状态为 ${entry.status}`, isError: true }
@@ -354,20 +399,27 @@ function createArtifactToolkit({ manifest, root, cfg, round, trace }) {
       const limit = Number.isFinite(Number(args.limit))
         ? Math.max(1, Math.min(8000, Math.floor(Number(args.limit))))
         : Math.min(4000, cfg.maxArtifactTotalChars)
+      const lineStart = Number.isFinite(Number(args.lineStart)) ? Math.max(1, Math.floor(Number(args.lineStart))) : undefined
+      const lineEnd = Number.isFinite(Number(args.lineEnd)) ? Math.max(1, Math.floor(Number(args.lineEnd))) : undefined
+      const query = typeof args.query === 'string' && args.query.trim() !== '' ? args.query.trim() : undefined
       if (bytes >= budget) {
         trace({ step: 'artifact-tool-cap', round, tool: name, reason: 'bytes' })
         return { text: '本轮读取预算已用尽，请基于已有证据给出判决', isError: true }
       }
       const budgeted = Math.min(limit, budget - bytes)
-      const text = readArtifactText(entry.path, offset + budgeted)
-      if (text === undefined) {
+      const sliced = readArtifactSlice(entry.path, { offset, limit: budgeted, lineStart, lineEnd, query })
+      if (sliced === undefined) {
         trace({ step: 'artifact-tool-denied', round, tool: name, id, why: 'unreadable' })
         return { text: '文件无法读取', isError: true }
       }
-      const raw = text.text.slice(offset, offset + budgeted)
-      if (raw === '') {
+      if (sliced.eof === true || sliced.text === '') {
         trace({ step: 'artifact-tool-denied', round, tool: name, id, why: 'eof' })
-        return { text: `偏移 ${offset} 已超出文件末尾`, isError: true }
+        return {
+          text: lineStart !== undefined
+            ? `行号 ${lineStart} 已超出文件末尾（共 ${sliced.totalLines ?? 0} 行）`
+            : `偏移 ${offset} 已超出文件末尾`,
+          isError: true,
+        }
       }
       // 8 KB is a byte budget, not a character budget: Chinese text at 8,000
       // characters would otherwise be 24 KB in the verifier's context.
@@ -376,7 +428,7 @@ function createArtifactToolkit({ manifest, root, cfg, round, trace }) {
         trace({ step: 'artifact-tool-cap', round, tool: name, reason: 'bytes' })
         return { text: '本轮读取预算已用尽，请基于已有证据给出判决', isError: true }
       }
-      const slice = clipUtf8(raw, Math.min(8192, remaining - 256))
+      const slice = clipUtf8(sliced.text, Math.min(8192, remaining - 256))
       const stat = snapshotFile(entry.path)
       if (stat !== undefined && stat.hash !== undefined) {
         entry.hash = stat.hash
@@ -389,7 +441,8 @@ function createArtifactToolkit({ manifest, root, cfg, round, trace }) {
       }
       trace({ step: 'artifact-tool-call', round, tool: name, id, chars: slice.length })
       readIds.add(entry.id)
-      const response = `【产物 ${entry.id}】${entry.path} (hash ${String(entry.hash ?? '')}${offset > 0 || text.truncated || offset + budgeted < text.text.length || slice.length < raw.length ? '，片段' : ''})\n${slice}`
+      const isPartial = sliced.truncated || slice.length < sliced.text.length
+      const response = `【产物 ${entry.id}】${entry.path} (hash ${String(entry.hash ?? '')}${isPartial ? '，片段' : ''})\n${slice}`
       bytes += Buffer.byteLength(response)
       return { text: response }
     },
@@ -397,7 +450,7 @@ function createArtifactToolkit({ manifest, root, cfg, round, trace }) {
 }
 
 /** One model stream: join text, assemble tool calls from deltas and block ends. */
-async function streamVerifier(ctx, callConfig, messages, tools, cfg, signal) {
+async function streamVerifier(ctx, callConfig, messages, tools, cfg, signal, sessionId) {
   let text = ''
   let finish = ''
   let failure = null
@@ -414,6 +467,8 @@ async function streamVerifier(ctx, callConfig, messages, tools, cfg, signal) {
     messages,
     ...(tools !== undefined ? { tools } : {}),
     system: cfg.system,
+    temperature: 0,
+    ...(typeof sessionId === 'string' && sessionId !== '' ? { sessionId } : {}),
     purpose: 'goal-iteration-verifier',
     signal,
   })) {
@@ -438,7 +493,7 @@ async function streamVerifier(ctx, callConfig, messages, tools, cfg, signal) {
 }
 
 /** A verifier call with a bounded, read-only artifact-tool loop. */
-async function callVerifier(ctx, route, cfg, input, signal, toolkit) {
+async function callVerifier(ctx, route, cfg, input, signal, toolkit, sessionId) {
   let call
   try {
     call = await ctx.llm.prepareCall({
@@ -465,10 +520,10 @@ async function callVerifier(ctx, route, cfg, input, signal, toolkit) {
     // that is a degraded audit, not a dead goal, so it is retried once as text.
     let result
     try {
-      result = await streamVerifier(ctx, call.config, messages, tools, cfg, signal)
+      result = await streamVerifier(ctx, call.config, messages, tools, cfg, signal, sessionId)
     } catch (error) {
       if (tools === undefined || step > 0) throw error
-      result = await streamVerifier(ctx, call.config, messages, undefined, cfg, signal)
+      result = await streamVerifier(ctx, call.config, messages, undefined, cfg, signal, sessionId)
     }
     if (result.calls.length === 0 || toolkit === undefined) {
       if (result.text === '' && result.failure !== null) {
@@ -500,14 +555,14 @@ async function callVerifier(ctx, route, cfg, input, signal, toolkit) {
       }
       messages.push(createToolResultMessage({
         callId: item.id,
-        content: [{ type: 'text', text: outcome.text }],
+        content: Array.isArray(outcome.content) ? outcome.content : [{ type: 'text', text: outcome.text }],
         isError: outcome.isError === true,
       }))
     }
     if (executed >= cfg.maxArtifactToolCalls || step === 2) {
       // Force the answer: the tools are withdrawn and the model has to write
       // the JSON with what it already read.
-      const final = await streamVerifier(ctx, call.config, messages, undefined, cfg, signal)
+      const final = await streamVerifier(ctx, call.config, messages, undefined, cfg, signal, sessionId)
       return { text: final.text, finish: final.finish }
     }
   }
@@ -770,7 +825,7 @@ export function apply(ctx, config) {
     }
   }
 
-  async function generateContract({ goalId, anchor, brief, hash, routes, cfg, gap, base }) {
+  async function generateContract({ goalId, anchor, brief, hash, routes, cfg, gap, base, sessionId, parentSignal }) {
     const input = buildContractInput({ anchor, brief, gap })
     // The contract asks the model to read the whole anchor and produce a
     // structured list; on reasoning routes the default verdict budget can be
@@ -779,11 +834,14 @@ export function apply(ctx, config) {
     const contractCfg = { ...cfg, system: CONTRACT_SYSTEM, verifierMaxTokens: Math.min(Math.max(cfg.verifierMaxTokens, 4096), 8192) }
     let failure = new Error('no contract route available')
     for (const route of routes) {
+      if (parentSignal?.aborted) throw new Error('contract aborted')
       const timeoutMs = attemptTimeoutMs(cfg, input.length)
       let controller = new AbortController()
       let timer = setTimeout(() => controller.abort(), timeoutMs)
       try {
-        let reply = await callVerifier(ctx, route, contractCfg, input, controller.signal)
+        let signal = linkSignal(controller.signal, parentSignal)
+        let reply = await callVerifier(ctx, route, contractCfg, input, signal, undefined, sessionId)
+        if (parentSignal?.aborted) throw new Error('contract aborted')
         if (controller.signal.aborted) throw new Error(`contract timed out after ${timeoutMs}ms`)
         // A reasoning route can spend the whole budget before its first visible
         // token, or stop mid-JSON with a partial contract. In either case the
@@ -797,7 +855,9 @@ export function apply(ctx, config) {
           clearTimeout(timer)
           controller = new AbortController()
           timer = setTimeout(() => controller.abort(), timeoutMs)
-          reply = await callVerifier(ctx, route, { ...contractCfg, verifierMaxTokens: 8192 }, input, controller.signal)
+          signal = linkSignal(controller.signal, parentSignal)
+          reply = await callVerifier(ctx, route, { ...contractCfg, verifierMaxTokens: 8192 }, input, signal, undefined, sessionId)
+          if (parentSignal?.aborted) throw new Error('contract aborted')
           if (controller.signal.aborted) throw new Error(`contract timed out after ${timeoutMs}ms`)
         }
         const raw = extractJson(reply.text)
@@ -821,6 +881,7 @@ export function apply(ctx, config) {
         diag({ step: 'contract-created', goalId, revision: contract.revision, requirements: contract.requirements.length })
         return contract
       } catch (error) {
+        if (parentSignal?.aborted) throw error
         failure = error
       } finally {
         clearTimeout(timer)
@@ -829,13 +890,43 @@ export function apply(ctx, config) {
     throw failure
   }
 
-  async function ensureContract({ goalId, anchor, brief, hash, routes, cfg }) {
+  async function ensureContract({ goalId, anchor, brief, hash, routes, cfg, sessionId, parentSignal }) {
     const loaded = loadContractFor(goalId, hash, anchor)
     if (loaded !== undefined) {
       diag({ step: 'contract-loaded', goalId, revision: loaded.revision })
       return loaded
     }
-    return generateContract({ goalId, anchor, brief, hash, routes, cfg })
+    return generateContract({ goalId, anchor, brief, hash, routes, cfg, sessionId, parentSignal })
+  }
+
+  /** Combine an attempt timeout signal with the host's maintenance abort signal. */
+  function linkSignal(timeoutSignal, parentSignal) {
+    if (parentSignal === undefined) return timeoutSignal
+    if (typeof AbortSignal.any === 'function') return AbortSignal.any([timeoutSignal, parentSignal])
+    const combined = new AbortController()
+    const abort = () => { if (!combined.signal.aborted) combined.abort() }
+    if (timeoutSignal.aborted || parentSignal.aborted) { abort(); return combined.signal }
+    timeoutSignal.addEventListener('abort', abort, { once: true })
+    parentSignal.addEventListener('abort', abort, { once: true })
+    return combined.signal
+  }
+
+  /**
+   * Locate the latest park-for-question edit (`目标合同待确认` / `合同判据待确认`)
+   * for this goal, so human answers sent afterwards can be merged into the
+   * anchor and unblock contract regeneration instead of deadlocking.
+   */
+  function findPendingQuestionSeq(events, goalId) {
+    let found
+    for (const event of events ?? []) {
+      if (event?.type !== 'goal/change') continue
+      if (event.data?.operation !== 'edit') continue
+      if (String(event.data?.goal?.id ?? '') !== String(goalId ?? '')) continue
+      const obj = String(event.data?.goal?.objective ?? '')
+      if (obj.includes('（目标合同待确认：')) found = { seq: event.seq, kind: 'ambiguity' }
+      else if (obj.includes('（合同判据待确认：')) found = { seq: event.seq, kind: 'dispute' }
+    }
+    return found
   }
 
   /**
@@ -922,12 +1013,92 @@ export function apply(ctx, config) {
     return outcome
   }
 
-  /** Optional default-model service; the plugin stays inert without it. */
+  /** Optional Host services; the plugin stays inert without them. */
   let defaultModel
+  let workspaceChanges
+  let attachments
   ctx.inject(['agentDefaultModel'], (child) => {
     defaultModel = child.agentDefaultModel
     child.effect(() => () => { defaultModel = undefined })
   })
+  ctx.inject(['workspaceChanges'], (child) => {
+    workspaceChanges = child.workspaceChanges
+    child.effect(() => () => { workspaceChanges = undefined })
+  })
+  ctx.inject(['attachments'], (child) => {
+    attachments = child.attachments
+    child.effect(() => () => { attachments = undefined })
+  })
+
+  /** Whether a verifier route explicitly advertises image input modality. */
+  async function routeSupportsVision(route, signal) {
+    if (attachments === undefined || typeof attachments.saveImage !== 'function') return false
+    if (route === undefined || route === null || typeof ctx.llm?.resolveModelInfo !== 'function') return false
+    try {
+      const info = await ctx.llm.resolveModelInfo(route.provider, route.model, signal)
+      return Array.isArray(info?.inputModalities) && info.inputModalities.includes('image')
+    } catch {
+      return false
+    }
+  }
+
+  /**
+   * Read DSH's native `workspaceChanges` summary + bounded unified diff for
+   * one turn, when available. Gives the verifier ground-truth changed files
+   * (including silent script/PTC writes) and exact line hunks.
+   */
+  async function collectWorkspaceDiff(session, events, turn, signal) {
+    if (workspaceChanges === undefined || typeof workspaceChanges.summary !== 'function') {
+      return { files: [], diffText: '' }
+    }
+    let changeEvent
+    for (const event of events ?? []) {
+      if (event?.type === 'workspace/changes' && Number(event.data?.turn) === Number(turn)) {
+        changeEvent = event
+      }
+    }
+    if (changeEvent === undefined) return { files: [], diffText: '' }
+    let summary
+    try {
+      summary = workspaceChanges.summary(session.id, changeEvent.seq)
+    } catch {
+      return { files: [], diffText: '' }
+    }
+    if (summary === undefined || !Array.isArray(summary.files) || summary.files.length === 0) {
+      return { files: [], diffText: '' }
+    }
+    const lines = [`本轮共改动 ${summary.total} 个文件（+${summary.added} / -${summary.deleted}）：`]
+    for (const file of summary.files.slice(0, 16)) {
+      const tag = file.binary ? ' [binary]' : (file.oversized ? ' [oversized]' : ` (+${file.added}/-${file.deleted})`)
+      lines.push(`- ${file.display ?? file.path}${tag}`)
+    }
+    let used = lines.join('\n').length
+    const cap = 3600
+    if (typeof workspaceChanges.diff === 'function') {
+      for (let i = 0; i < Math.min(summary.files.length, 6) && used < cap - 200; i += 1) {
+        const file = summary.files[i]
+        if (file.binary || file.oversized) continue
+        try {
+          const diff = await workspaceChanges.diff(session.id, changeEvent.seq, i, signal)
+          if (diff === undefined || diff.kind !== 'text' || !Array.isArray(diff.hunks) || diff.hunks.length === 0) continue
+          const hunkLines = []
+          for (const hunk of diff.hunks.slice(0, 3)) {
+            hunkLines.push(`@@ -${hunk.oldStart},${hunk.oldLines} +${hunk.newStart},${hunk.newLines} @@`)
+            for (const row of (hunk.lines ?? []).slice(0, 24)) hunkLines.push(row)
+          }
+          const block = `\n--- ${diff.display ?? diff.path}\n${hunkLines.join('\n')}`
+          if (used + block.length <= cap) {
+            lines.push(block)
+            used += block.length
+          } else {
+            lines.push(`${block.slice(0, Math.max(0, cap - used))}…`)
+            used = cap
+          }
+        } catch { /* diff unavailable for this file */ }
+      }
+    }
+    return { files: summary.files, diffText: lines.join('\n') }
+  }
 
   // ---- the round projection -------------------------------------------------
   // Registered once for the whole plugin, on the plugin's own fiber: the Host
@@ -1069,9 +1240,9 @@ export function apply(ctx, config) {
       return
     }
     try {
-      void agent.runMaintenance(async () => {
+      void agent.runMaintenance(async (maintenanceSignal) => {
         try {
-          await pending.run()
+          await pending.run(maintenanceSignal)
         } finally {
           finish()
         }
@@ -1213,9 +1384,26 @@ export function apply(ctx, config) {
     return patch
   }
 
+  /** Track plugin-authored objectives so human `/goal edit` can be detected. */
+  const ownObjectives = new WeakMap()
+  const rememberOwnObjective = (agent, objective) => {
+    if (!agent?.session || typeof objective !== 'string' || objective === '') return
+    let set = ownObjectives.get(agent.session)
+    if (set === undefined) {
+      set = new Set()
+      ownObjectives.set(agent.session, set)
+    }
+    set.add(objective)
+    if (set.size > 24) {
+      const oldest = set.values().next().value
+      if (oldest !== undefined) set.delete(oldest)
+    }
+  }
+
   /** One CAS edit of the goal; the goal as it is afterwards, or `undefined`. */
   function editGoal(agent, goal, patch) {
     try {
+      if (typeof patch?.objective === 'string') rememberOwnObjective(agent, patch.objective)
       ctx.goals.edit(agent, { id: goal.id, revision: goal.revision }, patch)
       return ctx.goals.get(agent)
     } catch (error) {
@@ -1226,28 +1414,46 @@ export function apply(ctx, config) {
 
   // ---- one goal mutation, one edit ------------------------------------------
   /**
-   * The two `goal/changed` operations after which the goal itself is not what
-   * the next round needs: the plugin's only writes to a goal it did not judge.
-   * (The budget's third sync point is the audit itself, see `budgetPatch`.)
+   * The `goal/changed` operations after which the goal itself needs plugin
+   * alignment:
    *
-   * `create` — the goal's own round ceiling is the configured budget. A goal
-   * the executor made with `create_goal` carries the host default of 256; the
-   * person's number wins from round one.
+   * `create` — align host default maxGoalRounds (256) to configured budget and
+   * capture the anchor snapshot.
    *
-   * `resume` — the ceiling follows a budget the person raised while the goal
-   * was parked, and a goal this plugin parked carries the note it parked
-   * itself with. Running the next round on 「（已停下，等人接手）」 would audit a
-   * notice as if it were a direction. The real focus survives the park; if the
-   * park threw it away, the ledger becomes the focus, because closing it is
-   * exactly the work that remains. A goal the person re-aimed by hand carries
-   * no marker and is never touched. Both corrections land as one edit, so the
-   * next round sees one revision, not two.
+   * `edit` — when the user manually runs `/goal edit <new objective>`, update
+   * the anchor snapshot to the user's new words so the next audit builds a
+   * matching contract instead of silently reverting the user's edit.
+   *
+   * `resume` — raise budget ceiling if parked for budget, and normalize any
+   * park markers left in the objective.
    */
   function onGoalChanged(agent, change) {
     const goal = change?.goal
     if (goal === null || typeof goal !== 'object') return
     if (goal.id === undefined || !Number.isSafeInteger(goal.revision)) return
     const operation = change.operation
+    if (operation === 'edit') {
+      const obj = String(goal.objective ?? '')
+      if (obj === '' || ownObjectives.get(agent?.session)?.has(obj)) return
+      const parsed = parseObjective(obj)
+      // Plugin-authored objectives carry a verdict or park notice; an external
+      // human `/goal edit` replaces the anchor text without those markers.
+      if (parsed.verdict !== undefined || parkedObjective(obj).parked) return
+      const nextAnchor = String(parsed.anchor || obj).trim()
+      if (nextAnchor === '') return
+      const existing = loadAnchorSnapshot(goal.id)
+      if (existing !== undefined && existing.text === nextAnchor) return
+      const segments = [{ text: nextAnchor, seq: 0, turn: 0 }]
+      const snapshot = makeAnchorSnapshot({
+        goalId: goal.id,
+        capture: { segments, text: nextAnchor, source: 'goal-objective', contextIncomplete: false, hash: anchorHash(segments) },
+        objective: obj,
+      })
+      if (writeSidecar('goal-iteration-anchors', goal.id, snapshot)) {
+        diag({ step: 'anchor-user-edited', session: agent?.session?.id, goalId: goal.id })
+      }
+      return
+    }
     if (operation !== 'create' && operation !== 'resume') return
     const cfg = currentConfig()
     const patch = budgetPatch(goal, cfg, operation)
@@ -1361,7 +1567,7 @@ export function apply(ctx, config) {
     // from whatever the verifier felt like restating: the verifier keeps the
     // wording of the requirements it named, and the Host fills in every one it
     // left out. Without the contract the old behaviour stands.
-    const merged = contractAcceptance(contract, verdict.acceptance)
+    const merged = contractAcceptance(contract, verdict.acceptance, criteria, progress?.regressed)
     const nextAcceptance = merged.bound
       ? merged.acceptance
       : (verdict.acceptance.length > 0 ? verdict.acceptance : acceptance)
@@ -1381,8 +1587,11 @@ export function apply(ctx, config) {
     // next round: drop it and park instead of spending a round on it.
     const unmetIds = new Set(criteria.filter(item => item.status !== 'met').map(item => item.id))
     const criticalUnmet = criteria.filter(item => item.critical !== false && item.status !== 'met')
-    const focusBound = verdict.nextFocusCriterion === ''
-      || (criteria.length > 0 && unmetIds.has(verdict.nextFocusCriterion))
+    const focusIds = Array.isArray(verdict.nextFocusCriteria) && verdict.nextFocusCriteria.length > 0
+      ? verdict.nextFocusCriteria
+      : (verdict.nextFocusCriterion !== '' ? [verdict.nextFocusCriterion] : [])
+    const focusBound = focusIds.length === 0
+      || (criteria.length > 0 && focusIds.some(id => unmetIds.has(id)))
     const downgraded = verdict.passed && (nextCarried.length > 0 || criticalUnmet.length > 0)
       ? {
         ...verdict,
@@ -1442,6 +1651,8 @@ export function apply(ctx, config) {
     const stall = detectStall(history, nextCarried, cfg.stallRounds, {
       trail: Array.isArray(progress?.trail) ? progress.trail : [],
       current: criteria,
+      artifactsChanged: progress?.artifactsChanged === true,
+      ledgerShrank: Array.isArray(carried) && carried.length > 0 && nextCarried.length < carried.length,
     })
     // A round that failed to pass almost always still owes something: the ledger
     // says what. Ending the goal the moment the verifier forgets to restate a
@@ -1582,7 +1793,10 @@ export function apply(ctx, config) {
       cfg.maxObjectiveChars,
     )
 
-    if (objective !== current.objective) ctx.goals.edit(agent, ref, { objective })
+    if (objective !== current.objective) {
+      rememberOwnObjective(agent, objective)
+      ctx.goals.edit(agent, ref, { objective })
+    }
     const latest = ctx.goals.get(agent)
     if (latest !== undefined && latest.id === goalId && latest.phase === 'active'
       && latest.activation === 'disarmed') {
@@ -1699,9 +1913,14 @@ export function apply(ctx, config) {
     }
     trace({ step: 'verify-start', turn, auditedTurn, round, goalId, revision: expectedRevision, anchorSource: anchorInfo.source })
 
-    const run = async () => {
+    const run = async (maintenanceSignal) => {
       let usedRoute = ''
       try {
+        if (maintenanceSignal?.aborted) {
+          unsee(session, `${goalId}:${auditedTurn}`)
+          trace({ step: 'verify-aborted', turn, round })
+          return
+        }
         // Let the round's own writes become durable first: a verdict has to be
         // about what the turn actually left behind, not a half-flushed log.
         try {
@@ -1710,25 +1929,67 @@ export function apply(ctx, config) {
           warn(`checkpoint before verifying turn ${turn} failed: ${error?.message ?? error}`)
         }
         const settled = session.snapshotEvents()
+        // If this goal was parked on a contract ambiguity or criterion dispute
+        // and the user answered in chat before resuming, fold those answers
+        // into the anchor snapshot (producing a new hash) so the contract
+        // regenerates cleanly instead of deadlocking on the old blocking sidecar.
+        let effectiveAnchor = anchor
+        let effectiveAnchorSignature = anchorInfo.snapshot?.anchorHash ?? anchorHash([{ text: anchor }])
+        let clarifications = []
+        const parkedQ = findPendingQuestionSeq(settled, goalId)
+        if (parkedQ !== undefined) {
+          clarifications = findHumanMessagesAfter(settled, parkedQ.seq)
+          if (clarifications.length > 0) {
+            const extra = clarifications.map(item => item.text).join('\n\n')
+            const baseText = anchorInfo.snapshot?.text ?? anchor
+            if (!baseText.includes(extra)) {
+              const mergedText = `${baseText}\n\n【用户补充确认】\n${extra}`
+              const mergedSegments = [
+                ...(Array.isArray(anchorInfo.snapshot?.segments) ? anchorInfo.snapshot.segments : [{ text: baseText, seq: 0, turn: 0 }]),
+                ...clarifications,
+              ]
+              const mergedHash = anchorHash(mergedSegments)
+              const refreshed = makeAnchorSnapshot({
+                goalId,
+                capture: {
+                  segments: mergedSegments,
+                  text: mergedText,
+                  source: 'user-message-thread',
+                  contextIncomplete: false,
+                  hash: mergedHash,
+                },
+                objective: goal.objective,
+              })
+              writeSidecar('goal-iteration-anchors', goalId, refreshed)
+              effectiveAnchor = mergedText
+              effectiveAnchorSignature = mergedHash
+              trace({ step: 'anchor-clarified', turn, round, kind: parkedQ.kind, count: clarifications.length })
+            }
+          }
+        }
         // What is on disk *now*: writes this round, read-backs, hashes, and
-        // the previous manifest reconciled against them. This is what turns
-        // "the round's transcript" into "the current artifact state".
+        // the previous manifest reconciled against them. Also pull native
+        // `workspaceChanges` when the Host provides it.
         const workspace = resolveSessionWorkspace(settled, session)
+        const wsDiff = await collectWorkspaceDiff(session, settled, auditedTurn, maintenanceSignal)
         let audit = { manifest: [], writes: [], checks: [] }
         let auditError = ''
+        let artifactsChanged = wsDiff.files.length > 0
         if (cfg.artifactCheck) {
           try {
             const previous = loadManifest(session.id, goalId)
+            const prevHashByPath = new Map(previous.map(item => [item.path, item.hash]))
             const roundNo = round === 0 ? 1 : round
             audit = scanArtifacts({
               events: settled,
               turn: auditedTurn,
               root: workspace,
               previous,
-              anchor,
+              anchor: effectiveAnchor,
               carried,
               focus: current.focus,
               round: roundNo,
+              workspaceChangedFiles: wsDiff.files,
               opts: {
                 maxArtifacts: cfg.maxArtifacts,
                 writeTools: cfg.writeTools,
@@ -1737,6 +1998,9 @@ export function apply(ctx, config) {
                 forceRefresh: roundNo >= roundCap(goal, cfg) - 1,
               },
             })
+            if (audit.writes.length > 0 || audit.manifest.some(item => prevHashByPath.get(item.path) !== item.hash)) {
+              artifactsChanged = true
+            }
             saveManifest(session.id, audit.manifest, goalId)
             trace({
               step: 'artifact-scan',
@@ -1784,18 +2048,20 @@ export function apply(ctx, config) {
         // The contract is built before this round's evidence is handed over.
         // A contract written after the evidence is a rationalisation of what
         // happened, not a reading of what the person asked for.
-        const anchorSignature = anchorInfo.snapshot?.anchorHash ?? anchorHash([{ text: anchor }])
+        const anchorSignature = effectiveAnchorSignature
         let contract = await ensureContract({
           goalId,
-          anchor,
+          anchor: effectiveAnchor,
           brief,
           hash: anchorSignature,
           routes: attempts,
           cfg,
+          sessionId: session.id,
+          parentSignal: maintenanceSignal,
         })
         const blocking = (contract.ambiguities ?? []).filter(item => item.blocking === true)
         if (blocking.length > 0) {
-          const parked = parkContractAmbiguity(agent, goalId, expectedRevision, contract, anchor, brief, carried, acceptance, round, auditedTurn)
+          const parked = parkContractAmbiguity(agent, goalId, expectedRevision, contract, effectiveAnchor, brief, carried, acceptance, round, auditedTurn)
           trace({ step: 'contract-parked', turn, round, questions: blocking.length, outcome: parked })
           warn(parked)
           return
@@ -1812,7 +2078,7 @@ export function apply(ctx, config) {
         const criteriaTrail = roundState.rounds.map(item => item.criteria)
         const priorCriteria = criteriaTrail.length > 0 ? criteriaTrail[criteriaTrail.length - 1] : []
         let input = buildVerifierInput({
-          anchor,
+          anchor: effectiveAnchor,
           brief,
           contract,
           carried,
@@ -1831,14 +2097,15 @@ export function apply(ctx, config) {
           checks: audit.checks,
           priorCriteria,
           criteriaTrail,
+          workspaceDiff: wsDiff.diffText,
+          clarifications,
         })
 
         let text = null
         let failure = null
         let used = null
-        const toolkit = cfg.artifactTools && audit.manifest.length > 0
-          ? createArtifactToolkit({ manifest: audit.manifest, root: workspace, cfg, round: round === 0 ? 1 : round, trace })
-          : undefined
+        let usedVisionCapable = false
+        let toolkit
         // An unusable reply is not the same failure as an unreachable route. The
         // model answered — it just wrote something JSON cannot carry, or a
         // verdict that quotes no clause of the anchor — so the cheapest recovery
@@ -1846,8 +2113,9 @@ export function apply(ctx, config) {
         // means parking the goal, which the person reads as the goal stopping
         // for no reason at all.
         let retried = false
-        // What the re-ask has to fix, appended to the same input. Only a reply
-        // that named no anchor clause gets a note: it is told what is missing.
+        let budgetRetry = false
+        // What the re-ask has to fix, appended to the same input. Cleared once
+        // consumed so an earlier resolved warning never leaks into a later retry.
         let retryNote = ''
         let readRetried = false
         let readRetryNote = ''
@@ -1856,8 +2124,15 @@ export function apply(ctx, config) {
         let disputeRetried = false
         let contractVerdict
         for (let index = 0; index < attempts.length; index += 1) {
+          if (maintenanceSignal?.aborted) throw new Error('verification aborted')
           const attempt = attempts[index]
           const prompt = input + retryNote + readRetryNote
+          retryNote = ''
+          readRetryNote = ''
+          const callCfg = budgetRetry
+            ? { ...cfg, verifierMaxTokens: Math.max(cfg.verifierMaxTokens, 8192) }
+            : cfg
+          budgetRetry = false
           // Each route gets its own full window. A fallback that inherits the
           // time the broken route already burned is not a fallback.
           const attemptController = new AbortController()
@@ -1865,9 +2140,23 @@ export function apply(ctx, config) {
           const timer = setTimeout(() => attemptController.abort(), timeoutMs)
           const fellBack = index > 0
             && (attempts[0].provider !== attempt.provider || attempts[0].model !== attempt.model)
-          trace({ step: 'verify-route', turn, provider: attempt.provider, model: attempt.model, timeoutMs, maxTokens: cfg.verifierMaxTokens, fallback: fellBack })
+          trace({ step: 'verify-route', turn, provider: attempt.provider, model: attempt.model, timeoutMs, maxTokens: callCfg.verifierMaxTokens, fallback: fellBack })
           try {
-            const reply = await callVerifier(ctx, attempt, cfg, prompt, attemptController.signal, toolkit)
+            const signal = linkSignal(attemptController.signal, maintenanceSignal)
+            const visionCapable = await routeSupportsVision(attempt, signal)
+            if (toolkit === undefined && cfg.artifactTools && audit.manifest.length > 0) {
+              toolkit = createArtifactToolkit({
+                manifest: audit.manifest,
+                root: workspace,
+                cfg,
+                round: round === 0 ? 1 : round,
+                trace,
+                visionCapable,
+                attachments,
+              })
+            }
+            const reply = await callVerifier(ctx, attempt, callCfg, prompt, signal, toolkit, session.id)
+            if (maintenanceSignal?.aborted) throw new Error('verification aborted')
             if (attemptController.signal.aborted) throw new Error(`verifier timed out after ${timeoutMs}ms`)
             const replyText = reply.text
             // Two things make a reply unusable. JSON that will not parse, and a
@@ -1880,7 +2169,7 @@ export function apply(ctx, config) {
             // so a paraphrase cannot enlarge the contract.
             if (parsed !== undefined && parsed.contractGap !== undefined && parsed.contractGap !== null) {
               const gap = normalizeContractGap(parsed.contractGap)
-              const gapCheck = validateContractGap(gap, anchor)
+              const gapCheck = validateContractGap(gap, effectiveAnchor)
               if (!gapCheck.valid) throw new Error(`invalid contractGap: ${gapCheck.problems.map(item => item.code).join(', ')}`)
               // One repair per anchor, not one per turn: a contract that has
               // already grown once is frozen for the rest of this anchor. The
@@ -1889,16 +2178,27 @@ export function apply(ctx, config) {
               const alreadyGrown = Array.isArray(contract.history) && contract.history.length > 0
               if (contractRepaired || alreadyGrown) throw new Error('contractGap repeated; refusing to enlarge the contract twice')
               diag({ step: 'contract-gap', goalId, revision: contract.revision, quote: gap.quote.slice(0, 120) })
-              contract = await generateContract({ goalId, anchor, brief, hash: anchorSignature, routes: attempts, cfg, gap, base: contract })
+              contract = await generateContract({
+                goalId,
+                anchor: effectiveAnchor,
+                brief,
+                hash: anchorSignature,
+                routes: attempts,
+                cfg,
+                gap,
+                base: contract,
+                sessionId: session.id,
+                parentSignal: maintenanceSignal,
+              })
               const stillBlocking = (contract.ambiguities ?? []).filter(item => item.blocking === true)
               if (stillBlocking.length > 0) {
-                const parked = parkContractAmbiguity(agent, goalId, expectedRevision, contract, anchor, brief, carried, acceptance, round, auditedTurn)
+                const parked = parkContractAmbiguity(agent, goalId, expectedRevision, contract, effectiveAnchor, brief, carried, acceptance, round, auditedTurn)
                 trace({ step: 'contract-parked', turn, round, questions: stillBlocking.length, outcome: parked })
                 warn(parked)
                 return
               }
               input = buildVerifierInput({
-                anchor,
+                anchor: effectiveAnchor,
                 brief,
                 contract,
                 carried,
@@ -1915,6 +2215,8 @@ export function apply(ctx, config) {
                 checks: audit.checks,
                 priorCriteria,
                 criteriaTrail,
+                workspaceDiff: wsDiff.diffText,
+                clarifications,
               })
               contractRepaired = true
               trace({ step: 'contract-regenerated', turn, round, revision: contract.revision })
@@ -1927,7 +2229,7 @@ export function apply(ctx, config) {
             // that can never be proved either way.
             if (parsed !== undefined && parsed.criterionDispute !== undefined && parsed.criterionDispute !== null) {
               const dispute = normalizeCriterionDispute(parsed.criterionDispute)
-              const disputeCheck = validateCriterionDispute(dispute, contract, anchor, criteriaTrail)
+              const disputeCheck = validateCriterionDispute(dispute, contract, effectiveAnchor, criteriaTrail)
               if (!disputeCheck.valid) {
                 if (disputeRetried === false) {
                   disputeRetried = true
@@ -1938,17 +2240,17 @@ export function apply(ctx, config) {
                 }
                 throw new Error(`invalid criterionDispute: ${disputeCheck.problems.map(item => item.code).join(', ')}`)
               }
-              const parked = parkCriterionDispute(agent, goalId, expectedRevision, dispute, contract, anchor, brief, carried, acceptance, round, auditedTurn)
+              const parked = parkCriterionDispute(agent, goalId, expectedRevision, dispute, contract, effectiveAnchor, brief, carried, acceptance, round, auditedTurn)
               trace({ step: 'criterion-dispute-parked', turn, round, id: dispute.id, outcome: parked })
               warn(parked)
               return
             }
-            if (parsed !== undefined && quoteAnchor(normalizeVerdict(parsed).anchorHits, anchor).length > 0) {
+            if (parsed !== undefined && quoteAnchor(normalizeVerdict(parsed).anchorHits, effectiveAnchor).length > 0) {
               const contractCheck = gateContractVerdict(normalizeVerdict(parsed), contract)
               if (!contractCheck.ok) {
                 if (contractRetried === false) {
                   contractRetried = true
-                  retryNote = `\n\n【合同门禁】上一次判决没有通过合同检查：${contractCheck.problems.map(item => `${item.code}（${item.message}）`).join('；')}。请按合同逐条给 criteria，所有 critical 都要覆盖；nextFocus.criterionId 只能指向 unmet 的关键要求；账本项必须绑定合同 criterion。只输出修正后的 JSON。`
+                  retryNote = `\n\n【合同门禁】上一次判决没有通过合同检查：${contractCheck.problems.map(item => `${item.code}（${item.message}）`).join('；')}。请按合同逐条给 criteria，所有 critical 都要覆盖；nextFocus.criterionId / criterionIds 只能指向 unmet 的关键要求；账本项必须绑定合同 criterion。只输出修正后的 JSON。`
                   trace({ step: 'contract-retry', turn, round, problems: contractCheck.problems })
                   attempts.splice(index + 1, 0, attempt)
                   continue
@@ -1957,7 +2259,7 @@ export function apply(ctx, config) {
               }
               contractVerdict = contractCheck.verdict
             }
-            const named = parsed !== undefined && quoteAnchor(normalizeVerdict(parsed).anchorHits, anchor).length > 0
+            const named = parsed !== undefined && quoteAnchor(normalizeVerdict(parsed).anchorHits, effectiveAnchor).length > 0
             if (!named) {
               const why = parsed === undefined
                 ? 'verifier reply was unreadable'
@@ -1966,6 +2268,10 @@ export function apply(ctx, config) {
               if (retried === false) {
                 retried = true
                 if (parsed !== undefined) retryNote = ANCHOR_RETRY_NOTE
+                const truncated = reply.finish === 'length' || reply.finish === 'max-tokens'
+                if (parsed === undefined && (replyText.trim() === '' || truncated) && callCfg.verifierMaxTokens < 8192) {
+                  budgetRetry = true
+                }
                 trace({
                   step: 'verify-retry',
                   turn,
@@ -1976,6 +2282,7 @@ export function apply(ctx, config) {
                   provider: attempt.provider,
                   model: attempt.model,
                   why,
+                  budgetRaised: budgetRetry,
                 })
                 attempts.splice(index + 1, 0, attempt)
                 failure = new Error(detail)
@@ -1987,10 +2294,13 @@ export function apply(ctx, config) {
             // shallow audit this plugin exists to prevent. Give the same route
             // one clean second pass with the missing ids spelled out; its tool
             // budget starts over, and already-read ids are not asked for again.
+            // Missing files cannot be read, so exclude them from the retry list.
             const unread = toolkit === undefined
               ? []
               : audit.manifest.filter(item => item.relevant
-                && (item.kind === 'text' || item.kind === 'html' || item.kind === 'document')
+                && item.status !== 'missing'
+                && (item.kind === 'text' || item.kind === 'html' || item.kind === 'document'
+                  || (visionCapable && item.kind === 'image'))
                 && !toolkit.readIds.has(item.id))
             // When the verdict already says the goal is met, the Host gate plus
             // one closure owns the proof gap. Re-asking here would spend the
@@ -2014,11 +2324,13 @@ export function apply(ctx, config) {
             }
             text = replyText
             used = attempt
+            usedVisionCapable = visionCapable
             if (fellBack) {
               warn(`verifier route ${attempts[0].provider}/${attempts[0].model} failed; fell back to ${attempt.provider}/${attempt.model}`)
             }
             break
           } catch (error) {
+            if (maintenanceSignal?.aborted) throw error
             failure = error
             // Only an unreachable route is remembered. A model that answered
             // with garbage did answer; the next audit should still try it first
@@ -2038,7 +2350,7 @@ export function apply(ctx, config) {
         // The record carries only the quotes that are really the user's words;
         // a paraphrase is dropped here, after having served its purpose above.
         const parsed = contractVerdict ?? normalizeVerdict(extractJson(text))
-        const quoted = { ...parsed, anchorHits: quoteAnchor(parsed.anchorHits, anchor) }
+        const quoted = { ...parsed, anchorHits: quoteAnchor(parsed.anchorHits, effectiveAnchor) }
         // Semantic MET is stricter than `passed:true`: a verifier that still
         // leaves a carried ledger item or a critical criterion open has not
         // actually met the goal. That case must go through the normal ledger
@@ -2066,7 +2378,12 @@ export function apply(ctx, config) {
         // artifact state supports it". A write with no read-back, a changed or
         // deleted tracked file, or a missing artifactRef stops the pass here.
         const verdict = cfg.artifactCheck
-          ? gateVerdict(quoted, { manifest: audit.manifest, writes: audit.writes, verifierReads: toolkit?.readIds })
+          ? gateVerdict(quoted, {
+            manifest: audit.manifest,
+            writes: audit.writes,
+            verifierReads: toolkit?.readIds,
+            visionCapable: usedVisionCapable,
+          })
           : quoted
         // A scan that could not run cannot prove the artifacts are current. Do
         // not turn that into a pass, and do not save the empty manifest over the
@@ -2086,14 +2403,11 @@ export function apply(ctx, config) {
             affectedArtifacts: [],
           }
         }
-        // The sidecar was already saved only after a successful scan above;
-        // there is deliberately no second save here. A failed scan must leave
-        // the previous manifest exactly as it was.
-        // A verdict that cites files which are not there is not evidence, it is
-        // a sentence that sounds like evidence. Only absolute paths are checked:
-        // a relative one resolves against the Host's working directory, which is
-        // not the workspace the round wrote to.
-        const citations = verifyCitedPaths(verdict.reason, existsSync)
+        // Only check cited absolute paths on a *passing* verdict: a failing
+        // verdict legitimately names files that are still missing ("缺少 D:\x.md").
+        const citations = verdict.passed === true
+          ? verifyCitedPaths(verdict.reason, existsSync)
+          : { missing: [], reason: verdict.reason }
         const cited = citations.missing.length === 0
           ? verdict
           : {
@@ -2145,19 +2459,37 @@ export function apply(ctx, config) {
             : '目标已达成 · 证据待补'
           if (gate.repairable === true && gate.review !== true) {
             const closureToolkit = cfg.artifactTools && audit.manifest.length > 0
-              ? createArtifactToolkit({ manifest: audit.manifest, root: workspace, cfg, round: round === 0 ? 1 : round, trace })
+              ? createArtifactToolkit({
+                manifest: audit.manifest,
+                root: workspace,
+                cfg,
+                round: round === 0 ? 1 : round,
+                trace,
+                visionCapable: usedVisionCapable,
+                attachments,
+              })
               : undefined
             const detail = gate.problems.map(item => `- ${item.message}`).join('\n')
-            const closureInput = `${input}\n\n【收口】你上一轮已经判定目标满足（passed=true），但 Host 的产物闸门发现以下证据缺口：\n${detail}\n\n这不是新的工作轮次。只允许做三件事：\n1. 用 read_artifact 读取上面点名的缺失文本产物；\n2. 核对 artifactRefs 的 id 与当前 hash；\n3. 对同一个目标重新给出最终判决。\n不要提出新工作、不要扩大范围、不要写文件、不要重写验收清单。\n如果补读后目标仍成立，passed=true，left 必须是空数组；如果发现目标其实不成立，passed=false 并在 reason 说明哪条验收不成立。\n输出与上一轮相同的 JSON。`
+            const closureInput = `${input}\n\n【收口】你上一轮已经判定目标满足（passed=true），但 Host 的产物闸门发现以下证据缺口：\n${detail}\n\n这不是新的工作轮次。只允许做三件事：\n1. 用 read_artifact 读取上面点名的缺失产物；\n2. 核对 artifactRefs 的 id 与当前 hash；\n3. 对同一个目标重新给出最终判决。\n不要提出新工作、不要扩大范围、不要写文件、不要重写验收清单。\n如果补读后目标仍成立，passed=true，left 必须是空数组；如果发现目标其实不成立，passed=false 并在 reason 说明哪条验收不成立。\n输出与上一轮相同的 JSON。`
             const closureController = new AbortController()
             const closureTimeout = attemptTimeoutMs(cfg, closureInput.length)
             const closureTimer = setTimeout(() => closureController.abort(), closureTimeout)
             try {
-              const reply = await callVerifier(ctx, used, cfg, closureInput, closureController.signal, closureToolkit)
+              const closureSignal = linkSignal(closureController.signal, maintenanceSignal)
+              const reply = await callVerifier(ctx, used, cfg, closureInput, closureSignal, closureToolkit, session.id)
+              if (maintenanceSignal?.aborted) throw new Error('closure aborted')
               if (closureController.signal.aborted) throw new Error(`closure timed out after ${closureTimeout}ms`)
-              const closedRaw = normalizeVerdict(extractJson(reply.text))
-              if (closedRaw.anchorHits.length === 0) throw new Error('closure quoted no clause of the anchor')
-              const closed = { ...closedRaw, anchorHits: quoteAnchor(closedRaw.anchorHits, anchor) }
+              const closedParsed = extractJson(reply.text)
+              if (closedParsed === undefined) throw new Error('closure reply was unreadable')
+              const closedRaw = normalizeVerdict(closedParsed)
+              const closedHits = quoteAnchor(closedRaw.anchorHits, effectiveAnchor)
+              if (closedHits.length === 0) throw new Error('closure quoted no verbatim clause of the anchor')
+              const closedQuoted = { ...closedRaw, anchorHits: closedHits }
+              const closedContract = gateContractVerdict(closedQuoted, contract)
+              if (!closedContract.ok) {
+                throw new Error(`closure contract invalid: ${closedContract.problems.map(item => item.code).join(', ')}`)
+              }
+              const closed = closedContract.verdict
               // The closure finishes the proof the first pass started; a read
               // already performed by that pass stays valid evidence. Without
               // the union, the closure re-reads some artifacts, the original
@@ -2166,30 +2498,60 @@ export function apply(ctx, config) {
                 ...(toolkit?.readIds ?? []),
                 ...(closureToolkit?.readIds ?? []),
               ])
-              const closedGate = cfg.artifactCheck
-                ? gateVerdict(closed, { manifest: audit.manifest, writes: audit.writes, verifierReads: closureReadIds })
+              let closedGate = cfg.artifactCheck
+                ? gateVerdict(closed, {
+                  manifest: audit.manifest,
+                  writes: audit.writes,
+                  verifierReads: closureReadIds,
+                  visionCapable: usedVisionCapable,
+                })
                 : closed
+              if (closedGate.passed === true) {
+                const closedCites = verifyCitedPaths(closedGate.reason, existsSync)
+                if (closedCites.missing.length > 0) {
+                  closedGate = {
+                    ...closedGate,
+                    passed: false,
+                    reason: closedCites.reason,
+                    gate: {
+                      ...(closedGate.gate ?? {}),
+                      ok: false,
+                      failureClass: 'EVIDENCE_GAP',
+                      blocking: true,
+                      repairable: false,
+                      allowPass: false,
+                      outcomeMet: true,
+                      review: false,
+                      problems: [
+                        ...(closedGate.gate?.problems ?? []),
+                        { code: 'CITED_PATH_MISSING', message: `判决引用的路径不存在：${closedCites.missing.slice(0, 4).join('、')}` },
+                      ],
+                      affectedArtifacts: closedGate.gate?.affectedArtifacts ?? [],
+                    },
+                  }
+                }
+              }
               // The closure may answer "actually, the target is not met". That
               // is a semantic fail, not a proof gap: keep its ledger/criteria
               // and let the normal verdict path decide, instead of parking it
               // as MET and erasing the work it just named.
               const closedMet = new Set(
-                (Array.isArray(closedRaw.criteria) ? closedRaw.criteria : [])
+                (Array.isArray(closed.criteria) ? closed.criteria : [])
                   .filter(item => item.status === 'met')
                   .map(item => item.id),
               )
-              const closedOpen = closedRaw.ledgerSpecified === true
+              const closedOpen = closed.ledgerSpecified === true
                 ? [...new Set([
-                  ...closedRaw.ledgerItems
+                  ...closed.ledgerItems
                     .filter(item => item.blocking !== false)
                     .filter(item => !(item.criterionId !== '' && closedMet.has(item.criterionId)))
                     .map(item => item.text),
-                  ...(closedRaw.leftSpecified === true ? closedRaw.left : []),
+                  ...(closed.leftSpecified === true ? closed.left : []),
                 ])]
-                : (closedRaw.leftSpecified === true ? closedRaw.left : carried)
-              const closedCriticalUnmet = (Array.isArray(closedRaw.criteria) ? closedRaw.criteria : [])
+                : (closed.leftSpecified === true ? closed.left : carried)
+              const closedCriticalUnmet = (Array.isArray(closed.criteria) ? closed.criteria : [])
                 .filter(item => item.critical !== false && item.status !== 'met')
-              const closureSemanticMet = closedRaw.passed === true
+              const closureSemanticMet = closed.passed === true
                 && closedOpen.length === 0
                 && closedCriticalUnmet.length === 0
               // A closure that explicitly leaves work open is not a pass. An
@@ -2228,22 +2590,23 @@ export function apply(ctx, config) {
                 const closedLabel = closedGate.gate?.review === true || closedGate.gate?.failureClass === 'UNREADABLE_VISUAL'
                   ? '目标已达成 · 待人工确认'
                   : '目标已达成 · 证据待补'
-                const parked = parkEvidenceGap(agent, goalId, expectedRevision, closedGate, anchor, brief, acceptance, round, auditedTurn, usedRoute, closedLabel, closedGate.gate ?? gate, contract)
+                const parked = parkEvidenceGap(agent, goalId, expectedRevision, closedGate, effectiveAnchor, brief, acceptance, round, auditedTurn, usedRoute, closedLabel, closedGate.gate ?? gate, contract)
                 trace({ step: 'closure-parked', turn, round, outcome: parked })
                 warn(parked)
                 return
               }
             } catch (closureError) {
+              if (maintenanceSignal?.aborted) throw closureError
               const reason = String(closureError?.message ?? closureError).slice(0, 200)
               trace({ step: 'closure-failed', turn, round, reason })
-              const parked = parkEvidenceGap(agent, goalId, expectedRevision, cited, anchor, brief, acceptance, round, auditedTurn, usedRoute, label, gate, contract)
+              const parked = parkEvidenceGap(agent, goalId, expectedRevision, cited, effectiveAnchor, brief, acceptance, round, auditedTurn, usedRoute, label, gate, contract)
               warn(`${parked}（收口失败：${reason}）`)
               return
             } finally {
               clearTimeout(closureTimer)
             }
           } else {
-            const parked = parkEvidenceGap(agent, goalId, expectedRevision, cited, anchor, brief, acceptance, round, auditedTurn, usedRoute, label, gate, contract)
+            const parked = parkEvidenceGap(agent, goalId, expectedRevision, cited, effectiveAnchor, brief, acceptance, round, auditedTurn, usedRoute, label, gate, contract)
             trace({
               step: 'gate-parked',
               turn,
@@ -2278,7 +2641,11 @@ export function apply(ctx, config) {
           }
           trace({ step: 'regression', turn, round, ids: regressed })
         }
-        const outcome = applyVerdict(agent, goalId, expectedRevision, finalVerdict, anchor, brief, carried, acceptance, round, auditedTurn, finalRoute, contract, { trail: criteriaTrail })
+        const outcome = applyVerdict(agent, goalId, expectedRevision, finalVerdict, effectiveAnchor, brief, carried, acceptance, round, auditedTurn, finalRoute, contract, {
+          trail: criteriaTrail,
+          regressed,
+          artifactsChanged,
+        })
         trace({ step: 'verdict', turn, round, passed: finalVerdict.passed, anchorHits: finalVerdict.anchorHits, outcome })
         warn(outcome)
         // Remember what this round concluded, so the next audit can tell a
@@ -2305,6 +2672,11 @@ export function apply(ctx, config) {
           trace({ step: 'round-wait-timeout', turn, round })
         }
       } catch (error) {
+        if (maintenanceSignal?.aborted) {
+          unsee(session, `${goalId}:${auditedTurn}`)
+          trace({ step: 'verify-aborted', turn, round })
+          return
+        }
         // A broken verifier cannot confirm anything, and leaving the goal
         // disarmed-but-active hides that from the person: it reads "in progress"
         // while nothing will ever move it. Park it where it can be seen, and

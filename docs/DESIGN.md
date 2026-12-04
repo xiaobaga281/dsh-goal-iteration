@@ -167,7 +167,7 @@ DSH 原生 goal 有三件事同时成立，导致它形同虚设：
 
 ---
 
-## 六、判决表（现行，2.30.1）
+## 六、判决表（现行，2.31.0）
 
 **每结束一轮，就在那一轮的 `turn/end` 上留一行，历史全部保留。** 行落在这一轮「已完成 / 已停止」页脚之后、下一轮「继续执行目标」条的上面——读起来就是「介绍下面那一轮的那句话」。
 
@@ -206,8 +206,8 @@ DSH 原生 goal 有三件事同时成立，导致它形同虚设：
 
 ## 八、现状
 
-- 已发布基线：版本 **2.30.1**，209 条测试全绿；2.30.0 是功能基线，2.30.1 只换宣传图。2.29.0 把锚点从「create objective 里的第一段」升级为 create 前的人类消息快照：连续「继续 / 按这个」会回溯成「上一条目标 + 当前续写」，`create_goal.objective` 里执行模型的摘要退为 `【目标说明】`；验证器第一次审计先独立生成 `GoalContract`（只读锚点 + 目标说明，不读本轮证据），判决阶段必须按合同逐条给 `criteria`，`passed:true` 必须所有 critical 要求 met、账本为空、无 blocking 歧义，`nextFocus` 必须绑定一条 unmet critical 要求；发现合同漏项只能报 `contractGap`，Host 作废本轮判决并重生成一次，不允许边判边扩权；blocking 歧义直接停车问人。合同与锚点快照分别落在 `~/.dsh/goal-iteration-contracts/`、`~/.dsh/goal-iteration-anchors/`，投影字段结构不变。
-- **2.30.0（209 条测试全绿，已有 9 个会话记录（修正前候选）；审查修正后已重跑真机：首跑验证器 60 秒超时暂停，复跑两轮 `phase=complete`，详见 `CHANGELOG.md`）**：①【验收】由合同派生，执行模型与验证器从此读同一份判据；②被合同门禁撤回的焦点不再谎报停机，改为改绑 / 账本兜底 / 真停机三选一；③跨轮 criterion 状态与证据写进 `~/.dsh/goal-iteration-rounds/`，验证器做回归复查、Host 点名回归（critical 回归因该条未 met 阻止通过；非 critical 仅点名，不单独阻断）；④停滞判据增加「没有任何 requirement 变成 met」；⑤未满足 critical 多于剩余轮数时提前告知执行模型与验证器；⑥新增 `criterionDispute`，判据无法核验时停车问人而不是耗光预算（只认完整轨迹里至少一次 `unmet`，`unknown` 不算；停车保留原账本）。2.28.9 修 Host 包加载与前端非目标守卫：host require 依次从 CLI 入口、Electron `resourcesPath`、`execPath` 旁安装目录、cwd、插件自身解析，headless 不再要求 `DSH_INSTALL_DIR`；`goal` 投影缺失或 `phase` 非法、goalId 为空/不匹配时直接不画，非目标会话不会出现「已迭代 / 无需迭代」。2.28.8 修 `create_goal` 单轮没有目标行：投影在目标创建时标记 `initial`，`turn/start` 已有目标则清掉，`turn/end` 仅在初始 turn 尚未开 goal round 时登记 `round: 0`；`/目标` 先 create 再开 turn，不会误加 round 0。前端只在当前 turn 没有 goal round、`phase=complete`、`roundsStarted=0` 且没有任何 goal round 时使用 round 0，单轮 `create_goal` 因此显示「目标无需迭代」；`resolveRow` 按有无 round 0 区分 `roundsStarted ≥ 1 / ≥ 2`，两轮 `create_goal` 不会被误判成「无需迭代」。真实 DSH 单轮与两轮回归见 `CHANGELOG.md`。
+- 当前版本：**2.31.0**，226 条测试全绿（在 2.30.1 / 209 条基线上新增 17 条回归）。2.31.0 聚焦 DSH 宿主机制边界修复与自迭代收敛效果升级：① 修复非首轮会话 `/goal` 被旧聊天劫持锚点、人工 `/goal edit` 被旧快照覆盖、合同阻塞歧义与判据异议回复后死锁；② 强化迭代反馈：`【验收】` 附带 `[已通过]` / `[未通过]` / `[回归!]` 状态标记，`【上轮判决】` 上限扩至 480 字，`nextFocus` 支持 `criterionIds` 多条款合并与可执行三要素；③ 证据截断改尾优先并采集 PTC 调用与检查命令输出尾部，接入宿主可选 `workspaceChanges`（真实变更清单 + diff 摘要）与多模态视觉通道（支持图像输入的验证器可直接 `read_artifact` 读图），`read_artifact` 新增按行号与关键词定位；④ 修复 `str_replace_editor(view)` 误判为写入、显式删除临时文件锁死通过门、closure 绕过合同门禁、`runMaintenance` 忽略取消信号、主验证器 `max-tokens` 8192 扩容重试、以及两轮 `create_goal` 完成行缺失轮次副标题。
+- 2.30.1 / 2.30.0 基线（209 条测试全绿）：2.30.1 只换宣传图；2.30.0 落地验收同源、门禁撤回焦点三选一、跨轮 criterion 状态与回归复查、判据停滞、缺口与预算提前预警、`criterionDispute`。2.29.0 落地人类消息锚点快照与独立 `GoalContract`。详见 `CHANGELOG.md`。
 - 文件：`index.js`（Host：锚点快照、合同生成与门禁、验证器调用、产物工具循环、判决、续轮、guard、按 agent 的提示段、投影注册、`goal/changed` 的两处纠正）、`artifacts.js`（产物提取、当前状态清单、原子 sidecar、有界读取、Host 通过门）、`logic.js`（纯函数：objective 六段解析/合成、锚点捕获与 hash、合同 schema/quote/门禁、判决写读含 `anchorHits` / `artifactRefs`、`quoteAnchor`、`PARK` 停机标记、`unparkObjective`、引用路径核验、JSON 提取与修复、轮投影折叠）、`client.js`（浏览器：那一行、状态机、展开与键盘、配置页）、`locale/{zh,en}.json`、`tests/` 六套 + `tests/fixtures/`、`tools/replay.mjs`、`CHANGELOG.md`。
 - 诊断：`~/.dsh/goal-iteration-diag.jsonl`，记录 `skip / verify-start / verify-route / route-broken / verify-retry（含 why/finish/provider/model）/ verdict（含 anchorHits）/ cited-path-missing / artifact-scan / artifact-tool-call / artifact-tool-denied / artifact-tool-cap / closure / closure-reject / closure-failed / closure-parked / gate-parked（含 failureClass/repairable/问题码）/ anchor-write-failed / anchor-fallback / anchor-objective-normalized / contract-created / contract-loaded / contract-invalid / contract-write-failed / contract-parked / verify-failed / parked / budget-synced / resume-normalized`，每行带 `session`，超过 5 MB 轮转。锚点快照在 `~/.dsh/goal-iteration-anchors/<goalId>.json`，合同在 `~/.dsh/goal-iteration-contracts/<goalId>.json`，都是原子写。
 
@@ -220,5 +220,5 @@ DSH 原生 goal 有三件事同时成立，导致它形同虚设：
 - "预算行"是写进 objective 文本里的，没有独立字段；`GoalSnapshot` 本身不带 notice。
 - 插件私有投影 key（`goal-iteration`）在**真实宿主**里的可达性只有源码层面的存在性证明（`dsh-goal` 的 `goal`、宿主的 `todos` 是同一条注册路径），没有屏幕实测——交付环境里无法操控 DSH 窗口。万一宿主不下发，症状是所有轮行都不出现，插件其余部分（守卫、验证、续轮、预算对齐、恢复归一化）不受影响。
 - 预算用尽停机后，宿主自己的目标条会按 `roundsStarted / maxGoalRounds` 显示成 `8 / 9`——那一位是 2.23.1 留给播放键的余量。客户端包不在手头的源码里，它到底怎么画这个数没有核实过；只影响停机期间的一个数字，下一轮开出来就是 `9 / 9` 或跟进后的新 M。实机测试时顺带看一眼。
-- 产物审计没有视觉通道：图片/截图只登记 hash 与大小、标 `unreadable`，「画面是否合格」不能自动判通过；也不做主观审美打分。
+- 产物视觉核验依赖多模态验证器路由（声明 `image` 输入模态）与宿主 `attachments` 服务；纯文本验证器路由仍将图片/二进制标为 `unreadable` 并停车交人工确认，不做主观审美打分。
 - 本轮 shell 检查只记录、不在通过前重跑（防止验证器/插件自造命令）。需要重跑时由执行模型在轮内跑，插件认它本轮的 `exitCode` 与输出 hash。

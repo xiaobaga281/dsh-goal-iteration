@@ -6,6 +6,13 @@
 
 ## 最近更新
 
+**2.31.0**
+
+- 修复非首轮会话 `/goal` 被旧聊天劫持锚点、人工 `/goal edit` 被旧快照覆盖、以及合同歧义/判据异议回复后死锁三类高影响问题。
+- 强化每轮迭代反馈：`【验收】` 附带 `[已通过]` / `[未通过]` / `[回归!]` 实时进度，`【上轮判决】` 预算扩至 480 字，`nextFocus` 支持 `criterionIds` 多条款合并与可执行三要素。
+- 证据截断改为尾优先并覆盖 PTC 调用与检查命令输出尾部；可选接入 DSH 原生 `workspaceChanges`（真实变更清单 + diff 摘要）与多模态视觉通道（支持图像输入的验证器可直接核验图片）；`read_artifact` 新增按行号与关键词检索。
+- 修复 `str_replace_editor(view)` 误判为写入、显式清理临时文件锁死通过门、closure 绕过合同门禁、`runMaintenance` 忽略取消信号、主验证器缺少 `max-tokens` 扩容重试及两轮 `create_goal` 完成副标题缺失等问题。
+
 **2.30.1**
 
 - 宣传图换成 2.30 的一套四张竖版；功能和 2.30.0 相同。
@@ -66,13 +73,13 @@
 3. 光影与色温统一
 ```
 
-- 锚点从该 goal 首个 `create` 之前的人类消息取（2.29；旧目标回退到 create objective 首段），之后任何 `edit` 都不会碰到它；`composeObjective` 写回时锚点全文写入，**永不截断**。若整段锚点（含标题行）本身超过 `maxObjectiveChars`，或按预算截断会改到锚点，整份目标会保留并可能超出这个预算，由宿主自己的上限决定是否接受；插件不会为了凑预算偷偷改掉用户的话。旧目标里已有的 `【锚点·逐字不改】` 仍兼容读取，新写入一律用 `【锚点】`。
-- **锚点来自人，不来自模型摘要**（2.29）：`create_goal` 前最近的人类消息（连续「继续 / 按这个」会向前回溯到上一条真实目标）会写成 `AnchorSnapshot` sidecar；`create_goal.objective` 里模型原来那段摘要退为 `【目标说明】`，只在理解指代时参考，与锚点冲突时以锚点为准。sidecar 丢失时从 create objective 回退，旧目标第一次审计时补建。
+- 锚点从该 goal 首个 `create` 之前的人类消息取（2.29；旧目标回退到 create objective 首段；2.31 起区分 `/goal` 命令与 turn 内 `create_goal`，非首轮会话的 `/goal` 不会被旧聊天劫持，人工 `/goal edit` 会同步刷新锚点快照，合同歧义/判据异议暂停后的用户补充答复也会并入锚点触发合同重建），之后插件自身的任何 `edit` 都不会改写用户原话；`composeObjective` 写回时锚点全文写入，**永不截断**。若整段锚点（含标题行）本身超过 `maxObjectiveChars`，或按预算截断会改到锚点，整份目标会保留并可能超出这个预算，由宿主自己的上限决定是否接受；插件不会为了凑预算偷偷改掉用户的话。旧目标里已有的 `【锚点·逐字不改】` 仍兼容读取，新写入一律用 `【锚点】`。
+- **锚点来自人，不来自模型摘要**（2.29 / 2.31）：`create_goal` 前最近的人类消息（短续写及 ≤48 字带「刚才 / 上面 / 前面」回指的续写会向前回溯到上一条真实目标）会写成 `AnchorSnapshot` sidecar；`create_goal.objective` 里模型原来那段摘要退为 `【目标说明】`，只在理解指代时参考，与锚点冲突时以锚点为准。sidecar 丢失时从 create objective 回退，旧目标第一次审计时补建。
 - **账本只增不减**：验证器每轮逐条结算上轮遗留，只有证据能销一条；验证器漏写账本时代码退回目标上原有的那份，绝不凭空销账。账本放不下时溢出条目压成一行「另有 N 条未逐条列出」，计数不会丢。
-- **【验收】由合同派生**（2.30）：执行模型看不到合同，它只读得到这一段，所以这一段不能由验证器自己维护——两边各看一份判据，就会出现「执行模型朝 A 干、验证器按 B 判」的假失败。验证器写的 `rN｜措辞` 保留它更精确的措辞，合同外的 id 一律丢弃，验证器漏写的条目由 Host 用合同原文补齐；顺序是 critical 优先、组内按合同顺序，轮与轮之间不抖。
+- **【验收】由合同派生并带实时进度**（2.30 / 2.31）：执行模型看不到合同，它只读得到这一段，所以这一段不能由验证器自己维护——两边各看一份判据，就会出现「执行模型朝 A 干、验证器按 B 判」的假失败。验证器写的 `rN｜措辞` 保留它更精确的措辞，合同外的 id 一律丢弃，验证器漏写的条目由 Host 用合同原文补齐；顺序是 critical 优先、组内按合同顺序，并附带 `[已通过]` / `[未通过]` / `[回归!]` / `[待核验]` 状态标记，让执行模型直观看到全局进度。
 - 焦点段上面可以有一行提示（预算、停滞），宿主每轮把目标全文念给执行模型，所以执行模型和验证器看到的是同一份预算。
-- **缺口比预算宽时提前说**（2.30）：`maxRounds` 是个常数，与合同有多少条 critical 无关——10 条 critical 配 8 轮结构上做不完，而「收口」提示只在剩 2 轮才出现。现在只要未满足的 critical 条数**多于**剩余轮数，执行模型的目标里就多一行「合同还有 N 条关键要求未满足…能一起做的合并做」，验证器输入里对应多一段【缺口与预算】。纯提示层，不改上限，也不改任何判定。
-- 判决段记录**上一轮**的判决（通过 / 未通过 / 停机 / 验证器故障 + 对照过的锚点条款 + 理由 + 路由，四行以内），是给人看的：点开对话流那一行就能读到，不必翻诊断文件。它不参与下一轮的执行指令，只有焦点段是。
+- **缺口比预算宽时提前说、支持多条款合并**（2.30 / 2.31）：`maxRounds` 是个常数，与合同有多少条 critical 无关——10 条 critical 配 8 轮结构上做不完，而「收口」提示只在剩 2 轮才出现。现在只要未满足的 critical 条数**多于**剩余轮数，执行模型的目标里就多一行「合同还有 N 条关键要求未满足…能一起做的合并做」，验证器输入里对应多一段【缺口与预算】，并支持用 `nextFocus.criterionIds` 一次绑定多条耦合的未满足关键要求。
+- 判决段记录**上一轮**的判决（通过 / 未通过 / 停机 / 验证器故障 + 对照过的锚点条款 + 理由 + 路由，四行以内，2.31 起上限 480 字以保留完整缺陷定位），既供人点开对话流行阅读，也让下一轮执行模型看到具体失败原因。
 - **判决必须点名锚点条款**（2.24）：验证器输出 `anchorHits`，逐字引用锚点原文中本轮证据对照过的片段；运行时逐条核对，**一条都对不上就当这次判决没有发生**（同路由再问一次，仍不行则按验证器故障停机）。写进目标的只保留逐字命中的条款——记录里只会有用户自己的话。本轮焦点对不上锚点任何一条，提示词要求验证器判 `passed:false`、留空焦点停机交人。
 - 旧的三段式、四段式、五段式目标照样能解析（`parseObjective` 兼容）。
 
@@ -100,7 +107,7 @@
 - **合同门禁**（2.29）：`passed:true` 必须所有 `critical` requirement 都是 `met`、账本为空、没有 blocking 歧义；任何 `iterate` 的 `nextFocus` 必须绑定合同中一条 `unmet` 的 critical requirement，绑不上就清空焦点停车，避免「瞎指挥」。`ledger` 项必须绑定合同 criterion，不能凭空加账。
 - **被门禁撤回的焦点不会谎报停机**（2.30）：门禁撤回焦点时给判决打上 `focusWithheld`，Host 据此分三种去向——只有一条 unmet critical 时改绑到它、账本非空时按账本兜底、都没有才真的停机。判决理由写的是实际发生的事（旧实现会在理由里说「已停下」然后照样续轮）。
 - **跨轮 criterion 记忆与回归复查**（2.30）：每轮判决的 `criteria`（含 `evidence`）写进 `~/.dsh/goal-iteration-rounds/<goalId>.json`（按 `goalId` + `anchorHash` 校验，最多留 8 轮，**按被审的 turn 去重**——同一轮重审替换自己的条目，不同 turn 的两条都保留；`create_goal` 目标的人类轮与首个 goal round 的 round 号相同，按 round 去重会吞掉一整轮）。下一轮验证器输入新增「上一轮验收状态」，并被要求：本轮有产物写入时，上轮 `met` 的条目必须重读正文确认没被改坏。Host 侧同时比对：上轮 `met`、本轮不再 `met` 的条目在理由里点名「回归：rN」，诊断记 `regression`；**critical 回归会因该条未 met 被现有通过条件挡住，非 critical 回归只点名、不单独阻断通过**（合同只把 critical 当 pass 条件）。这比「最后两轮重读全部相关产物」更早、也更便宜地抓住「改 B 弄坏 A」。
-- **判决里点名的文件得真的在**：`reason` 里的绝对路径（`D:\…`、以扩展名结尾的 `/…`）逐个 `existsSync`，缺一个就强制未通过，理由后附「引用路径不存在：…」。账本里的路径不查（那是「还欠」的清单），`./` 相对路径也不查（它按宿主 cwd 解析，会冤判）。
+- **判决里点名的文件得真的在**：仅在 `passed:true` 时核验 `reason` 里的绝对路径（`D:\…`、以扩展名结尾的 `/…`，自动排除中文引号与方括号），逐个 `existsSync`，缺一个就强制未通过，理由后附「引用路径不存在：…」；未通过理由里提到尚未生成的缺失路径不会被误伤。账本里的路径与 `./` 相对路径不查。
 - **判决里点名的锚点条款得真的是锚点里的话**：`anchorHits` 逐条去空白后与锚点核对，改写的、编的都不算；全部对不上视同不可读判决——同一路由带着补充要求再问一次，还不行就停机，理由写明 `quoted no clause of the anchor`。
 - 验证器输入按轮裁剪：第一轮没有「历次改写」段，没有待办时也没有 TODO 段，不留占位。
 
@@ -129,7 +136,7 @@
 
 - `goalHistory` 从 `goal/change` 的 `edit` 事件重建历次 `{焦点, 账本}`，重启不丢。插件自己停下目标时写的那次 `edit`（预算用尽 / 停滞 / 验证器失败）**不算一次判决**，不进这份历史：否则人提高预算点播放后，第一轮判决就会撞上停滞窗口。
 - `detectStall`：最近 `stallRounds`（默认 3）次改写账本集合完全相同 → 判停滞 → 写账本 + `pause`。
-- **判据停滞**（2.30）：账本逐字相等是个很脆的信号——验证器把「链条没有齿形」改写成「链条齿形仍缺失」就绕过去了，账本「变了」却没有任何一条要求真正成立。所以 `detectStall` 增加了第二条判据：同一个窗口内**没有任何 requirement 从 unmet/unknown 变成 `met`**、且仍有 critical 未满足 → 同样判停滞（`kind: 'criteria'`），停机文案写明是判据没推进。验证器输入里对应新增【进展停滞】警告，比硬停机早一轮。
+- **判据停滞**（2.30 / 2.31）：账本逐字相等是个很脆的信号——验证器把「链条没有齿形」改写成「链条齿形仍缺失」就绕过去了，账本「变了」却没有任何一条要求真正成立。所以 `detectStall` 增加了第二条判据：同一个窗口内**没有任何 requirement 从 unmet/unknown 变成 `met`**、且仍有 critical 未满足 → 同样判停滞（`kind: 'criteria'`），停机文案写明是判据没推进；2.31 起若本轮同时满足“产物有真实改动且账本条目数持续缩减”，则豁免粗粒度大条款的误杀停机。验证器输入里对应新增【进展停滞】警告，比硬停机早一轮。
 - 验证器输入里带「历次改写」，账本连续两次没变时会提前一轮出现【停滞警告】，要求 nextFocus 换方向或返回空。
 
 **7. 重启补审计**
@@ -139,14 +146,14 @@
 
 **8. 产物状态：通过 = 当前磁盘成立，不是本轮说过**
 
-- 每轮结束从 `tool/call` 提取写入/编辑/补丁目标，从读工具和读/验证命令提取回读，从 shell 结果记录 `isError` / 可选 `exitCode` / 输出 hash；再把显式 `present` 的交付、成功 shell 结果里点名的现有文件纳入候选（python-docx 的 `saved ...docx` 就属于这一类）。按当前磁盘重新 hash，与上一轮清单对账：写过 → `fresh`，外部改过 → `stale`，删了 → `missing`，图片/二进制 → `unreadable`。工作区根取会话 `header.cwd`，不再用桌面进程的 profile 目录兜底。
+- 每轮结束从 `tool/call` 与 PTC 内部调用（`tool/ptc-dispatch-start` / `end`）提取写入/编辑/补丁目标（`str_replace_editor` 按 `command` 区分 `view` 读与写），从读工具和读/验证命令提取回读，从 shell 结果记录 `isError` / 可选 `exitCode` / 输出 hash 与输出尾部；再把 `present` / `deliverables/presented` 交付、成功 shell 结果点名的文件以及 DSH 原生 `workspaceChanges` 捕获的真实变更文件纳入清单（并把本轮精简 diff 摘要注入验证器）。显式删除的非锚点临时脚本会移出清单，不再永久锁死通过门；其余按当前磁盘重新 hash 对账：`fresh` / `stale` / `missing` / `unreadable`。工作区根取会话 `header.cwd`。
 - 清单原子写 `~/.dsh/goal-iteration-artifacts/<session>.json`，带 `goalId`，同一会话换目标不会继承旧清单；跨轮保留。验证器输入新增「产物现状」：锚点/账本/焦点相关与本轮写入优先，其余在字符余量内；带 hash 与有界摘录。DOCX 会从 `word/document.xml` 抽取正文，不再当成不可读二进制。
 - **通过门在 Host**：`passed:true` 必须同时满足「锚点每一项有当前证据 + 账本为空 + 关键验收项全 met + TODO 无未完成 + removed 为空 + 本轮写入都有回读/成功验证命令 + relevant 产物全部 fresh 且已有回读/验证结果 + relevant 的文本/HTML/DOCX 产物都已被验证器实际 `read_artifact` 读过 + `artifactRefs` 至少一项指向相关产物、id/hash/status 与当前文件一致」。门在裁决前会再算一次 relevant 产物的 hash，扫描后被改掉的文件同样按 stale 拒绝。验证器可以在判决里说通过，Host 不认就会降成未通过并写明原因。
-- **2.28 双通道收口**：门拒绝时先分三件事——目标是否达成（`outcome`）、证据是否充分（`proof`）、流程是否合规（`process`）。只有 `UNMET` 才允许新开 goal round；`MET + EVIDENCE_GAP` 只做一次同快照 closure：补读缺失产物、核对 `artifactRefs`、对同一目标重判，不写文件、不改验收、不提出新工作。closure 成功直接完成；失败/超时 park「目标已达成 · 证据待补」，不 `resume`、不占新轮。图片/二进制缺口直接 park「目标已达成 · 待人工确认」；`WRITE_NOT_TRACKED` 这类流程缺口也 park，不拿补读糊过去。
+- **2.28 / 2.31 双通道收口**：门拒绝时先分三件事——目标是否达成（`outcome`）、证据是否充分（`proof`）、流程是否合规（`process`）。只有 `UNMET` 才允许新开 goal round；`MET + EVIDENCE_GAP` 只做一次同快照 closure：补读缺失产物、核对 `artifactRefs`、对同一目标重判，不写文件、不改验收、不提出新工作（2.31 起 closure 同样强制过 `quoteAnchor` 后置校验、`gateContractVerdict` 合同门禁与 `verifyCitedPaths`）。closure 成功直接完成；失败/超时 park「目标已达成 · 证据待补」，不 `resume`、不占新轮。纯文本验证器遇到图片/二进制缺口直接 park「目标已达成 · 待人工确认」；`WRITE_NOT_TRACKED` 这类流程缺口也 park。
 - **未结账本不会被收口抹掉**：`semanticMet` 要求 `passed:true` 且没有未结账本项、没有未 met 的关键 criterion；有欠账时走正常账本路径。结构化 `criteria` / `ledger` 绑定到已 met criterion 的账本项由 Host 自动销账；`ledger` 与 `left` 同时出现取并集；全部关键 criterion 已 met 后，指向已 met criterion 的 `nextFocus` 会被丢弃，不再为「再润色一下」开新轮。关键 criterion 未 met 且没给焦点时，用 criterion 原文作为下一轮焦点。
-- 验证器还能用两个只读工具：`list_artifacts`（清单元数据）和 `read_artifact`（按 id 读文本/HTML/DOCX 片段，单次 ≤8 KB、整轮 ≤48 KB、最多 12 次）。只能读清单内、工作区内、非密钥、非二进制的产物（DOCX 例外：抽取正文）。验证器已经 `passed:true` 时，不再先做一次「未读产物」重问再进 closure；证据缺口直接交给 Host 收口，少一次同义调用。不支持工具的路由自动降级为预加载文本。
+- 验证器还能用两个只读工具：`list_artifacts`（清单元数据）和 `read_artifact`（按 id 读文本/HTML/DOCX 片段，支持 `offset`/`limit`、`lineStart`/`lineEnd` 行号定位和 `query` 关键词检索，单次 ≤8 KB、整轮 ≤48 KB、最多 12 次；2.31 起若当前验证器模型声明 `image` 输入模态且宿主提供 `attachments` 服务，`read_artifact` 也可直接读取图片并随附 `ImageBlock` 供视觉核验）。只能读清单内、工作区内、非密钥的产物。验证器已经 `passed:true` 时，不再先做一次「未读产物」重问再进 closure；证据缺口直接交给 Host 收口。不支持工具的路由自动降级为预加载文本。
 - 通过时先把带 reason/anchorHits/route 的通过判决写回 objective，再结束目标；展开行读到的通过理由就是这一轮实际审查的理由，不会是上一轮的失败理由。旧目标没有这段时显示空理由，不借用失败段。
-- 最后一轮和倒数第二轮会强制重新核对所有锚点相关文本/HTML/DOCX 产物（重算 hash，并把新鲜摘录放进验证器输入），防止「改 B 弄坏 A」在收口轮漏检。图片不做主观审美打分；没有视觉通道时按 `unreadable` 保守处理，不能默认通过。`unchecked` 的旧文本产物可以由 closure 的 `read_artifact` 证明；`stale` 仍保守 park。
+- 最后一轮和倒数第二轮会强制重新核对所有锚点相关文本/HTML/DOCX 产物（重算 hash，并把新鲜摘录放进验证器输入），防止「改 B 弄坏 A」在收口轮漏检。纯文本验证器没有视觉通道时图片仍按 `unreadable` 保守处理，不能默认通过；支持视觉模态的路由需经 `read_artifact` 实际读图后才可放行。`unchecked` 的旧文本产物可以由 closure 的 `read_artifact` 证明；`stale` 仍保守 park。
 
 ## 对话流里的那一行
 
@@ -186,7 +193,7 @@
 
 ## 诊断
 
-`~\.dsh\goal-iteration-diag.jsonl` 每次决策追加一行，每行带 `session`：`skip`（含原因）、`verify-start`、`verify-route`（含 fallback 标记与超时）、`verify-retry`（含 `why`：回复不可读 / 没点名任何锚点条款，含 `finish` / `provider` / `model`）、`route-broken`、`verdict`（含 `anchorHits`）、`cited-path-missing`（判决点名的文件不存在）、`artifact-scan`（本轮写入数、清单数、stale/missing/unreadable 数）、`artifact-tool-call` / `artifact-tool-denied` / `artifact-tool-cap`（验证器读了什么、被拒原因、预算耗尽）、`artifact-gate`（Host 把 passed 降级的原因）、`verify-failed`、`parked`、`budget-synced`（目标上限向配置跟进，`operation` 标明是建目标、点播放还是审计时）、`resume-normalized`（点播放时把停机标记归一化成真实焦点）、`acceptance-normalized`（【验收】被合同补齐 / 丢掉了合同外的 id）、`regression`（上轮 met 本轮不再成立的条目）、`focus-withheld`（合同门禁撤回了验证器的焦点，记 `rebound` / `ledgerFallback` / `stopped` 三种去向——判决段有 200 字上限，理由长了这条注记会被截掉，所以只能在诊断里看到）、`criterion-dispute-parked` / `dispute-retry`（判据异议停车与重问）、`round-state-write-failed`。文件超过 `diagMaxBytes` 时丢掉旧的一半再写，不会无限长。测试里用 `DSH_GOAL_ITERATION_DIAG=0` 关闭。
+`~\.dsh\goal-iteration-diag.jsonl` 每次决策追加一行，每行带 `session`：`skip`（含原因）、`verify-start`、`verify-route`（含 fallback 标记、超时与 `maxTokens`）、`verify-retry`（含 `why`：回复不可读 / 没点名任何锚点条款 / 未读产物，含 `finish` / `provider` / `model` / `budgetRaised`）、`verify-aborted`（宿主取消 maintenance 时安静退出）、`route-broken`、`verdict`（含 `anchorHits`）、`cited-path-missing`（通过判决点名的文件不存在）、`artifact-scan`（本轮写入数、清单数、stale/missing/unreadable 数）、`artifact-tool-call` / `artifact-tool-denied` / `artifact-tool-cap`（验证器读了什么、被拒原因、预算耗尽）、`artifact-gate`（Host 把 passed 降级的原因）、`anchor-user-edited`（人工 `/goal edit` 同步更新锚点快照）、`anchor-clarified`（合同歧义/判据异议暂停后并入用户澄清）、`verify-failed`、`parked`、`budget-synced`（目标上限向配置跟进，`operation` 标明是建目标、点播放还是审计时）、`resume-normalized`（点播放时把停机标记归一化成真实焦点）、`acceptance-normalized`（【验收】被合同补齐 / 丢掉了合同外的 id）、`regression`（上轮 met 本轮不再成立的条目）、`focus-withheld`（合同门禁撤回了验证器的焦点，记 `rebound` / `ledgerFallback` / `stopped` 三种去向）、`criterion-dispute-parked` / `dispute-retry`（判据异议停车与重问）、`round-state-write-failed`。文件超过 `diagMaxBytes` 时丢掉旧的一半再写，不会无限长。测试里用 `DSH_GOAL_ITERATION_DIAG=0` 关闭。
 
 ## 测试
 
@@ -195,7 +202,7 @@ npm test      # node --test tests/{logic,artifacts,host,verdict,projection,clien
 npm run replay  # node tools/replay.mjs tests/fixtures/stream-park-resume.jsonl，按真实日志逐事件打印每行说什么
 ```
 
-209 条：`logic` 纯函数（六段式往返、`【目标说明】` 与旧五段目标兼容、锚点块超预算或截断会改到锚点时整份保留、锚点内嵌段标记不被误切、`create_goal` 前人类消息回溯与「继续 / 按这个」续写段、锚点快照 hash、合同字段 / quote / critical / blocking 校验、合同输入不含本轮证据、contractGap quote 校验与同一锚点最多补一次、合同门禁降级与未绑定焦点丢弃、账本溢出计数、`removedTodos`、`goalHistory`/`detectStall` 与停机 edit 不计、判据停滞（账本改写也拦得住 / 有 met 就不算 / 全 met 不算 / 窗口不够不算）、`detectRegression` 与 `newlyMet`、`contractAcceptance`（critical 优先、未知 id 丢弃、漏写补齐、critical 永不因上限被丢）、`bindFocusToContract`（撤回标记与幂等）、`normalizeRoundState` / `pushRoundState`（goalId + anchorHash 校验、同轮重审替换、上限）、`validateCriterionDispute`（id / quote / why / 跨轮至少一次 unmet、unknown 不算）、验证器输入的「上一轮验收状态」/【进展停滞】/【缺口与预算】、`parkedObjective` 四种停机标记、判决写读往返、`anchorHits` 上限与默认、系统提示的锚点规则、引用路径只认三种形态、证据去重、六种结束原因、配置钳位、显式空账本与省略账本的区分）、`artifacts` 产物审计（写入/补丁路径提取、只写不读拒绝、shell 读/验证命令算回读、静默 shell 写入器从命令提取路径且仍需回读、测试必须在写入之后、写前读不算、`echo` 不算、无结果/非零退出与 `echo test` 不算、stale/missing、扫描后又被改的文件、图片/密钥/越界、上限、goal 隔离的 sidecar 往返、`artifactRefs` 8 位前缀与无关产物拒绝、会话 header cwd 优先、present 的 DOCX 抽取与 shell 输出观察、验证器未读正文拒绝、closure 读取 `unchecked` 旧产物、视觉缺口归人工复核）、`host` 装配与守卫（按 agent 注册提示段、created/disposed 生命周期、schema↔配置页对照、CLI 入口无 `DSH_INSTALL_DIR` 加载）、`verdict` 判决全分支（含回退、超时、失败重审、补审计跳过、停滞、预算、passed+账本降级、显式销账通过、漏写账本保留、验证器先读产物再通过、没点名锚点再问→续轮 / 停机、空白差异仍算引用、只读产物工具回填与 4 次往返上限、一次 closure 完成 / closure 失败 park / closure 判定未达成续轮 / 视觉人工确认 / 结构化账本自动销账 / 已 met 焦点丢弃 / 关键验收未 met 改判 / 未结账本不被收口抹掉、`create_goal` objective 从用户消息重建、验证器输入同时含锚点 / 目标说明 / 合同、contractGap 重生成一次、blocking 歧义在验证器前 park、running agent 的判决延后到 idle maintenance、iterate 判决等下一轮进 inbox 才结束 maintenance、扫描抛错时不 complete 且原 sidecar 逐字保留、【验收】由合同派生（未知 id 丢弃 / 漏写补齐）、被撤回的焦点改绑到唯一 unmet critical、被撤回的焦点在无可绑定时停机、下一轮看到上一轮验收状态且回归被点名、判据从不到 met 时停机、缺口比预算宽时写进目标、判据异议停车问人且同一轮可重审、没被判过的要求报异议会被重问、判据异议停车保留账本、非 critical 回归只点名不阻断）、`projection` 投影（折叠、落地归属、落地在目标文本回环后仍保留、被停的轮不抢下一轮、判决挂在哪一轮、四行判决段与 `quoteAnchor`、旧 checkpoint 行补 `anchorHits`、引用稳定与无目标会话不换对象、两个 schema 永不抛、真实四轮流、恢复归一化、显式轮次上限不被配置覆盖、预算对齐与停机留余量、审计读投影、`create_goal` 人类首轮 round 0 与 `/目标` 不造 round 0）、`client` 浏览器半契约（驱动源、行定位、各态文案表含首轮两态与「无需迭代 / 已完成」两态、`create_goal` 单轮 round 0「无需迭代」、一轮迭代不误判「无需迭代」、非目标会话即使带旧轮数据也不画行、展开与键盘含「对应锚点」行、主题别名与裸色、词典键、配置页、脱敏 transcript 回放、回放完成态）。
+226 条：`logic` 纯函数（含 2.31 新增：非首轮 `/goal` 不劫持旧聊天、多轮回指续写与 `findHumanMessagesAfter`、证据尾优先截断与 PTC 采集、`citedPaths` 排除中文引号/方括号、`nextFocus.criterionIds` 多条款合并、`contractAcceptance` 实时状态标记、大条款产物改动且账本缩减时的停滞豁免，以及原有全套六段式/锚点/合同/门禁/回归/停滞测试）、`artifacts` 产物审计（含 2.31 新增：`str_replace_editor(view)` 归读、显式删除临时脚本解绑 `relevant`、`workspaceChangedFiles` 静默脚本追踪、`readArtifactSlice` 行号与关键词定位、`visionCapable` 视觉读取通过门，以及原有全套写入/回读/stale/missing/DOCX/sidecar 测试）、`host` 装配与守卫、`verdict` 判决全分支（含 2.31 新增：合同阻塞歧义澄清解死锁、人工 `/goal edit` 锚点同步、closure 合同与引文防穿透、`runMaintenance` 中止信号联动、主验证器 `max-tokens` 8192 扩容重试、未通过理由缺失路径不误报、多模态视觉验证器与 `workspaceChanges` diff 端到端链路，以及原有全套回退/收口/合同/回归/停滞测试）、`projection` 投影（含 480 字判决上限与显式 200 上限验证）、`client` 浏览器半契约（含两轮 `create_goal` 完成行 `共 2 轮` 副标题验证）。
 
 ## 兼容
 

@@ -84,7 +84,7 @@ session append cannot reenter while another append is being published
 `MARK` 六段：`【锚点】` / `【目标说明】` / `【上轮遗留】` / `【本轮焦点】` / `【上轮判决】` / `【验收】`。
 
 - `parseObjective` 按标记切分，找不到 `【锚点】` 或旧标记 `【锚点·逐字不改】` 就整段当锚点、其余为空（兼容裸目标和旧三段、四段、五段目标）。`【目标说明】` 是可选段，旧目标没有它时 `brief` 为空；`verdict` 段用 `parseVerdict` 反向读：首行查 `VERDICT` 表（通过 / 未通过 / 停机 / 验证器故障）得 kind，`[路由] ` 前缀行得 route，其余是 reason；读不出 kind 就当没有判决，不猜。
-- `composeObjective` **锚点永不缩短**：锚点、焦点（含 notice 行）、判决段、验收先写入，账本按剩余空间逐条填，放不下的压成 `（另有 N 条未逐条列出：…）` 或空间不够时 `（另有 N 条未逐条列出，见会话日志）`。锚点块（含标题行）未超 cap 时预留短尾行空间，可选尾部再按 cap 截断；锚点块本身超 cap，或截断会让解析出的锚点不等于原文时，不做 `slice`，整份目标允许超预算，交宿主自己的上限裁决。`composeVerdict` 把判决压成四行以内（`kind` / `对应锚点：a｜b`（超 `ANCHOR_LINE_MAX_CHARS = 80` 截 `…`）/ 理由（超 `VERDICT_MAX_CHARS = 200` 截断加 `…`，是先让位的那个）/ `[路由]`），它的长度计入 `fixed`，跟 notice 一样优先于账本。
+- `composeObjective` **锚点永不缩短**：锚点、焦点（含 notice 行）、判决段、验收先写入，账本按剩余空间逐条填，放不下的压成 `（另有 N 条未逐条列出：…）` 或空间不够时 `（另有 N 条未逐条列出，见会话日志）`。锚点块（含标题行）未超 cap 时预留短尾行空间，可选尾部再按 cap 截断；锚点块本身超 cap，或截断会让解析出的锚点不等于原文时，不做 `slice`，整份目标允许超预算，交宿主自己的上限裁决。`composeVerdict` 把判决压成四行以内（`kind` / `对应锚点：a｜b`（超 `ANCHOR_LINE_MAX_CHARS = 80` 截 `…`）/ 理由（2.31 起 `VERDICT_MAX_CHARS = 480`，超上限截断加 `…`，是先让位的那个）/ `[路由]`），它的长度计入 `fixed`，跟 notice 一样优先于账本。
 - `notice` 是焦点段上方的一行：预算（剩 2 轮 / 最后一轮）或停滞 / 预算用尽。执行模型每轮通过宿主的 `<goal_round>` 读到它。
 - `findAnchor` 只认该 goal 首个 `create`，`edit` 事件里的锚点永远不读。
 - `unparkObjective(text, cap)` 是恢复时的归一化：认出焦点段开头的四种停机标记，`stalled` / `budget` 保留焦点（下一步本来就在），`stopped` / `error` 用账本当焦点（`逐条销账：…`），并且丢掉判决段——那一轮已经在对话流里显示过了。没有标记就原样返回（`changed: false`）。
@@ -97,7 +97,7 @@ session append cannot reenter while another append is being published
 
 **2.29 合同。** `GoalContract` 的字段是 `goalReading` / `requirements[{id, quote, statement, critical, evidenceNeeded}]` / `doneDefinition` / `ambiguities[{text, blocking, question?}]`。`validateContract` 检查：version、requirements 1–24 条、id 唯一、每条 `quote` 去空白后逐字出现在锚点里、至少一条 critical、blocking 歧义必须有 question。合同按 `goalId + anchorHash` 存 sidecar，判决阶段只读；`gateContractVerdict` 检查 `criteria` 覆盖所有 critical、id 都来自合同、`passed:true` 时关键项全 met 且账本为空、无 blocking 歧义；任何 iterate 的 `nextFocus` 必须绑定合同里 unmet 的 critical（`nextFocusCriterion`，只有一个 unmet 时自动绑定），绑不上就清空焦点停车。合同提示词第 6、7 条把「create_goal / objective / max_goal_rounds 等建目标机制说明」排除在 requirements 外，并限制 blocking 只用于会导致不同交付物、无法常理解消的歧义；文件覆盖、末尾换行、回答格式这类实现细节不阻塞。验证器发现漏项只能返回 `contractGap`，`validateContractGap` 同样要求 `quote` 逐字命中锚点；Host 作废判决、重生成一次合同（`revision + 1`，保留最近 3 版 history），每个锚点最多补一次，仍 blocking 才 park。合同门禁诊断 `contract-created / contract-loaded / contract-invalid / contract-gap / contract-parked`。
 
-`verifyCitedPaths(reason, exists)` 接在 `normalizeVerdict` 之后：`citedPaths` 只读盘符路径、以扩展名结尾的 POSIX 绝对路径、显式 `./`/`../` 相对路径三种形态（`http://`、`a/b`、`1/2` 都不算），只核对**绝对**的那部分是否 `existsSync`，缺一个就返回 `missing`，调用方强制 `passed: false` 并把「引用路径不存在：…」追加进 reason。账本里的路径不查（那是「还欠」的清单），相对路径也不查（按宿主 cwd 解析会冤判）。
+`verifyCitedPaths(reason, exists)` 仅在 `passed === true` 时作为通过门执行：`citedPaths` 只读盘符路径、以扩展名结尾的 POSIX 绝对路径、显式 `./`/`../` 相对路径三种形态（`http://`、`a/b`、`1/2` 都不算，2.31 起排除中文引号与方括号），只核对**绝对**的那部分是否 `existsSync`，缺一个就返回 `missing`，调用方强制 `passed: false` 并把「引用路径不存在：…」追加进 reason。未通过理由（常提到待生成的缺失路径）、账本里的路径与相对路径都不查。
 
 **产物现状（2.26）。** 验证器不再只读本轮文本证据。`maybeVerify` 在 `flush` 之后调用 `scanArtifacts`：
 
@@ -112,7 +112,7 @@ session append cannot reenter while another append is being published
 
 **只读产物工具（P1b）。** `callVerifier` 从一次性调用变成最多 4 次模型往返：模型可以调用 `list_artifacts`（只列清单元数据）和 `read_artifact`（按 id 读文本/HTML/DOCX 片段，单次 ≤8 KB，整轮 ≤48 KB，最多 `maxArtifactToolCalls` 次，默认 12）。工具只读 manifest 内、仍在工作区、非密钥、非二进制的文件（DOCX 例外：抽取正文）；Host 执行后把结果作为 tool 消息回填，读取会刷新该条 hash/状态并把 id 记入 `readIds`。验证器第一次给出判决时若还有 relevant 产物没读，同一路由带缺失 id 清单再跑一次（已读 id 不再要求）；但判决已经是 `passed:true` 且 `artifactCheck` 开启时，不再先重问，直接把证据缺口交给 2.28 的 closure，少一次同义调用。仍不读则 Host 门拒绝；2.28 起不再把下一焦点写成逐项读取，而是走 closure / park。路由不支持工具时第一次请求失败即降级为纯文本；工具预算用尽后最后一轮撤掉工具，逼模型按已有证据输出 JSON。`ctx.llm.prepareCall` 的一次性 dispatch 限制在这里不适用：每个往返走 `ctx.llm.stream`，prepareCall 只用于校验路由和取配置。诊断步骤 `artifact-scan` / `artifact-tool-call` / `artifact-tool-denied` / `artifact-tool-cap` / `verify-retry`（`why: artifacts-unread`）。
 
-**视觉（P2）没有假装。** 图片/二进制产物只登记 hash、大小和 `unreadable`，不把「文件存在」当「画面合格」；验证器路由没有图像块通道时，这类产物不能支撑 `passed:true`。截图语义判断要等宿主提供视觉附件通道，本版不做主观审美评分，也不自行起浏览器。
+**视觉通道（2.31）。** 验证器路由声明 `inputModalities: ['image']` 且宿主提供 `attachments` 服务时，`read_artifact` 可验证图片魔数、通过 `attachments.saveImage` 持久化并返回 `ImageBlock`，视觉验证器实际读图后即可通过 `gateVerdict`；纯文本路由或无 `attachments` 服务时，图片/二进制仍保守标记为 `unreadable` 并停车交人工确认。
 
 **判决必须点名锚点（2.24）。** 验证器输出多一个 `anchorHits`：逐字引用锚点原文中本轮证据对照过的条款片段，1–6 条。它在验证器循环里就核：回复可用 = `extractJson` 解得开 **且** `quoteAnchor(normalizeVerdict(parsed).anchorHits, anchor).length > 0`。`quoteAnchor` 两侧去掉所有空白后 `includes`（锚点在目标里可能被折行、引用没有），丢非字符串 / 空 / 重复 / 非逐字的项，锚点为空返回 `[]`。一条都对不上与坏 JSON 走同一条路：`retried` 单标志，同一路由 `attempts.splice(index + 1, 0, attempt)` 再问一次，仍不行就抛 → 验证器故障停机（不走回退路由——是模型答得不对，不是路由坏）。再问时 prompt = 原 input + `ANCHOR_RETRY_NOTE`（只对「没点名锚点」附注；坏 JSON 不附，因为它缺的不是提醒），超时按 prompt 长度算。诊断 `verify-retry` 带 `why`。循环结束后写入的 `anchorHits` 只保留逐字命中的项，所以目标里与展开面板里的「对应锚点」只会有用户自己的话。为什么要这条：锚点逐字不改、每轮注入、验证器 schema 碰不到，这些都是硬保证，但没有东西要求验证器**说自己对照了锚点的哪一句**——判决理由可以写得很像样却与锚点一字不沾。`anchorHits` 把「对照过」变成可核对的声明；提示词同时要求：焦点对不上锚点任何一条 = 方向漂了 → `passed:false`、`nextFocus:''` 停机交人。**自定义 `system` 提示必须要求输出 `anchorHits`**，否则每次判决都被当不可读判决停机。
 

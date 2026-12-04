@@ -10,7 +10,7 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { shortHash, loadManifest, saveManifest } from '../artifacts.js'
+import { shortHash, loadManifest, saveManifest, snapshotFile } from '../artifacts.js'
 
 // Tests must not append to the real decision trail in the user's ~/.dsh.
 process.env.DSH_GOAL_ITERATION_DIAG = '0'
@@ -249,7 +249,7 @@ async function* answerTurn(text, finish = 'stop') {
  * A fake cordis context plus a fake goal/session/agent triple.
  * @param reply - verifier text; a function receives the request input.
  */
-function harness({ reply, goal = makeGoal(), events = makeEvents(), config = {}, contract, contractFinish = 'stop', preloadContract } = {}) {
+function harness({ reply, goal = makeGoal(), events = makeEvents(), config = {}, contract, contractFinish = 'stop', preloadContract, workspaceChanges, attachments, resolveModelInfo } = {}) {
   // Every fixture reuses goal-1. A contract cached by the previous test would
   // otherwise decide this test's requirements before its own reply is seen.
   rmSync(join(process.env.DSH_GOAL_ITERATION_HOME, 'goal-iteration-contracts'), { recursive: true, force: true })
@@ -298,7 +298,14 @@ function harness({ reply, goal = makeGoal(), events = makeEvents(), config = {},
 
   const ctx = {
     logger: { warn: (message) => calls.push(['warn', message]) },
-    inject(_names, cb) { cb({ agentDefaultModel: undefined, effect(fn) { fn(); return () => {} } }) },
+    inject(names, cb) {
+      cb({
+        agentDefaultModel: undefined,
+        workspaceChanges: names.includes('workspaceChanges') ? workspaceChanges : undefined,
+        attachments: names.includes('attachments') ? attachments : undefined,
+        effect(fn) { fn(); return () => {} },
+      })
+    },
     effect(fn) {
       const dispose = fn()
       return () => { if (typeof dispose === 'function') dispose() }
@@ -341,8 +348,10 @@ function harness({ reply, goal = makeGoal(), events = makeEvents(), config = {},
       },
     },
     llm: {
+      ...(typeof resolveModelInfo === 'function' ? { resolveModelInfo } : {}),
       async prepareCall(request) {
         state.routes.push(request?.provider)
+        state.maxTokensSeen = [...(state.maxTokensSeen ?? []), request?.maxTokens]
         if (request?.provider === 'dead') throw new Error('route is gone')
         return { config: { provider: request.provider, model: request.model }, stream: guardedStream }
       },
@@ -1752,9 +1761,239 @@ test('a closure that omits the old ledger cannot complete a goal that still carr
     }
     await runTurn(h)
     assert.equal(h.calls.some(([name]) => name === 'complete'), false)
-    assert.ok(h.calls.some(([name]) => name === 'resume'), 'the old ledger keeps the goal working')
-    const written = h.calls.filter(([name]) => name === 'edit').map(([, arg]) => arg).join('\n')
-    assert.match(written, /旧账：补一版说明/)
+  assert.ok(h.calls.some(([name]) => name === 'resume'), 'the old ledger keeps the goal working')
+  const written = h.calls.filter(([name]) => name === 'edit').map(([, arg]) => arg).join('\n')
+  assert.match(written, /旧账：补一版说明/)
+  } finally {
+    rmSync(cwd, { recursive: true, force: true })
+  }
+})
+
+test('a blocking contract ambiguity unblocks once the user clarifies in chat and resumes', async () => {
+  const events = makeEvents(1, 1)
+  let contractCalls = 0
+  const h = harness({
+    events,
+    contract: (input) => {
+      contractCalls += 1
+      if (input.includes('输出语言用中文')) {
+        return JSON.stringify({
+          version: 1,
+          goalReading: '用中文接上 12 个指标',
+          doneDefinition: '完成 12 个指标并用中文输出',
+          requirements: [{
+            id: 'c1',
+            quote: HIT,
+            statement: '接上 12 个指标',
+            evidenceNeeded: '证据',
+            critical: true,
+          }],
+          ambiguities: [],
+        })
+      }
+      return JSON.stringify({
+        version: 1,
+        goalReading: ANCHOR,
+        doneDefinition: '完成',
+        requirements: [{ id: 'c1', quote: HIT, statement: '接上指标', evidenceNeeded: '证据', critical: true }],
+        ambiguities: [{ text: '输出语言未定', blocking: true, question: '请问输出用中文还是英文？' }],
+      })
+    },
+    reply: JSON.stringify({
+      passed: true,
+      reason: '按中文要求已完成全部指标',
+      anchorHits: [HIT],
+      criteria: [{ id: 'c1', status: 'met', critical: true }],
+      left: [],
+    }),
+  })
+  await runTurn(h)
+  assert.equal(h.state.goal.phase, 'paused')
+  assert.ok(h.state.goal.objective.includes('目标合同待确认'))
+  // Simulate durable log containing the park edit, the user's answer, and resume.
+  events.push({
+    seq: 5,
+    type: 'goal/change',
+    data: { kind: 'goal/change', operation: 'edit', goal: { ...h.state.goal } },
+  })
+  events.push({
+    seq: 6,
+    type: 'user/message',
+    data: { turn: 2, source: { kind: 'user' }, message: { content: [{ type: 'text', text: '输出语言用中文' }] } },
+  })
+  h.state.goal = { ...h.state.goal, phase: 'active', activation: 'armed' }
+  await runTurn(h)
+  assert.equal(contractCalls, 2, 'contract regenerates with user clarification instead of deadlocking')
+  assert.equal(h.state.goal.phase, 'complete')
+})
+
+test('a manual /goal edit updates the anchor snapshot instead of reverting on the next round', async () => {
+  const newGoalText = '改成把 6 个财务指标接上真实数据库'
+  const h = harness({
+    reply: JSON.stringify({
+      passed: true,
+      reason: '6 个财务指标已接通',
+      anchorHits: ['6 个财务指标接上真实数据库'],
+      criteria: [{ id: 'c1', status: 'met', critical: true }],
+      left: [],
+    }),
+  })
+  // Simulate user running `/goal edit <newGoalText>` externally.
+  h.state.goal = { ...h.state.goal, revision: h.state.goal.revision + 1, objective: newGoalText }
+  for (const fn of h.presented['goal/changed'] ?? []) {
+    fn({ agent: h.agent, change: { operation: 'edit', goal: h.state.goal } })
+  }
+  await runTurn(h)
+  assert.equal(h.state.goal.phase, 'complete')
+  assert.equal(parseObjective(h.state.goal.objective).anchor, newGoalText)
+})
+
+test('a closure that drops criteria or fabricates anchorHits cannot bypass the contract', async () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'gi-closure-bypass-'))
+  try {
+    writeFileSync(join(cwd, 'report.txt'), 'real content')
+    const hash = shortHash(readFileSync(join(cwd, 'report.txt')))
+    const h = harness({ events: artifactEvents(cwd) })
+    h.ctx.llm.stream = async function* () {
+      h.state.requests = (h.state.requests ?? 0) + 1
+      if (h.state.requests === 1) {
+        yield* answerTurn(JSON.stringify({ passed: true, reason: 'done', anchorHits: [HIT], left: [] }))
+        return
+      }
+      if (h.state.requests === 2) {
+        yield* toolTurn('read_artifact', JSON.stringify({ id: 'a1' }), 't2')
+        return
+      }
+      // Bypass attempt: fabricated anchorHit not in anchor, and empty criteria.
+      yield {
+        type: 'text-delta',
+        text: JSON.stringify({
+          passed: true,
+          reason: 'bypass',
+          anchorHits: ['锚点里根本没有这句话'],
+          criteria: [],
+          left: [],
+          artifactRefs: [{ id: 'a1', hash }],
+        }),
+      }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    }
+    await runTurn(h)
+    assert.equal(h.state.goal.phase, 'paused', 'fabricated closure must not complete the goal')
+    assert.equal(h.calls.some(([name]) => name === 'complete'), false)
+  } finally {
+    rmSync(cwd, { recursive: true, force: true })
+  }
+})
+
+test('aborting runMaintenance cancels the in-flight verifier cleanly without false-pausing', async () => {
+  const controller = new AbortController()
+  const h = harness({ config: { provider: 'hang', model: 'm' } })
+  let maintenanceDone
+  h.agent.runMaintenance = (job) => {
+    maintenanceDone = job(controller.signal)
+    return maintenanceDone
+  }
+  for (const fn of h.presented['session/event'] ?? []) {
+    fn(h.session, { type: 'turn/end', data: { turn: 1, reason: { kind: 'stop' } } })
+  }
+  await new Promise(resolve => setTimeout(resolve, 20))
+  controller.abort(new Error('user cancelled'))
+  await maintenanceDone
+  assert.equal(h.calls.some(([name]) => name === 'pause'), false, 'user cancel must not park the goal as broken')
+  assert.equal(h.state.goal.phase, 'active')
+})
+
+test('main verifier raises maxTokens to 8192 when truncated with max-tokens', async () => {
+  const h = harness({})
+  h.ctx.llm.stream = async function* () {
+    h.state.requests = (h.state.requests ?? 0) + 1
+    if (h.state.requests === 1) {
+      yield { type: 'finish', reason: { kind: 'max-tokens' } }
+      return
+    }
+    yield* answerTurn(JSON.stringify({ passed: true, reason: '扩容后完整返回', anchorHits: [HIT], left: [] }))
+  }
+  await runTurn(h)
+  assert.equal(h.state.goal.phase, 'complete')
+  assert.ok(h.state.maxTokensSeen.includes(8192), 'truncated verifier retries with 8192 token budget')
+})
+
+test('a failing verdict naming a missing file is not tagged with cited-path-missing', async () => {
+  const h = harness({
+    reply: JSON.stringify({
+      passed: false,
+      reason: '缺少交付文件 D:\\nonexistent-xyz-999\\report.pdf，请先生成',
+      anchorHits: [HIT],
+      criteria: [{ id: 'c1', status: 'unmet', critical: true }],
+      left: ['生成 report.pdf'],
+      nextFocus: { criterionId: 'c1', instruction: '生成 report.pdf' },
+    }),
+  })
+  await runTurn(h)
+  const written = h.calls.find(([name]) => name === 'edit')[1]
+  assert.equal(written.includes('引用路径不存在'), false)
+  assert.equal(h.calls.some(([name]) => name === 'resume'), true)
+})
+
+test('a vision-capable verifier reads PNG artifacts via attachments and receives workspaceChanges diff', async () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'gi-vision-ws-'))
+  try {
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0])
+    writeFileSync(join(cwd, 'poster.png'), png)
+    const hash = snapshotFile(join(cwd, 'poster.png')).hash
+    const events = [
+      ...artifactEvents(cwd, 1, 'poster.png'),
+      { seq: 3.9, type: 'workspace/changes', data: { turn: 1 } },
+    ]
+    let savedImages = 0
+    let sawImageBlock = false
+    let sawDiffSection = false
+    const h = harness({
+      events,
+      resolveModelInfo: async () => ({ inputModalities: ['text', 'image'] }),
+      attachments: {
+        imageLimits: { maxImageBytes: 1024 * 1024 },
+        async saveImage(input) {
+          savedImages += 1
+          return { attachmentId: 'att-1', mediaType: input.mediaType, bytes: input.data.byteLength, width: 100, height: 100 }
+        },
+      },
+      workspaceChanges: {
+        summary: () => ({
+          turn: 1, cwd, total: 1, added: 0, deleted: 0,
+          files: [{ path: 'poster.png', display: 'poster.png', added: 0, deleted: 0, binary: true }],
+        }),
+        diff: async () => ({ kind: 'binary', path: 'poster.png', display: 'poster.png' }),
+      },
+    })
+    h.ctx.llm.stream = async function* (req) {
+      h.state.requests = (h.state.requests ?? 0) + 1
+      const firstText = req?.messages?.[0]?.content?.[0]?.text ?? ''
+      if (firstText.includes('本轮工作区变更摘要')) sawDiffSection = true
+      for (const msg of req?.messages ?? []) {
+        if (Array.isArray(msg.content) && msg.content.some(b => b.type === 'image' && b.attachment?.attachmentId === 'att-1')) {
+          sawImageBlock = true
+        }
+      }
+      if (h.state.requests === 1) {
+        yield* toolTurn('read_artifact', JSON.stringify({ id: 'a1' }), 'v1')
+        return
+      }
+      yield* answerTurn(JSON.stringify({
+        passed: true,
+        reason: '视觉核验 poster.png 符合要求',
+        anchorHits: [HIT],
+        criteria: [{ id: 'c1', status: 'met', critical: true }],
+        left: [],
+        artifactRefs: [{ id: 'a1', hash }],
+      }))
+    }
+    await runTurn(h)
+    assert.equal(savedImages, 1, 'image saved through DSH attachments service')
+    assert.equal(sawImageBlock, true, 'tool result message carried an ImageBlock to the vision verifier')
+    assert.equal(sawDiffSection, true, 'workspaceChanges summary reached the verifier input')
+    assert.equal(h.state.goal.phase, 'complete')
   } finally {
     rmSync(cwd, { recursive: true, force: true })
   }

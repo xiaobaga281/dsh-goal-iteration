@@ -754,11 +754,14 @@ test('a written verdict is read back as the same verdict', () => {
   // reason, and the cap still holds with all four present.
   const four = composeVerdict({ kind: 'failed', anchorHits: [HIT], reason: '证据只有自述', route: 'a/b' })
   assert.deepEqual(four.split('\n'), ['未通过', `对应锚点：${HIT}`, '证据只有自述', '[路由] a/b'])
-  const long = composeVerdict({ kind: 'failed', anchorHits: [HIT], reason: '证'.repeat(400), route: 'a/b' })
-  assert.ok(long.length <= 200, long.length)
+  const long = composeVerdict({ kind: 'failed', anchorHits: [HIT], reason: '证'.repeat(600), route: 'a/b' })
+  assert.ok(long.length <= 480, long.length)
+  assert.ok(long.length > 200, 'default verdict budget preserves concrete diagnostic feedback')
   assert.ok(long.endsWith('[路由] a/b'), 'the route survives the shortening')
   assert.ok(long.includes(`对应锚点：${HIT}`), 'and so do the anchor clauses')
   assert.equal(parseVerdict(long).reason.endsWith('…'), true, 'the reason is what gives way')
+  const tight = composeVerdict({ kind: 'failed', anchorHits: [HIT], reason: '证'.repeat(400), route: 'a/b' }, 200)
+  assert.ok(tight.length <= 200, tight.length)
   // Many clauses are joined on one line and the line is capped.
   const many = composeVerdict({ kind: 'failed', anchorHits: ['把 dashboard'.repeat(12), HIT], reason: 'r', route: '' })
   assert.ok(many.split('\n')[1].length <= 80 + 6, many.split('\n')[1])

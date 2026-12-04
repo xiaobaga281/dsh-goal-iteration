@@ -37,6 +37,7 @@ import {
   ANCHOR_RETRY_NOTE,
   isContinuation,
   findCreationAnchorMessages,
+  findHumanMessagesAfter,
   anchorHash,
   makeAnchorSnapshot,
   normalizeContract,
@@ -1117,4 +1118,113 @@ test('a blocking ledger item must name a contract requirement', () => {
   }), contract)
   assert.equal(gated.ok, false)
   assert.ok(gated.problems.some(item => item.code === 'LEDGER_UNBOUND'))
+})
+
+test('/goal created after earlier chat messages does not hijack the anchor', () => {
+  const events = [
+    evt(1, 'turn/start', { turn: 1 }),
+    evt(2, 'user/message', { turn: 1, source: { kind: 'user' }, message: { content: [{ type: 'text', text: '帮我看看这个项目是干嘛的' }] } }),
+    evt(3, 'assistant/message', { message: { content: [{ type: 'text', text: '这是一个示例项目' }] } }),
+    evt(4, 'turn/end', { turn: 1, reason: { kind: 'completed' } }),
+    evt(5, 'command/run', { name: 'goal', rawInput: '请实现用户登录功能' }),
+    evt(6, 'goal/change', { kind: 'goal/change', operation: 'create', goal: { id: 'g-cmd', revision: 1, objective: '请实现用户登录功能' } }),
+  ]
+  const capture = findCreationAnchorMessages(events, 'g-cmd')
+  assert.equal(capture.text, '', 'slash /goal must fall back to goal.objective rather than an older chat turn')
+  assert.equal(capture.source, 'goal-objective')
+  assert.equal(capture.contextIncomplete, false)
+
+  // Even without an explicit command/run event, a create after turn/end is not
+  // inside that finished human turn.
+  const withoutCmd = events.filter(e => e.type !== 'command/run')
+  assert.equal(findCreationAnchorMessages(withoutCmd, 'g-cmd').text, '')
+})
+
+test('back-referencing follow-ups join prior discussion, and findHumanMessagesAfter reads post-park replies', () => {
+  assert.equal(isContinuation('好的，按刚才讨论的方案加上错误处理，开始做吧'), true)
+  const events = [
+    evt(1, 'turn/start', { turn: 1 }),
+    evt(2, 'user/message', { turn: 1, source: { kind: 'user' }, message: { content: [{ type: 'text', text: '需要实现导出 CSV 和 PDF 两种格式' }] } }),
+    evt(3, 'turn/end', { turn: 1, reason: { kind: 'completed' } }),
+    evt(4, 'turn/start', { turn: 2 }),
+    evt(5, 'user/message', { turn: 2, source: { kind: 'user' }, message: { content: [{ type: 'text', text: '好的，按刚才讨论的方案加上错误处理，开始做吧' }] } }),
+    evt(6, 'goal/change', { kind: 'goal/change', operation: 'create', goal: { id: 'g-ref', revision: 1, objective: '导出功能' } }),
+    evt(7, 'user/message', { turn: 3, source: { kind: 'goal', round: 1 }, message: { content: [{ type: 'text', text: 'go' }] } }),
+    evt(8, 'user/message', { turn: 4, source: { kind: 'user' }, message: { content: [{ type: 'text', text: '输出语言用中文' }] } }),
+  ]
+  const capture = findCreationAnchorMessages(events, 'g-ref')
+  assert.equal(capture.source, 'user-message-thread')
+  assert.match(capture.text, /导出 CSV 和 PDF/)
+  assert.match(capture.text, /加上错误处理/)
+  const after = findHumanMessagesAfter(events, 6)
+  assert.deepEqual(after.map(item => item.text), ['输出语言用中文'])
+})
+
+test('collectRoundEvidence preserves closing test outputs on truncation and includes PTC calls', () => {
+  const events = [
+    evt(1, 'turn/start', { turn: 1 }),
+    evt(2, 'tool/result', { message: { name: 'read', content: [{ type: 'text', text: 'OPENING ' + 'a'.repeat(1200) }] } }),
+    evt(3, 'tool/ptc-dispatch-start', { name: 'write', arguments: { path: 'app.js' }, subCallId: 'p1' }),
+    evt(4, 'tool/ptc-dispatch-end', { name: 'write', output: 'ptc wrote app.js', subCallId: 'p1' }),
+    evt(5, 'tool/result', { message: { name: 'bash', content: [{ type: 'text', text: 'FINAL TEST RESULT: 12 passed, 0 failed' }] } }),
+    evt(6, 'turn/end', { turn: 1, reason: { kind: 'completed' } }),
+  ]
+  const text = collectRoundEvidence(events, 1, 600)
+  assert.match(text, /OPENING/, 'opening context is kept')
+  assert.match(text, /FINAL TEST RESULT: 12 passed, 0 failed/, 'closing verification output survives truncation')
+  assert.match(text, /evidence truncated/)
+  const full = collectRoundEvidence(events, 1, 5000)
+  assert.match(full, /\[call write \(ptc\)\]/)
+  assert.match(full, /ptc wrote app\.js/)
+})
+
+test('citedPaths excludes Chinese quotes and brackets around paths', () => {
+  assert.deepEqual(
+    citedPaths('已核对「D:\\work\\out.md」和 [D:\\work\\b.txt]，以及（/srv/a/c.json）'),
+    ['D:\\work\\out.md', 'D:\\work\\b.txt', '/srv/a/c.json'],
+  )
+})
+
+test('nextFocus supports binding multiple unmet critical criteria, and contractAcceptance marks live status', () => {
+  const contract = normalizeContract({
+    version: 1,
+    goalReading: '完成甲乙丙',
+    doneDefinition: '甲乙丙成立',
+    requirements: [
+      { id: 'r1', quote: '甲', statement: '完成甲', evidenceNeeded: '文件甲', critical: true },
+      { id: 'r2', quote: '乙', statement: '完成乙', evidenceNeeded: '文件乙', critical: true },
+      { id: 'r3', quote: '丙', statement: '完成丙', evidenceNeeded: '文件丙', critical: true },
+    ],
+    ambiguities: [],
+  })
+  const verdict = normalizeVerdict({
+    passed: false,
+    reason: '合并推进 r2 和 r3',
+    criteria: [
+      { id: 'r1', status: 'met', critical: true },
+      { id: 'r2', status: 'unmet', critical: true },
+      { id: 'r3', status: 'unmet', critical: true },
+    ],
+    nextFocus: { criterionIds: ['r2', 'r3'], instruction: '一轮同时完成乙和丙并跑测试' },
+  })
+  const bound = bindFocusToContract(verdict, contract)
+  assert.equal(bound.withheld, false)
+  assert.deepEqual(bound.verdict.nextFocusCriteria, ['r2', 'r3'])
+  assert.equal(bound.verdict.nextFocusCriterion, 'r2')
+
+  const badged = contractAcceptance(contract, ['r1｜完成甲 [未通过]', 'r2｜完成乙'], verdict.criteria, ['r3'])
+  assert.deepEqual(badged.acceptance, [
+    'r1｜完成甲 [已通过]',
+    'r2｜完成乙 [未通过]',
+    'r3｜完成丙（证据：文件丙） [回归!]',
+  ])
+})
+
+test('detectStall forgives coarse criteria stall when artifacts changed and the ledger shrank', () => {
+  const h = (lefts) => lefts.map((left, i) => ({ focus: `f${i}`, left }))
+  const unmet = [{ id: 'r1', status: 'unmet', critical: true }]
+  const progress = { trail: [unmet, unmet], current: unmet, artifactsChanged: true, ledgerShrank: true }
+  assert.equal(detectStall(h([['a', 'b', 'c'], ['a', 'b']]), ['a'], 3, progress).stalled, false)
+  // Without real shrinking + file change, criteria stall still fires.
+  assert.equal(detectStall(h([['a'], ['b']]), ['c'], 3, { trail: [unmet, unmet], current: unmet, artifactsChanged: false, ledgerShrank: false }).stalled, true)
 })

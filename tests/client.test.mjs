@@ -331,7 +331,9 @@ test('a create_goal that never iterated says 无需迭代 on its first turn', ()
   const oneGoal = { goal: { id: 'goal-1', phase: 'complete', objective: 'x' }, roundsStarted: 1 }
   const one = { goalId: 'goal-1', roundsStarted: 1, rounds: oneGoalRound }
   assert.equal(render(view, { t, node: { data: { turn: 1 } }, useProjection: faces(oneGoal, one) }), null)
-  assert.match(wordsOf(render(view, { t, node: { data: { turn: 2 } }, useProjection: faces(oneGoal, one) })), /^目标已完成/)
+  const oneGoalRendered = render(view, { t, node: { data: { turn: 2 } }, useProjection: faces(oneGoal, one) })
+  assert.match(wordsOf(oneGoalRendered), /^目标已完成/)
+  assert.ok(textOf(oneGoalRendered).includes('共 2 轮'), 'two-turn create_goal completion shows total round count')
 
   // A multi-round goal keeps the human turn silent; only its goal rounds speak.
   const rounds = [

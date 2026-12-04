@@ -18,12 +18,15 @@ import {
   isSecretPath,
   isVerificationCommand,
   loadManifest,
+  readArtifactSlice,
   readArtifactText,
   readText,
   resolveSessionWorkspace,
   saveManifest,
   scanArtifacts,
   shortHash,
+  snapshotFile,
+  sniffImageMediaType,
   withinRoot,
 } from '../artifacts.js'
 import { buildVerifierInput, normalizeVerdict, resolveConfig } from '../logic.js'
@@ -761,4 +764,112 @@ test('a visual artifact is a human review even when artifactRefs is missing', ()
   } finally {
     w.done()
   }
+})
+
+test('str_replace_editor view is a read-back, never a write', () => {
+  const { root, done } = workspace()
+  try {
+    const file = join(root, 'app.ts')
+    writeFileSync(file, 'export const v = 1')
+    const events = eventsOf([
+      { name: 'str_replace_editor', args: { command: 'str_replace', path: 'app.ts' }, id: 'e1' },
+      { name: 'str_replace_editor', args: { command: 'view', path: 'app.ts' }, id: 'v1' },
+    ], [
+      { id: 'e1', text: 'ok' },
+      { id: 'v1', text: '1: export const v = 1' },
+    ])
+    const writes = collectWrites(events, 3, root)
+    const reads = collectReadbacks(events, 3, root)
+    assert.equal(writes.length, 1)
+    assert.equal(reads.length, 1)
+    assert.ok(reads[0].seq > writes[0].seq)
+    const scan = scanArtifacts({ events, turn: 3, root, previous: [], round: 1 })
+    assert.equal(scan.manifest[0].readback, true)
+    assert.equal(scan.manifest[0].status, 'fresh')
+  } finally { done() }
+})
+
+test('intentionally deleting a scratch file removes it instead of permanently locking the gate', () => {
+  const { root, done } = workspace()
+  try {
+    const scratch = join(root, 'tmp_helper.py')
+    const deliverable = join(root, 'final.md')
+    writeFileSync(scratch, 'print(1)')
+    writeFileSync(deliverable, '# Final')
+    const first = scanArtifacts({
+      events: eventsOf([
+        { name: 'write', args: { file_path: 'tmp_helper.py' } },
+        { name: 'write', args: { file_path: 'final.md' } },
+        { name: 'read', args: { file_path: 'final.md' } },
+      ]),
+      turn: 3, root, previous: [], round: 1, anchor: '交付 final.md',
+    })
+    assert.equal(first.manifest.length, 2)
+    rmSync(scratch)
+    const second = scanArtifacts({
+      events: eventsOf(
+        [{ name: 'pwsh', args: { command: 'Remove-Item tmp_helper.py' }, id: 'rm1' }],
+        [{ id: 'rm1', text: '', exitCode: 0 }],
+      ),
+      turn: 3, root, previous: first.manifest, round: 2, anchor: '交付 final.md',
+    })
+    assert.deepEqual(second.manifest.map(item => item.path), [deliverable])
+    // Deleting the anchor deliverable itself STILL stays missing and blocks.
+    rmSync(deliverable)
+    const third = scanArtifacts({
+      events: eventsOf(
+        [{ name: 'pwsh', args: { command: 'Remove-Item final.md' }, id: 'rm2' }],
+        [{ id: 'rm2', text: '', exitCode: 0 }],
+      ),
+      turn: 3, root, previous: second.manifest, round: 3, anchor: '交付 final.md',
+    })
+    assert.equal(third.manifest[0].status, 'missing')
+  } finally { done() }
+})
+
+test('workspaceChangedFiles tracks silent script writes, and readArtifactSlice supports line ranges and query', () => {
+  const { root, done } = workspace()
+  try {
+    const file = join(root, 'generated.txt')
+    writeFileSync(file, 'line one\nline two\nTARGET_TOKEN here\nline four\nline five')
+    const scan = scanArtifacts({
+      events: eventsOf([]),
+      turn: 3, root, previous: [], round: 1,
+      workspaceChangedFiles: [{ path: 'generated.txt', added: 5, deleted: 0 }],
+    })
+    assert.equal(scan.manifest.length, 1)
+    assert.equal(scan.manifest[0].path, file)
+    assert.equal(scan.manifest[0].relevant, true)
+
+    const byLines = readArtifactSlice(file, { lineStart: 2, lineEnd: 4 })
+    assert.match(byLines.text, /2: line two/)
+    assert.match(byLines.text, /4: line four/)
+    const byQuery = readArtifactSlice(file, { query: 'target_token' })
+    assert.match(byQuery.text, /3: TARGET_TOKEN here/)
+  } finally { done() }
+})
+
+test('visionCapable verifier allows an image artifact once visually read, and requires reading first', () => {
+  const { root, done } = workspace()
+  try {
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0])
+    const file = join(root, 'chart.png')
+    writeFileSync(file, png)
+    assert.equal(sniffImageMediaType(png), 'image/png')
+    const hash = snapshotFile(file).hash
+    const manifest = [{ id: 'a1', path: file, kind: 'image', status: 'unreadable', hash, readback: false, relevant: true }]
+    const unread = gateVerdict(
+      { passed: true, reason: 'ok', artifactRefs: [{ id: 'a1', hash }] },
+      { manifest, writes: [], verifierReads: new Set(), visionCapable: true },
+    )
+    assert.equal(unread.passed, false)
+    assert.equal(unread.gate.repairable, true)
+    assert.equal(unread.gate.problems[0].code, 'VERIFIER_NOT_READ')
+
+    const verified = gateVerdict(
+      { passed: true, reason: 'ok', artifactRefs: [{ id: 'a1', hash }] },
+      { manifest, writes: [], verifierReads: new Set(['a1']), visionCapable: true },
+    )
+    assert.equal(verified.passed, true)
+  } finally { done() }
 })
