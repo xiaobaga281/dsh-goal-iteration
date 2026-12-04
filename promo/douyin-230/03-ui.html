@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>dsh-goal-iteration 2.30.0 · 暂停状态</title>
+<link rel="stylesheet" href="base.css">
+<link rel="stylesheet" href="overrides.css">
+<style>
+  .hero-art.art-ui{padding:56px 24px 0}
+  .hero-art.art-ui .ui-top{font-size:15px}
+  .hero-art.art-ui .ui-rule{margin-top:14px}
+  .hero-art.art-ui .ui-turn{margin-top:20px;font-size:15px}
+  .hero-art.art-ui .ui-row{margin-top:22px;gap:14px}
+  .hero-art.art-ui .ui-row b{font-size:32px;letter-spacing:.06em}
+  .hero-art.art-ui .ui-status{margin-top:14px;font-size:18px;color:var(--fg2)}
+  .hero-art.art-ui .ui-status i{background:var(--amber);box-shadow:0 0 12px rgba(199,165,111,.7)}
+  .hero-art.art-ui .ui-status b{color:var(--amber);font-weight:400}
+  .hero-art.art-ui .ui-msg{margin-top:24px;font-size:19px;line-height:1.65;width:100%}
+  .hero-art.art-ui .ui-hint{left:24px;right:24px;bottom:22px;font-size:15px;line-height:1.5}
+  .states{grid-template-columns:repeat(3,1fr);gap:0 24px;margin-top:20px}
+  .state{min-height:128px;padding:14px 0 18px}
+  .state .l{font-size:20px}
+  .state .d{font-size:18px;line-height:1.55;max-width:300px}
+  .state-note{font-size:20px;line-height:1.5;padding:0 0 18px 24px}
+  .thesis{margin-top:32px}
+</style>
+</head>
+<body>
+<div class="stage">
+  <div class="grid"></div>
+  <div class="grain"></div>
+
+  <div class="masthead">
+    <div class="brand">
+      <svg width="26" height="26" viewBox="0 0 36 36" aria-hidden="true">
+        <defs><linearGradient id="brand-mark-233" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0" stop-color="#9ec5e8"/><stop offset="1" stop-color="#5f7f9f"/></linearGradient></defs>
+        <path d="M28 11a12 12 0 1 0 1.4 9" fill="none" stroke="url(#brand-mark-233)" stroke-width="2.6" stroke-linecap="round"/>
+        <path d="M28 6v6h-6" fill="none" stroke="url(#brand-mark-233)" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+        <circle cx="18" cy="18" r="3.2" fill="#9ec5e8"/>
+      </svg>
+      <span class="name">dsh-goal-iteration</span>
+      <span class="slash">/</span>
+      <span class="tag">DSH PLUGIN</span>
+    </div>
+    <div class="issue"><div class="n">v2.30.0</div><div class="v">UPDATE · 03 / 04</div></div>
+  </div>
+  <div class="rule"></div>
+
+  <div class="kicker">DSH PLUGIN · THE PAUSED ROW</div>
+  <h1 class="headline">暂停，<br>不是失败</h1>
+  <p class="deck">没做完的清单还在；<br>回答后，同一轮继续检查。</p>
+
+  <div class="hero-art art-ui">
+    <div class="fig"><b>FIG.03</b> / PAUSED ROW</div>
+    <div class="ui-top"><span>GOAL · ROUND 02</span><span>2.30.0</span></div>
+    <div class="ui-rule"></div>
+    <div class="ui-turn">目标自迭代 · 第 2 轮</div>
+    <div class="ui-row"><i class="line"></i><b>目标已暂停</b><i class="line"></i></div>
+    <div class="ui-status"><i></i><b>等你确认</b> · 不是任务失败</div>
+    <div class="ui-msg">还有 2 项没做完：<br>· 跨轮核对<br>· 清单为空</div>
+    <div class="ui-hint">回答后，同一轮重新检查</div>
+  </div>
+
+  <div class="lower">
+    <div class="section-top"><span><b>THE PAUSED ROW</b> / 05 STATES</span><span>清单保留 · 不自动重跑</span></div>
+    <div class="states">
+      <article class="state"><div class="l"><i class="dot"></i>执行中</div><div class="d">还在做，清单继续更新。</div></article>
+      <article class="state"><div class="l"><i class="dot"></i>待确认</div><div class="d">验收判断不了，停下来问人。</div></article>
+      <article class="state"><div class="l"><i class="dot" style="--c:var(--amber)"></i>已暂停</div><div class="d">清单保留，不会自己又跑。</div></article>
+      <article class="state"><div class="l"><i class="dot"></i>已恢复</div><div class="d">回答后，同一轮继续检查。</div></article>
+      <article class="state"><div class="l"><i class="dot" style="--c:var(--mint)"></i>已完成</div><div class="d">清单为空，才收工。</div></article>
+      <div class="state-note">暂停不是失败，<br><b>是让你确认。</b></div>
+    </div>
+    <div class="thesis">先确认，<b>再继续。</b></div>
+    <div class="proof"><span>209 TESTS · 0 FAIL · v2.30.0</span><span>清单保留 · 恢复后同一轮可审</span></div>
+  </div>
+
+  <div class="footer">
+    <span><b>dsh-goal-iteration</b> / DSH PLUGIN · MIT</span>
+    <span class="r"><span>CHANGELOG.md</span><span>03 / 04</span></span>
+  </div>
+  <div class="corner tl"></div><div class="corner tr"></div><div class="corner bl"></div><div class="corner br"></div>
+  <div class="vignette"></div>
+</div>
+</body>
+</html>

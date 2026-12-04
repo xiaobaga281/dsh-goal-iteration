@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>dsh-goal-iteration 2.30.0 · 前后对比</title>
+<link rel="stylesheet" href="base.css">
+<link rel="stylesheet" href="overrides.css">
+<style>
+  .hero-art.art-anchor{padding:56px 24px 0}
+  .hero-art.art-anchor .anchor-cap{font-size:15px;letter-spacing:.08em}
+  .hero-art.art-anchor .anchor-quote{margin-top:50px;width:380px;font-size:30px;line-height:1.55}
+  .hero-art.art-anchor .anchor-rule{margin-top:38px}
+  .hero-art.art-anchor .anchor-note{margin-top:22px;width:380px;font-size:18px;line-height:1.6}
+  .hero-art.art-anchor .anchor-foot{left:24px;bottom:22px;font-size:15px}
+  .compare{grid-template-columns:1fr 1fr;gap:28px;margin-top:18px}
+  .col h3{font-size:22px}
+  .col .sub{font-size:15px;margin-top:4px}
+  .col .row{font-size:18px;line-height:1.45;padding:8px 0;gap:12px}
+  .col .row .n{width:44px;font-size:15px}
+  .col .row .ok{font-size:15px}
+  .stats{margin-top:28px;padding-top:16px}
+  .stat b{font-size:32px}
+  .stat span{font-size:15.5px;margin-top:7px}
+  .thesis{margin-top:24px;font-size:28px}
+  .proof{margin-top:12px;font-size:15.5px}
+</style>
+</head>
+<body>
+<div class="stage">
+  <div class="grid"></div>
+  <div class="grain"></div>
+
+  <div class="masthead">
+    <div class="brand">
+      <svg width="26" height="26" viewBox="0 0 36 36" aria-hidden="true">
+        <defs><linearGradient id="brand-mark-234" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0" stop-color="#9ec5e8"/><stop offset="1" stop-color="#5f7f9f"/></linearGradient></defs>
+        <path d="M28 11a12 12 0 1 0 1.4 9" fill="none" stroke="url(#brand-mark-234)" stroke-width="2.6" stroke-linecap="round"/>
+        <path d="M28 6v6h-6" fill="none" stroke="url(#brand-mark-234)" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+        <circle cx="18" cy="18" r="3.2" fill="#9ec5e8"/>
+      </svg>
+      <span class="name">dsh-goal-iteration</span>
+      <span class="slash">/</span>
+      <span class="tag">DSH PLUGIN</span>
+    </div>
+    <div class="issue"><div class="n">v2.30.0</div><div class="v">UPDATE · 04 / 04</div></div>
+  </div>
+  <div class="rule"></div>
+
+  <div class="kicker">DSH PLUGIN · BEFORE &amp; AFTER</div>
+  <h1 class="headline">不是多跑一轮<br>是少错一轮</h1>
+  <p class="deck">旧做法把每轮当新开始；<br>2.30.0 把上一轮带进下一轮。</p>
+
+  <div class="hero-art art-anchor">
+    <div class="fig"><b>FIG.04</b> / ANCHOR</div>
+    <div class="anchor-cap">ROUND MEMORY · 不重来</div>
+    <div class="anchor-quote">上一轮做过的，<br>这一轮还算数。</div>
+    <div class="anchor-rule"></div>
+    <div class="anchor-note">不是重复劳动，<br>是防止把做好的弄坏。</div>
+    <div class="anchor-foot">R1 → R2 · 证据带入</div>
+  </div>
+
+  <div class="lower">
+    <div class="section-top"><span><b>THE DIFFERENCE</b> / BEFORE &amp; AFTER</span><span>04 项变化 · 一条主线</span></div>
+    <div class="compare">
+      <div class="col">
+        <h3>以前</h3>
+        <div class="sub">每轮像新开始</div>
+        <div class="row"><span class="n">01</span><span>第二轮忘了第一轮</span></div>
+        <div class="row"><span class="n">02</span><span>验收两套标准</span></div>
+        <div class="row"><span class="n">03</span><span>暂停丢了清单</span></div>
+        <div class="row"><span class="n">04</span><span>空转烧轮数</span></div>
+      </div>
+      <div class="col right">
+        <h3>2.30.0</h3>
+        <div class="sub">上一轮带进来</div>
+        <div class="row"><span class="n">01</span><span>跨轮核对</span><span class="ok">✓</span></div>
+        <div class="row"><span class="n">02</span><span>同一份清单</span><span class="ok">✓</span></div>
+        <div class="row"><span class="n">03</span><span>暂停保留</span><span class="ok">✓</span></div>
+        <div class="row"><span class="n">04</span><span>空转早停</span><span class="ok">✓</span></div>
+      </div>
+    </div>
+    <div class="stats">
+      <div class="stat"><b>04</b><span>项更新</span></div>
+      <div class="stat"><b>209</b><span>测试</span></div>
+      <div class="stat"><b>02</b><span>轮真机</span></div>
+    </div>
+    <div class="thesis">不是多跑，<b>是把每一轮算数。</b></div>
+    <div class="proof"><span>209 TESTS · 0 FAIL · v2.30.0</span><span>CHANGELOG.md · 04 / 04</span></div>
+  </div>
+
+  <div class="footer">
+    <span><b>dsh-goal-iteration</b> / DSH PLUGIN · MIT</span>
+    <span class="r"><span>CHANGELOG.md</span><span>04 / 04</span></span>
+  </div>
+  <div class="corner tl"></div><div class="corner tr"></div><div class="corner bl"></div><div class="corner br"></div>
+  <div class="vignette"></div>
+</div>
+</body>
+</html>

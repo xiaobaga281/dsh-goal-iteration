@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>dsh-goal-iteration 2.30.0 · 机制</title>
+<link rel="stylesheet" href="base.css">
+<link rel="stylesheet" href="overrides.css">
+<style>
+  .hero-art.art-six .label{left:24px;top:66px;font-size:15px;letter-spacing:.14em}
+  .hero-art.art-six .title{left:24px;top:190px;width:360px;font-size:34px;line-height:1.25}
+  .hero-art.art-six .copy{left:24px;top:258px;width:360px;font-size:19px;line-height:1.7}
+  .hero-art.art-six .big-six{right:14px;bottom:18px;font-size:230px}
+  .hero-art.art-six .meter{left:24px;right:24px;bottom:22px}
+  .hero-art.art-six .meter i{height:1px}
+  .gates{grid-template-columns:repeat(3,1fr);gap:0 24px;margin-top:20px}
+  .gate{min-height:160px;padding:15px 0 18px}
+  .gate .no{font-size:15.5px}
+  .gate .t{font-size:22px;margin-top:10px}
+  .gate .d{font-size:18px;line-height:1.6;margin-top:8px;max-width:300px}
+  .thesis{margin-top:38px}
+</style>
+</head>
+<body>
+<div class="stage">
+  <div class="grid"></div>
+  <div class="grain"></div>
+
+  <div class="masthead">
+    <div class="brand">
+      <svg width="26" height="26" viewBox="0 0 36 36" aria-hidden="true">
+        <defs><linearGradient id="brand-mark-232" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0" stop-color="#9ec5e8"/><stop offset="1" stop-color="#5f7f9f"/></linearGradient></defs>
+        <path d="M28 11a12 12 0 1 0 1.4 9" fill="none" stroke="url(#brand-mark-232)" stroke-width="2.6" stroke-linecap="round"/>
+        <path d="M28 6v6h-6" fill="none" stroke="url(#brand-mark-232)" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+        <circle cx="18" cy="18" r="3.2" fill="#9ec5e8"/>
+      </svg>
+      <span class="name">dsh-goal-iteration</span>
+      <span class="slash">/</span>
+      <span class="tag">DSH PLUGIN</span>
+    </div>
+    <div class="issue"><div class="n">v2.30.0</div><div class="v">UPDATE · 02 / 04</div></div>
+  </div>
+  <div class="rule"></div>
+
+  <div class="kicker">DSH PLUGIN · ROUND MEMORY</div>
+  <h1 class="headline">上一轮，<br>这一轮算数</h1>
+  <p class="deck">第二轮开始，会重新核对上一轮；<br>关键项被弄坏，直接阻止完成。</p>
+
+  <div class="hero-art art-six">
+    <div class="fig"><b>FIG.02</b> / ROUND HANDOFF</div>
+    <div class="big-six">02</div>
+    <div class="label">ROUND MEMORY</div>
+    <div class="title">上一轮算数</div>
+    <div class="copy">上一轮的验收证据，<br>进入下一轮清单。</div>
+    <div class="meter"><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i></i><i></i></div>
+  </div>
+
+  <div class="lower">
+    <div class="section-top"><span><b>THE MECHANISM</b> / 06 STEPS</span><span>R1 → R2 · 核对 · 点名</span></div>
+    <div class="gates">
+      <article class="gate hot"><div class="no">01</div><div class="t">读上一轮</div><div class="d">把上一轮的验收证据带进来。</div></article>
+      <article class="gate"><div class="no">02</div><div class="t">重新核对</div><div class="d">本轮重新检查，不靠上一轮自述。</div></article>
+      <article class="gate"><div class="no">03</div><div class="t">发现损坏</div><div class="d">上一轮做好的被弄坏，会点名。</div></article>
+      <article class="gate"><div class="no">04</div><div class="t">关键阻止</div><div class="d">关键项损坏，不能判定完成。</div></article>
+      <article class="gate"><div class="no">05</div><div class="t">普通提醒</div><div class="d">普通项损坏，只在理由里提醒。</div></article>
+      <article class="gate"><div class="no">06</div><div class="t">清单为空</div><div class="d">清单真的空了，才允许收工。</div></article>
+    </div>
+    <div class="thesis">记忆不是复述，<b>是重新核对。</b></div>
+    <div class="proof"><span>209 TESTS · 0 FAIL · v2.30.0</span><span>关键项阻止 · 普通项提醒</span></div>
+  </div>
+
+  <div class="footer">
+    <span><b>dsh-goal-iteration</b> / DSH PLUGIN · MIT</span>
+    <span class="r"><span>CHANGELOG.md</span><span>02 / 04</span></span>
+  </div>
+  <div class="corner tl"></div><div class="corner tr"></div><div class="corner bl"></div><div class="corner br"></div>
+  <div class="vignette"></div>
+</div>
+</body>
+</html>

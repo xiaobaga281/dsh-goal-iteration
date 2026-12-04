@@ -7,7 +7,7 @@
  */
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -455,6 +455,11 @@ function withContractCriteria(text) {
 
 /** A fake Host: one agent, one goal, one verifier answer. */
 function harness({ goal = goalOf(), events = [], projection, reply, config = {} } = {}) {
+  // Every fixture reuses goal-1 and one temp home, so a contract or a round
+  // state left behind by an earlier test would decide this one's verdict.
+  for (const kind of ['goal-iteration-contracts', 'goal-iteration-anchors', 'goal-iteration-rounds']) {
+    rmSync(join(process.env.DSH_GOAL_ITERATION_HOME, kind), { recursive: true, force: true })
+  }
   const calls = []
   const listeners = {}
   const state = { goal, inputs: [] }

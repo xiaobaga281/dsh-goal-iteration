@@ -107,8 +107,6 @@ function withContractCriteria(text) {
     return text
   }
   if (value === null || typeof value !== 'object' || value.contractGap !== undefined) return text
-  const openLeft = Array.isArray(value.left) && value.left.length > 0
-  const openLedger = Array.isArray(value.ledger) && value.ledger.length > 0
   const hasFocus = typeof value.nextFocus === 'string'
     ? value.nextFocus.trim() !== ''
     : value.nextFocus !== null && typeof value.nextFocus === 'object'
@@ -256,6 +254,9 @@ function harness({ reply, goal = makeGoal(), events = makeEvents(), config = {},
   // otherwise decide this test's requirements before its own reply is seen.
   rmSync(join(process.env.DSH_GOAL_ITERATION_HOME, 'goal-iteration-contracts'), { recursive: true, force: true })
   rmSync(join(process.env.DSH_GOAL_ITERATION_HOME, 'goal-iteration-anchors'), { recursive: true, force: true })
+  // The round state carries the previous verdicts' criteria; left behind, it
+  // would make one test's regression or stall the next test's starting point.
+  rmSync(join(process.env.DSH_GOAL_ITERATION_HOME, 'goal-iteration-rounds'), { recursive: true, force: true })
   if (preloadContract !== undefined) {
     const dir = join(process.env.DSH_GOAL_ITERATION_HOME, 'goal-iteration-contracts')
     mkdirSync(dir, { recursive: true })
@@ -693,7 +694,7 @@ test('a failing verdict with a focus rewrites the objective, keeps the anchor ve
       passed: false,
       reason: '只接了 3 个，锚点要 12 个',
       nextFocus: '把剩余 9 个指标的 SQL 落到同一个视图里',
-      acceptance: ['12 个指标都能在 dashboard 上取到数', '每个指标都有出处注释'],
+      acceptance: ['c1｜12 个指标都能在 dashboard 上取到数'],
     }),
   })
   await runTurn(h)
@@ -703,6 +704,76 @@ test('a failing verdict with a focus rewrites the objective, keeps the anchor ve
   assert.ok(written.includes('把剩余 9 个指标的 SQL 落到同一个视图里'), 'focus must be written')
   assert.ok(written.includes('【锚点】') && written.includes('【本轮焦点】'))
   assert.ok(written.includes('12 个指标都能在 dashboard 上取到数'), 'acceptance list must be written back')
+})
+
+test('the acceptance list the executor reads comes from the contract, not from the verifier alone', async () => {
+  // The verifier words one requirement and invents another; a second critical
+  // requirement it never mentions still has to reach the executor, or the two
+  // sides are working from different documents.
+  const h = harness({
+    contract: (input) => contractWith(input, ['c1', 'c2']),
+    reply: JSON.stringify({
+      anchorHits: [HIT],
+      passed: false,
+      reason: '还差一半',
+      criteria: [
+        { id: 'c1', statement: '要求 c1', status: 'unmet', critical: true },
+        { id: 'c2', statement: '要求 c2', status: 'unmet', critical: true },
+      ],
+      nextFocus: { criterionId: 'c1', instruction: '先做 c1' },
+      acceptance: ['c1｜指标都能取到数', 'c9｜合同里没有这一条'],
+    }),
+  })
+  await runTurn(h)
+  const written = h.calls.find(([name]) => name === 'edit')[1]
+  const acceptance = parseObjective(written).acceptance
+  assert.ok(acceptance.some(item => item.startsWith('c1｜指标都能取到数')), 'the verifier keeps the wording it named')
+  assert.ok(acceptance.some(item => item.startsWith('c2｜')), 'a critical requirement it left out is filled from the contract')
+  assert.ok(!acceptance.some(item => item.includes('c9')), 'an id outside the contract never reaches the executor')
+})
+
+test('a focus the contract gate withdrew is rebound to the only unmet critical requirement', async () => {
+  // The verifier asked for a polish pass on something already met. With exactly
+  // one critical requirement still open, that requirement is the next round —
+  // and the reason must say what happened instead of claiming the goal stopped.
+  const h = harness({
+    reply: JSON.stringify({
+      anchorHits: [HIT],
+      passed: false,
+      reason: '还差 9 个指标',
+      criteria: [{ id: 'c1', statement: '12 个指标都接上真实数据源', status: 'unmet', critical: true }],
+      nextFocus: { criterionId: 'c9', instruction: '再润色一版配色' },
+    }),
+  })
+  await runTurn(h)
+  assert.deepEqual(verbs(h.calls), ['disarm', 'edit', 'resume'])
+  const written = h.calls.find(([name]) => name === 'edit')[1]
+  const parsed = parseObjective(written)
+  assert.ok(parsed.focus.startsWith('补齐 c1'), `the Host rebinds the focus, got ${parsed.focus}`)
+  assert.ok(!/已停下/.test(parsed.verdict?.reason ?? ''), 'the reason must not claim the goal stopped')
+  assert.match(parsed.verdict?.reason ?? '', /已撤回/)
+})
+
+test('a focus the contract gate withdrew stops the goal when nothing can be bound', async () => {
+  // Two critical requirements are open and the ledger is empty: there is no
+  // honest way to pick one, and no evidence-backed work to fall back on.
+  const h = harness({
+    contract: (input) => contractWith(input, ['c1', 'c2']),
+    reply: JSON.stringify({
+      anchorHits: [HIT],
+      passed: false,
+      reason: '两条都没做',
+      criteria: [
+        { id: 'c1', statement: '要求 c1', status: 'unmet', critical: true },
+        { id: 'c2', statement: '要求 c2', status: 'unmet', critical: true },
+      ],
+      nextFocus: { criterionId: 'c9', instruction: '再润色一版配色' },
+    }),
+  })
+  await runTurn(h)
+  assert.deepEqual(verbs(h.calls), ['disarm', 'edit', 'pause'])
+  const written = h.calls.find(([name]) => name === 'edit')[1]
+  assert.match(written, /验证器要的下一轮不在合同里/)
 })
 
 test('a dead configured route falls back to the model this session runs on', async () => {
@@ -871,6 +942,216 @@ function withEdits(n, carried, { turn = 1, round = 1 } = {}) {
   }))
   return [...base, ...edits]
 }
+
+test('the next audit is told what the previous verdict concluded, and names a regression', async () => {
+  const events = makeEvents(1, 1)
+  const inputs = []
+  let call = 0
+  const h = harness({
+    events,
+    contract: (input) => contractWith(input, ['c1', 'c2']),
+    reply: (input) => {
+      inputs.push(input)
+      call += 1
+      return call === 1
+        ? JSON.stringify({
+          anchorHits: [HIT],
+          passed: false,
+          reason: 'c1 好了，c2 还欠',
+          criteria: [
+            { id: 'c1', statement: '要求 c1', status: 'met', critical: true, evidence: '正文里有这一段' },
+            { id: 'c2', statement: '要求 c2', status: 'unmet', critical: true },
+          ],
+          ledger: [{ text: 'c2 没做', criterionId: 'c2', blocking: true }],
+          nextFocus: { criterionId: 'c2', instruction: '做 c2' },
+        })
+        : JSON.stringify({
+          anchorHits: [HIT],
+          passed: false,
+          reason: 'c1 被改坏了',
+          criteria: [
+            { id: 'c1', statement: '要求 c1', status: 'unmet', critical: true },
+            { id: 'c2', statement: '要求 c2', status: 'unmet', critical: true },
+          ],
+          ledger: [
+            { text: 'c1 被改坏', criterionId: 'c1', blocking: true },
+            { text: 'c2 没做', criterionId: 'c2', blocking: true },
+          ],
+          nextFocus: { criterionId: 'c1', instruction: '修 c1' },
+        })
+    },
+  })
+  await runTurn(h)
+  events.length = 0
+  events.push(...makeEvents(2, 2))
+  await runTurn(h, { type: 'turn/end', data: { turn: 2, reason: { kind: 'stop' } } })
+
+  const second = inputs[inputs.length - 1]
+  assert.match(second, /上一轮验收状态/, 'the verifier sees what it concluded last round')
+  assert.match(second, /c1：met \[critical\]（上轮证据：正文里有这一段）/)
+  const written = h.calls.filter(([name]) => name === 'edit').pop()[1]
+  assert.match(written, /回归：c1/, 'a requirement that stopped holding is named in the reason')
+})
+
+test('a non-critical regression is named but does not by itself block a pass', async () => {
+  const events = makeEvents(1, 1)
+  let call = 0
+  const contract = (input) => {
+    const base = JSON.parse(contractReply(input))
+    base.requirements = [
+      { id: 'c1', quote: base.goalReading, statement: '要求 c1', evidenceNeeded: '正文', critical: true },
+      { id: 'c2', quote: base.goalReading, statement: '要求 c2', evidenceNeeded: '正文', critical: false },
+    ]
+    return JSON.stringify(base)
+  }
+  const h = harness({
+    events,
+    contract,
+    reply: () => {
+      call += 1
+      return call === 1
+        ? JSON.stringify({
+          anchorHits: [HIT],
+          passed: false,
+          reason: 'c1 还没做',
+          criteria: [
+            { id: 'c1', statement: '要求 c1', status: 'unmet', critical: true },
+            { id: 'c2', statement: '要求 c2', status: 'met', critical: false },
+          ],
+          ledger: [{ text: 'c1 没做', criterionId: 'c1', blocking: true }],
+          nextFocus: { criterionId: 'c1', instruction: '做 c1' },
+        })
+        : JSON.stringify({
+          anchorHits: [HIT],
+          passed: true,
+          reason: 'c1 已完成，c2 只是回退了',
+          criteria: [
+            { id: 'c1', statement: '要求 c1', status: 'met', critical: true },
+            { id: 'c2', statement: '要求 c2', status: 'unmet', critical: false },
+          ],
+          ledger: [],
+          left: [],
+        })
+    },
+  })
+  await runTurn(h)
+  events.length = 0
+  events.push(...makeEvents(2, 2))
+  await runTurn(h, { type: 'turn/end', data: { turn: 2, reason: { kind: 'stop' } } })
+
+  assert.equal(h.state.goal.phase, 'complete')
+  assert.match(h.state.goal.objective, /回归：c2/, 'the non-critical regression is still named')
+})
+
+test('a goal whose requirements never reach met is parked even when the ledger keeps being reworded', async () => {
+  // Every round words the same open item differently, so the ledger never
+  // repeats — and a stall judged on ledger text alone would run to the budget.
+  const events = makeEvents(1, 1)
+  let call = 0
+  const h = harness({
+    events,
+    reply: () => {
+      call += 1
+      return JSON.stringify({
+        anchorHits: [HIT],
+        passed: false,
+        reason: '还是没做',
+        criteria: [{ id: 'c1', statement: '锚点要求', status: 'unmet', critical: true }],
+        ledger: [{ text: `第 ${call} 种说法：链条齿形缺失`, criterionId: 'c1', blocking: true }],
+        nextFocus: { criterionId: 'c1', instruction: '再试一次' },
+      })
+    },
+  })
+  await runTurn(h)
+  for (const turn of [2, 3]) {
+    events.length = 0
+    events.push(...makeEvents(turn, turn))
+    await runTurn(h, { type: 'turn/end', data: { turn, reason: { kind: 'stop' } } })
+  }
+  const written = h.calls.filter(([name]) => name === 'edit').pop()[1]
+  assert.match(written, /没有任何一条要求从 unmet 变成 met/)
+  assert.equal(h.state.goal.phase, 'paused')
+})
+
+test('a criterion the verifier cannot judge parks the goal and asks the person', async () => {
+  const events = makeEvents(1, 1)
+  let call = 0
+  const h = harness({
+    events,
+    reply: () => {
+      call += 1
+      return call === 1
+        ? JSON.stringify({
+          anchorHits: [HIT],
+          passed: false,
+          reason: '这条没法判',
+          criteria: [{ id: 'c1', statement: '锚点要求', status: 'unmet', critical: true }],
+          ledger: [{ text: '说不上来算不算成立', criterionId: 'c1', blocking: true }],
+          nextFocus: { criterionId: 'c1', instruction: '再试一次' },
+        })
+        : JSON.stringify({
+          criterionDispute: { id: 'c1', quote: HIT, why: '锚点没有给出怎么算成立' },
+        })
+    },
+  })
+  await runTurn(h)
+  events.length = 0
+  events.push(...makeEvents(2, 2))
+  await runTurn(h, { type: 'turn/end', data: { turn: 2, reason: { kind: 'stop' } } })
+
+  const written = h.calls.filter(([name]) => name === 'edit').pop()[1]
+  assert.match(written, /合同判据待确认/)
+  assert.match(written, /锚点没有给出怎么算成立/)
+  // Parking is a question, not a resolution: the ledger from the previous
+  // round must still be visible when the person answers and re-audits.
+  assert.match(written, /说不上来算不算成立/)
+  assert.equal(h.state.goal.phase, 'paused')
+  // It is a question, not a failed audit: the same round can be audited again
+  // once the person has answered.
+  assert.equal(h.state.seen?.[`goal-1:2`], undefined)
+})
+
+test('a dispute about a requirement that was never judged unmet is asked again', async () => {
+  const h = harness({
+    reply: JSON.stringify({
+      criterionDispute: { id: 'c1', quote: HIT, why: '不想判' },
+    }),
+  })
+  await runTurn(h)
+  assert.equal(h.state.goal.phase, 'paused')
+  assert.match(h.state.input, /【判据异议】/)
+  assert.match(h.state.input, /DISPUTE_UNTRIED/)
+})
+
+test('a gap wider than the budget is written into the objective the executor reads', async () => {
+  // Three critical requirements are open with one round left. Without this the
+  // executor works one at a time and the goal runs out of budget with all three
+  // half done; the verifier is told the same thing in its own input.
+  const h = harness({
+    goal: makeGoal({ maxGoalRounds: 2 }),
+    contract: (input) => contractWith(input, ['c1', 'c2', 'c3']),
+    reply: JSON.stringify({
+      anchorHits: [HIT],
+      passed: false,
+      reason: '三条都没做',
+      criteria: [
+        { id: 'c1', statement: '要求 c1', status: 'unmet', critical: true },
+        { id: 'c2', statement: '要求 c2', status: 'unmet', critical: true },
+        { id: 'c3', statement: '要求 c3', status: 'unmet', critical: true },
+      ],
+      ledger: [
+        { text: 'c1 没做', criterionId: 'c1', blocking: true },
+        { text: 'c2 没做', criterionId: 'c2', blocking: true },
+        { text: 'c3 没做', criterionId: 'c3', blocking: true },
+      ],
+      nextFocus: { criterionId: 'c1', instruction: '做 c1' },
+    }),
+  })
+  await runTurn(h)
+  const written = h.calls.find(([name]) => name === 'edit')[1]
+  assert.match(written, /合同还有 3 条关键要求未满足/)
+  assert.match(written, /能一起做的合并做/)
+})
 
 test('a ledger flat for three verdicts parks the goal as stalled instead of iterating again', async () => {
   const flat = ['欠 A', '欠 B']

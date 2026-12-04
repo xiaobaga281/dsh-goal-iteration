@@ -1,0 +1,49 @@
+/* 1200×1500 portrait override for the v2 graphite editorial system. */
+:root{
+  --serif:"Noto Serif SC","Source Han Serif SC","Songti SC","SimSun",serif;
+  --sans:"Noto Sans SC","Source Han Sans SC","PingFang SC","Microsoft YaHei",sans-serif;
+  --mono:"Cascadia Mono","Consolas",monospace;
+}
+html,body{width:1200px;height:1500px}
+.stage{width:1200px;height:1500px}
+.grid{background-size:72px 72px}
+
+.masthead{left:72px;right:72px;top:44px}
+.brand{gap:10px}
+.brand .name{font-size:20px}
+.brand .slash{font-size:18px}
+.brand .tag{font-size:15px;padding:4px 7px}
+.issue .n{font-size:18px}
+.issue .v{font-size:15px;margin-top:7px}
+.rule{left:72px;right:72px;top:112px}
+
+.kicker{left:72px;top:148px;font-size:15px;letter-spacing:.14em;gap:14px}
+.kicker::before{width:36px}
+.headline{left:68px;top:186px;width:590px;font-size:94px;line-height:1.08;letter-spacing:.01em}
+.deck{left:74px;top:412px;width:570px;font-size:21px;line-height:1.72}
+
+.hero-art{right:72px;top:170px;width:442px;height:600px;border-radius:30px}
+.hero-art.art-six,.hero-art.art-ui,.hero-art.art-anchor{inset:auto;right:72px;top:170px;width:442px;height:600px}
+.fig{left:24px;top:20px;font-size:15px;letter-spacing:.1em}
+.orbit-label{top:166px;font-size:16px;line-height:1.5;letter-spacing:.03em}
+.orbit-label.l{left:16px}
+.orbit-label.r{right:16px}
+.orbit-label b{font-weight:400}
+.glass-pill{width:330px;height:106px;border-radius:53px}
+.glass-pill .k{font-size:14.5px;letter-spacing:.12em;margin-bottom:8px}
+.glass-pill .t{font-size:31px;letter-spacing:.07em}
+.glass-pill .s{font-size:16.5px;margin-top:8px}
+.orbit-note{left:18px;right:18px;bottom:18px;font-size:15px;letter-spacing:.03em}
+
+.lower{left:72px;right:72px;top:842px}
+.section-top{font-size:15.5px;letter-spacing:.1em;padding-top:12px}
+.principles{margin-top:22px}
+.principle{min-height:172px;padding:0 16px}
+.principle .n{font-size:15.5px}
+.principle .t{font-size:22px;margin-top:10px}
+.principle .d{font-size:18px;line-height:1.6;margin-top:8px;max-width:220px}
+.thesis{margin-top:62px;font-size:31px;line-height:1.4;letter-spacing:.015em}
+.proof{margin-top:16px;font-size:15.5px;letter-spacing:.04em}
+
+.footer{left:72px;right:72px;bottom:42px;font-size:15.5px;letter-spacing:.04em}
+.footer .r{gap:22px}

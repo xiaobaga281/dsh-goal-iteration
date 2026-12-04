@@ -95,7 +95,7 @@ export const CONTRACT_SYSTEM = [
 ].join('\n')
 
 /** Extra instruction when the verifier found a contract gap. */
-export function contractGapNote(gap) {
+function contractGapNote(gap) {
   const quote = String(gap?.quote ?? '').trim()
   const statement = String(gap?.statement ?? '').trim()
   const evidence = String(gap?.evidenceNeeded ?? '').trim()
@@ -110,6 +110,9 @@ export function contractGapNote(gap) {
 }
 
 
+/** Most acceptance lines one objective carries: every critical, then the rest. */
+export const ACCEPTANCE_MAX = 8
+
 /**
  * Worst case a written verdict may occupy in the objective: the plan allows
  * 200 characters, and the reason — not the ledger — is what gets shortened.
@@ -120,8 +123,8 @@ const VERDICT_MAX_CHARS = 200
 export const DEFAULT_VERIFIER_SYSTEM = [
   '你是目标自迭代的验证员。你不执行任务，不相信任何自我宣称，只依据证据判定，并维护一份「遗留账本」。',
   '',
-  '你会收到十样东西：锚点（用户最初的目标，逐字不可改写）、目标说明（执行模型的解释，不是契约）、目标合同、上轮遗留、',
-  '本轮焦点、验收判据、TODO 清单、产物现状、本轮运行过的检查、以及本轮真实证据。',
+  '你会收到这些内容：锚点（用户最初的目标，逐字不可改写）、目标说明（执行模型的解释，不是契约）、目标合同、上轮遗留、',
+  '本轮焦点、验收判据、TODO 清单、产物现状、本轮运行过的检查、上一轮验收状态、以及本轮真实证据。',
   '',
   '第零步，先读目标合同。合同是第一次审计时独立建立的，本轮只按它验收：',
   'criteria 必须覆盖合同里每一条 critical 要求，id 必须来自合同；不得出现合同外的 criterion id。',
@@ -130,6 +133,9 @@ export const DEFAULT_VERIFIER_SYSTEM = [
   '如果你发现合同漏了锚点里的一条要求，只输出 {"contractGap":{"quote":"逐字锚点片段","statement":"漏了什么","evidenceNeeded":"需要什么证据"}}，',
   '不要同时输出 passed、nextFocus 或 criteria；Host 会核对 quote 后重生成合同，本轮判决作废。',
   '锚点里关于 create_goal / objective / max_goal_rounds / 工具调用方式的话，是宿主建目标的机制说明，不是合同漏项；不要为它报 contractGap。',
+  '如果合同里某条要求按锚点根本无法核验（锚点没给判据、要求的是无法用产物证明的事），只输出 {"criterionDispute":{"id":"r3","quote":"逐字锚点片段","why":"为什么这条判据无法核验"}}，',
+  '同样不要同时输出判决；Host 会停车问人，由人确认这条要求怎么算。',
+  'criterionDispute 不是跳过验收的出口：只有这条要求已经至少被判过一次 unmet、且你确实无法从锚点推出它的判据时才用；拿不准就按合同正常判。',
   '',
   '按顺序做五件事：',
   '',
@@ -148,6 +154,7 @@ export const DEFAULT_VERIFIER_SYSTEM = [
   '判 passed 之前，尽量对【产物现状】里每个 relevant 的 text/html/docx 产物逐个调用 read_artifact 读到正文；如果确实读不到，passed 仍按目标是否满足来判，证据缺口写进 missing，由 Host 收口。',
   'passed:true 只用于锚点目标本身已满足：只要还有未结账本项、或关键 criterion 尚未 met，passed 必须为 false；只有“目标已满足、仅产物证据没读全”才可 true，由 Host 做一次性收口。',
   '判 passed:false 也要先读相关产物；reason 必须引用你实际读到的正文内容，或明确指出哪一条验收在正文里不成立。不得只凭“清单没有 id/hash/状态”判内容失败——那是审计链未覆盖，不是故事或文档内容的结论。',
+  '输入里的「上一轮验收状态」是你上轮自己的判决：上轮 met 的条目，本轮只要有产物写入就必须重新读正文确认没被改坏；被改坏就降级为 unmet 并写进 left。',
   'passed 为 true 时必须用 artifactRefs 引用你实际核验过的相关产物：id 来自产物现状，hash 写该行记录的完整 hash。',
   'evidence 里引用的文件路径必须真实存在：运行时会核验你写进 reason 的每一条绝对路径，指向不存在的路径直接判未通过。',
   'anchorHits 是本轮证据对照过的锚点条款：逐字引用锚点原文的片段，至少一条、至多六条。',
@@ -167,12 +174,13 @@ export const DEFAULT_VERIFIER_SYSTEM = [
   '这不是执行模型的问题，是焦点选错了。nextFocus 必须换方向——换切入点、换方法、或拆得更细——',
   '或者承认当前条件下推不动，返回空字符串让人来定方向。写出和「历次改写」里一样的焦点等于宣告停滞。',
   '',
-  'acceptance 是截至本轮的完整验收清单（3 到 6 条），会被逐字写回目标：',
-  '保留已有条目，只允许把措辞改得更可验证、或补充锚点里原本就要求的新条目；',
-  '不得删掉尚未成立的条目，也不得换成一套无关的标准。',
+  'acceptance 是截至本轮的完整验收清单，会被逐字写回目标，执行模型只看得到这一份判据：',
+  '每条必须写成 `rN｜可验证的措辞`，rN 是合同里的要求 id；不得出现合同外的 id，不得漏掉任何 critical。非 critical 条目最多补到 8 条，critical 全部保留，所以总数可能超过 8 条。',
+  '只允许把措辞改得更可验证；不得删掉尚未成立的要求，也不得换成一套无关的标准。',
+  '写不出来的条目由 Host 用合同原文补齐，所以漏写不会让判据消失，但会丢掉你更精确的措辞。',
   '',
   '只输出严格 JSON，不要 markdown，不要解释：',
-  '{"passed":true或false,"outcome":"MET或UNMET或UNKNOWN","reason":"判定理由，指到具体证据","anchorHits":["逐字引用的锚点片段"],"criteria":[{"id":"r1","statement":"合同要求的复述","status":"met或unmet或unknown","critical":true}],"ledger":[{"text":"仍未完成的事","criterionId":"r1","blocking":true}],"left":["本轮结束后仍未完成的事"],"nextFocus":{"criterionId":"r1","instruction":"下一轮焦点，或空字符串"},"acceptance":["完整验收清单"],"missing":["仍未成立的锚点要求"],"artifactRefs":[{"id":"产物现状里的 id","hash":"该行记录的 hash"}],"contractGap":null}',
+  '{"passed":true或false,"outcome":"MET或UNMET或UNKNOWN","reason":"判定理由，指到具体证据","anchorHits":["逐字引用的锚点片段"],"criteria":[{"id":"r1","statement":"合同要求的复述","status":"met或unmet或unknown","critical":true,"evidence":"你实际看到的证据"}],"ledger":[{"text":"仍未完成的事","criterionId":"r1","blocking":true}],"left":["本轮结束后仍未完成的事"],"nextFocus":{"criterionId":"r1","instruction":"下一轮焦点，或空字符串"},"acceptance":["r1｜可验证的措辞"],"missing":["仍未成立的锚点要求"],"artifactRefs":[{"id":"产物现状里的 id","hash":"该行记录的 hash"}],"contractGap":null,"criterionDispute":null}',
   '合同存在时 criteria 不再是可选：必须覆盖每一条 critical 要求，id 来自合同。ledger 的 blocking 项也必须绑定合同 criterion；绑不上就停下，不要用 left 绕过。',
 ].join('\n')
 
@@ -426,20 +434,125 @@ const ledgerKey = (items) => [...new Set((items ?? [])
   .filter(item => typeof item === 'string' && item.trim() !== '')
   .map(item => item.trim()))].sort().join('\n')
 
+/** Schema version of the per-goal round state written by 2.30.0. */
+const ROUND_STATE_VERSION = 1
+
+/** How many judged rounds one goal remembers. */
+const ROUND_STATE_CAP = 8
+
+/**
+ * Read one goal's round state. A file that belongs to another goal or to an
+ * earlier anchor is not repaired here: a different anchor is a different goal
+ * with a different contract, and mixing their criteria would invent progress
+ * that never happened.
+ */
+export function normalizeRoundState(raw, goalId, hash) {
+  const value = raw !== null && typeof raw === 'object' ? raw : {}
+  const sameGoal = String(value.goalId ?? '') === String(goalId ?? '')
+  const sameAnchor = String(value.anchorHash ?? '') === String(hash ?? '')
+  const rounds = sameGoal && sameAnchor && Array.isArray(value.rounds)
+    ? value.rounds
+      .filter(item => item !== null && typeof item === 'object')
+      .map(item => ({
+        round: Number.isFinite(item.round) ? item.round : 0,
+        turn: Number.isFinite(item.turn) ? item.turn : null,
+        focus: typeof item.focus === 'string' ? item.focus : '',
+        left: Array.isArray(item.left) ? item.left.filter(entry => typeof entry === 'string') : [],
+        criteria: Array.isArray(item.criteria)
+          ? item.criteria.filter(entry => entry !== null && typeof entry === 'object')
+            .map(entry => ({
+              id: typeof entry.id === 'string' ? entry.id : '',
+              status: entry.status === 'met' || entry.status === 'unmet' || entry.status === 'unknown' ? entry.status : 'unknown',
+              critical: entry.critical !== false,
+              evidence: typeof entry.evidence === 'string' ? entry.evidence : '',
+            }))
+            .filter(entry => entry.id !== '')
+          : [],
+      }))
+      .slice(-ROUND_STATE_CAP)
+    : []
+  return { version: ROUND_STATE_VERSION, goalId: String(goalId ?? ''), anchorHash: String(hash ?? ''), rounds }
+}
+
+/**
+ * Append one judged round, keeping the window bounded.
+ *
+ * Entries are keyed by the turn they audited, not by the round number: a
+ * `create_goal` goal numbers the human turn 0 and normalises it to round 1,
+ * which is also the first real goal round — keying on the round made the second
+ * audit overwrite the first and silently shrink the stall window. A turn that
+ * is audited again (a verifier that broke and was re-asked after a resume, a
+ * contract question that was answered) still replaces its own entry, so one
+ * round cannot read as two rounds of no progress.
+ */
+export function pushRoundState(state, entry) {
+  const previous = Array.isArray(state?.rounds) ? state.rounds : []
+  const key = entry?.turn ?? entry?.round
+  const kept = previous.filter(item => (item?.turn ?? item?.round) !== key)
+  return { ...state, rounds: [...kept, entry].slice(-ROUND_STATE_CAP) }
+}
+
+/** Requirement ids that reached `met` in `after` and were not met in `before`. */
+export function newlyMet(before, after) {
+  const was = new Set((Array.isArray(before) ? before : [])
+    .filter(item => item?.status === 'met' && typeof item.id === 'string')
+    .map(item => item.id))
+  return [...new Set((Array.isArray(after) ? after : [])
+    .filter(item => item?.status === 'met' && typeof item.id === 'string')
+    .map(item => item.id))]
+    .filter(id => !was.has(id))
+}
+
+/**
+ * Requirements that were met last round and are not met now. Working on one
+ * requirement is the usual way another one breaks, and nothing else in the
+ * audit looks for it: the file still exists, still hashes the same way, and the
+ * verifier has no memory of having called it met.
+ */
+export function detectRegression(prior, current) {
+  const wasMet = new Set((Array.isArray(prior) ? prior : [])
+    .filter(item => item?.status === 'met' && typeof item.id === 'string')
+    .map(item => item.id))
+  if (wasMet.size === 0) return []
+  return (Array.isArray(current) ? current : [])
+    .filter(item => typeof item?.id === 'string' && wasMet.has(item.id) && item.status !== 'met')
+    .map(item => item.id)
+}
+
 /**
  * A goal is stalled when the ledger has not moved for `threshold` verdicts in
  * a row: the previous `threshold - 1` rewrites carry the same open items as the
  * one being written now. Same ledger, same focus family, new round — that is
  * the "iterated many times, got nowhere" failure, and no prompt fixes it from
  * inside; the person has to pick a direction. An empty ledger is not a stall.
+ *
+ * Comparing ledger text is a weak signal on its own: a verifier that rewords
+ * "链条没有齿形" into "链条齿形仍缺失" has changed the ledger without moving
+ * anything. So the criteria carry a second, harder signal when they are
+ * available — no requirement has reached `met` across the same window. A goal
+ * whose critical requirements are all met is not stalled either way.
  */
-export function detectStall(history, currentLeft, threshold = 3) {
-  const current = ledgerKey(currentLeft)
+export function detectStall(history, currentLeft, threshold = 3, progress = undefined) {
   const floor = Math.max(2, Number(threshold) || 3)
-  if (current === '' || history.length < floor - 1) return { stalled: false, kind: '' }
-  const recent = history.slice(-(floor - 1))
-  const allSame = recent.every(entry => ledgerKey(entry.left) === current)
-  return allSame ? { stalled: true, kind: 'ledger', rounds: floor } : { stalled: false, kind: '' }
+  const current = ledgerKey(currentLeft)
+  if (current !== '' && history.length >= floor - 1) {
+    const recent = history.slice(-(floor - 1))
+    if (recent.every(entry => ledgerKey(entry.left) === current)) {
+      return { stalled: true, kind: 'ledger', rounds: floor }
+    }
+  }
+  const trail = Array.isArray(progress?.trail) ? progress.trail : []
+  const now = Array.isArray(progress?.current) ? progress.current : []
+  if (trail.length >= floor - 1 && now.length > 0) {
+    const snapshots = [...trail.slice(-(floor - 1)), now]
+    let moved = false
+    for (let index = 1; index < snapshots.length && !moved; index += 1) {
+      moved = newlyMet(snapshots[index - 1], snapshots[index]).length > 0
+    }
+    const stillOpen = now.some(item => item?.critical !== false && item.status !== 'met')
+    if (!moved && stillOpen) return { stalled: true, kind: 'criteria', rounds: floor }
+  }
+  return { stalled: false, kind: '' }
 }
 
 /** The newest goal-round turn, or undefined when this session never ran one. */
@@ -965,6 +1078,10 @@ export function normalizeVerdict(raw) {
         statement: typeof item.statement === 'string' ? item.statement.trim() : '',
         status: item.status === 'met' || item.status === 'unmet' || item.status === 'unknown' ? item.status : 'unknown',
         critical: item.critical !== false,
+        // What the verifier said it saw. It is the only trace of *why* a
+        // requirement was called met, and the next round needs it to tell a
+        // regression from a requirement that was never really there.
+        evidence: typeof item.evidence === 'string' ? item.evidence.trim() : '',
       })).slice(0, 24)
     : []
   const ledgerItems = Array.isArray(v.ledger)
@@ -996,7 +1113,7 @@ export function normalizeVerdict(raw) {
     ledgerSpecified: Object.hasOwn(v, 'ledger') && Array.isArray(v.ledger),
     nextFocus,
     nextFocusCriterion,
-    acceptance: strings(v.acceptance, 6),
+    acceptance: strings(v.acceptance, ACCEPTANCE_MAX),
     missing: strings(v.missing, LEDGER_CAP),
     // What the verdict actually inspected on disk. The id is required; the
     // hash is optional here but the Host gate rejects a ref without a matching one.
@@ -1010,6 +1127,8 @@ export function normalizeVerdict(raw) {
       : [],
     contractGap: normalizeContractGap(v.contractGap),
     contractGapSpecified: Object.hasOwn(v, 'contractGap'),
+    criterionDispute: normalizeCriterionDispute(v.criterionDispute),
+    criterionDisputeSpecified: Object.hasOwn(v, 'criterionDispute'),
   }
 }
 
@@ -1137,6 +1256,176 @@ export function validateContractGap(gap, anchor) {
   return { valid: problems.length === 0, problems }
 }
 
+/** Normalize the verifier's optional "this criterion cannot be judged" report. */
+export function normalizeCriterionDispute(raw) {
+  if (raw === null || raw === undefined) return null
+  if (typeof raw !== 'object') return null
+  return {
+    id: typeof raw.id === 'string' ? raw.id.trim() : '',
+    quote: typeof raw.quote === 'string' ? raw.quote.trim() : '',
+    why: typeof raw.why === 'string' ? raw.why.trim() : '',
+  }
+}
+
+/**
+ * A dispute is usable only when it names a requirement the contract really
+ * carries, quotes the anchor verbatim, and says why. It is also not a way out of
+ * a requirement that was never tried: the criterion has to have been judged
+ * unmet at least once across the remembered rounds, so a verifier cannot dodge
+ * the first audit by declaring the whole contract unverifiable. `unknown` does
+ * not count as tried — the contract calls for an actual unmet judgment.
+ *
+ * `criteriaTrail` may be one round's criteria (the legacy call shape) or the
+ * full criteria trail (an array of rounds); both are flattened here so an
+ * earlier `unmet` is not lost when the last round omitted the requirement.
+ */
+export function validateCriterionDispute(dispute, contract, anchor, criteriaTrail) {
+  const problems = []
+  if (dispute === null || typeof dispute !== 'object') {
+    return { valid: false, problems: [{ code: 'DISPUTE_NOT_OBJECT', message: 'criterionDispute 不是对象' }] }
+  }
+  const id = String(dispute.id ?? '').trim()
+  const ids = new Set((Array.isArray(contract?.requirements) ? contract.requirements : []).map(item => item.id))
+  if (id === '' || !ids.has(id)) {
+    problems.push({ code: 'DISPUTE_ID_UNKNOWN', message: `criterionDispute.id ${id || '（空）'} 不在合同里` })
+  }
+  if (String(dispute.quote ?? '').trim() === '' || quoteAnchor([dispute.quote], anchor).length === 0) {
+    problems.push({ code: 'DISPUTE_QUOTE_MISS', message: 'criterionDispute.quote 不在锚点里' })
+  }
+  if (String(dispute.why ?? '').trim() === '') {
+    problems.push({ code: 'DISPUTE_WHY', message: 'criterionDispute.why 不能为空' })
+  }
+  const tried = (Array.isArray(criteriaTrail) ? criteriaTrail : [])
+    .flatMap(item => Array.isArray(item) ? item : [item])
+    .some(item => item?.id === id && item.status === 'unmet')
+  if (!tried) {
+    problems.push({ code: 'DISPUTE_UNTRIED', message: `${id || '这条要求'} 还没有被判过 unmet，不能直接报异议` })
+  }
+  return { valid: problems.length === 0, problems }
+}
+
+/**
+ * The acceptance list written back into the objective, derived from the frozen
+ * contract instead of the verifier's own bookkeeping.
+ *
+ * The executor never sees the contract — it only reads this list — so a list the
+ * verifier maintains by itself can drift from what the verdict is judged
+ * against: the executor works toward one set of criteria, the verifier fails it
+ * against another, and neither is wrong. Deriving the list from the contract
+ * makes the two sides read one document.
+ *
+ * The verifier keeps the wording: an entry shaped `rN｜措辞` replaces the line
+ * for `rN`. Everything else is dropped (an id outside the contract is an
+ * invented requirement), and every requirement the verifier did not word is
+ * filled from the contract itself. Order is critical-first, contract order
+ * within each group, so the list does not churn between rounds.
+ */
+export function contractAcceptance(contract, proposed) {
+  const list = (Array.isArray(proposed) ? proposed : [])
+    .filter(item => typeof item === 'string' && item.trim() !== '')
+    .map(item => item.trim())
+  const requirements = Array.isArray(contract?.requirements) ? contract.requirements : []
+  if (requirements.length === 0) return { acceptance: list, dropped: [], filled: [], bound: false }
+  const ids = new Set(requirements.map(item => item.id))
+  const worded = new Map()
+  const dropped = []
+  for (const item of list) {
+    const match = /^([A-Za-z0-9_.-]+)\s*[｜|：:、,，]\s*(.+)$/.exec(item)
+    const id = match === null ? '' : match[1]
+    const text = match === null ? '' : match[2].trim()
+    if (id === '' || !ids.has(id) || text === '' || worded.has(id)) {
+      dropped.push(item)
+      continue
+    }
+    worded.set(id, `${id}｜${text}`)
+  }
+  const ordered = [...requirements].sort((a, b) => (b.critical === true ? 1 : 0) - (a.critical === true ? 1 : 0))
+  const acceptance = []
+  const filled = []
+  for (const item of ordered) {
+    // A critical requirement is a pass condition, so it is never left out to
+    // save room; the rest fill whatever the cap still allows.
+    if (item.critical !== true && acceptance.length >= ACCEPTANCE_MAX) continue
+    const wordedLine = worded.get(item.id)
+    if (wordedLine !== undefined) {
+      acceptance.push(wordedLine)
+      continue
+    }
+    const evidence = String(item.evidenceNeeded ?? '').trim()
+    acceptance.push(`${item.id}｜${item.statement}${evidence === '' ? '' : `（证据：${evidence}）`}`)
+    filled.push(item.id)
+  }
+  return { acceptance, dropped, filled, bound: true }
+}
+
+/**
+ * Bind a verdict's next focus to one unmet critical requirement of the contract.
+ *
+ * A focus that names a met requirement, a non-critical one, or an id the
+ * contract does not carry is not a next round — it is the verifier asking for
+ * something the user never asked for. The focus is withdrawn and the verdict is
+ * marked `focusWithheld`, so the caller can tell "the verifier had no focus"
+ * (the ledger is still honest work) from "the verifier's focus was refused".
+ * Idempotent: an already-withheld or already-bound verdict comes back unchanged.
+ */
+export function bindFocusToContract(verdict, contract) {
+  const adjusted = { ...verdict }
+  const requirements = Array.isArray(contract?.requirements) ? contract.requirements : []
+  const known = new Map(requirements.map(item => [item.id, item]))
+  const critical = new Set(requirements.filter(item => item.critical === true).map(item => item.id))
+  const criteria = Array.isArray(verdict?.criteria) ? verdict.criteria : []
+  const byId = new Map(criteria.map(item => [item.id, item]))
+  const unmetCritical = criteria.filter(item => critical.has(item.id) && item.status !== 'met')
+  let withheld = false
+  if (adjusted.passed !== true && String(adjusted.nextFocus ?? '').trim() !== '') {
+    const provided = String(adjusted.nextFocusCriterion ?? '').trim()
+    // Legacy verdicts wrote a string focus with no id. When the contract has
+    // exactly one unmet critical requirement, that requirement is the only
+    // honest binding; with several, guessing one would be worse than stopping.
+    const id = provided !== '' ? provided : (unmetCritical.length === 1 ? unmetCritical[0].id : '')
+    const criterion = byId.get(id)
+    const badFocus = id === ''
+      || !known.has(id)
+      || criterion === undefined
+      || criterion.status === 'met'
+      || !critical.has(id)
+    if (badFocus) {
+      adjusted.nextFocus = ''
+      adjusted.auditFocus = ''
+      adjusted.focusWithheld = true
+      adjusted.reason = `${adjusted.reason}${adjusted.reason === '' ? '' : ' '}（下一轮焦点未绑定合同关键要求，已撤回）`.trim()
+      withheld = true
+    } else {
+      adjusted.nextFocusCriterion = id
+    }
+  }
+  return { verdict: adjusted, withheld }
+}
+
+/**
+ * The ledger a verdict leaves behind: what it says is still open, or — when it
+ * forgot to restate the field at all — what the goal already carried.
+ *
+ * 2.28: when the verdict carries `criteria` + `ledger`, a ledger item bound to
+ * a met criterion is closed by the Host, not by the verifier remembering to
+ * restate `left: []`. That removes the "old ledger blocks a finished goal"
+ * round without weakening the ledger for unbound work. An explicit empty `left`
+ * is a resolution, not an omission.
+ */
+export function carriedAfter(verdict, carried) {
+  const criteria = Array.isArray(verdict?.criteria) ? verdict.criteria : []
+  const metCriteria = new Set(criteria.filter(item => item.status === 'met').map(item => item.id))
+  const structured = verdict?.ledgerSpecified === true && Array.isArray(verdict.ledgerItems)
+  if (!structured) return verdict?.leftSpecified === true ? verdict.left : carried
+  const fromLedger = verdict.ledgerItems
+    .filter(item => item.blocking !== false)
+    .filter(item => !(item.criterionId !== '' && metCriteria.has(item.criterionId)))
+    .map(item => item.text)
+  // `ledger` is authoritative, but a contradictory `left` still names work:
+  // keep both rather than letting one field silently erase the other.
+  return [...new Set([...fromLedger, ...(verdict.leftSpecified === true ? verdict.left : [])])]
+}
+
 /**
  * Apply the contract to one verdict.
  *
@@ -1175,41 +1464,21 @@ export function gateContractVerdict(verdict, contract) {
   const blockingAmbiguity = (Array.isArray(contract.ambiguities) ? contract.ambiguities : [])
     .some(item => item.blocking === true)
   if (blockingAmbiguity) add('CONTRACT_AMBIGUOUS', '合同仍有 blocking 歧义，不能判决')
-  const adjusted = { ...verdict }
-  if (adjusted.passed === true) {
+  const adjustedDraft = { ...verdict }
+  if (adjustedDraft.passed === true) {
     const unmet = criteria.filter(item => critical.has(item.id) && item.status !== 'met')
     if (unmet.length > 0) {
-      adjusted.passed = false
-      adjusted.outcome = 'UNMET'
-      adjusted.reason = `${adjusted.reason}${adjusted.reason === '' ? '' : ' '}（合同关键要求未满足：${unmet.map(item => item.id).join('、')}，不允许通过）`.trim()
+      adjustedDraft.passed = false
+      adjustedDraft.outcome = 'UNMET'
+      adjustedDraft.reason = `${adjustedDraft.reason}${adjustedDraft.reason === '' ? '' : ' '}（合同关键要求未满足：${unmet.map(item => item.id).join('、')}，不允许通过）`.trim()
     }
     if (openLedger.length > 0 || openLeft.length > 0) {
-      adjusted.passed = false
-      adjusted.outcome = 'UNMET'
-      adjusted.reason = `${adjusted.reason}${adjusted.reason === '' ? '' : ' '}（账本仍有未结项，不允许通过）`.trim()
+      adjustedDraft.passed = false
+      adjustedDraft.outcome = 'UNMET'
+      adjustedDraft.reason = `${adjustedDraft.reason}${adjustedDraft.reason === '' ? '' : ' '}（账本仍有未结项，不允许通过）`.trim()
     }
   }
-  const unmetCritical = criteria.filter(item => critical.has(item.id) && item.status !== 'met')
-  if (adjusted.passed !== true && String(adjusted.nextFocus ?? '').trim() !== '') {
-    const provided = String(adjusted.nextFocusCriterion ?? '').trim()
-    // Legacy verdicts wrote a string focus with no id. When the contract has
-    // exactly one unmet critical requirement, that requirement is the only
-    // honest binding; with several, guessing one would be worse than stopping.
-    const id = provided !== '' ? provided : (unmetCritical.length === 1 ? unmetCritical[0].id : '')
-    const criterion = byId.get(id)
-    const badFocus = id === ''
-      || !requirements.has(id)
-      || criterion === undefined
-      || criterion.status === 'met'
-      || !critical.has(id)
-    if (badFocus) {
-      adjusted.nextFocus = ''
-      adjusted.auditFocus = ''
-      adjusted.reason = `${adjusted.reason}${adjusted.reason === '' ? '' : ' '}（下一轮焦点未绑定合同关键要求，已停下）`.trim()
-    } else {
-      adjusted.nextFocusCriterion = id
-    }
-  }
+  const adjusted = bindFocusToContract(adjustedDraft, contract).verdict
   for (const item of Array.isArray(adjusted.ledgerItems) ? adjusted.ledgerItems : []) {
     if (item.blocking === false) continue
     if (String(item.criterionId ?? '').trim() === '') {
@@ -1273,7 +1542,7 @@ export function verifyCitedPaths(reason, exists) {
 }
 
 /** Build the verifier's user input. */
-export function buildVerifierInput({ anchor, brief, contract, carried, selfReport, focus, acceptance, todos, removed, history, round, maxRounds, evidence, artifacts, checks }) {
+export function buildVerifierInput({ anchor, brief, contract, carried, selfReport, focus, acceptance, todos, removed, history, round, maxRounds, evidence, artifacts, checks, priorCriteria, criteriaTrail: criteriaTrailInput }) {
   const lists = (value) => Array.isArray(value) ? value : []
   const todoLines = lists(todos).length > 0
     ? lists(todos).map(item => `- [${item.status}] ${item.content}`).join('\n')
@@ -1296,6 +1565,16 @@ export function buildVerifierInput({ anchor, brief, contract, carried, selfRepor
   // that already said the same, this round is the second strike: one more
   // unchanged ledger and the goal is parked as stalled.
   const stalled = detectStall(past.slice(0, -1), carried, 2).stalled
+  // The same question asked of the criteria, which cannot be talked around by
+  // rewording a ledger line: has anything at all reached `met` lately?
+  const criteriaTrail = lists(criteriaTrailInput)
+  const priorList = lists(priorCriteria)
+  const criteriaStalled = criteriaTrail.length >= 2
+    && newlyMet(criteriaTrail[criteriaTrail.length - 2], criteriaTrail[criteriaTrail.length - 1]).length === 0
+    && priorList.some(item => item?.critical !== false && item.status !== 'met')
+  const priorLines = priorList.length > 0
+    ? priorList.map(item => `- ${item.id}：${item.status}${item.critical === true ? ' [critical]' : ''}${String(item.evidence ?? '').trim() === '' ? '' : `（上轮证据：${String(item.evidence).trim().slice(0, 160)}）`}`).join('\n')
+    : ''
   const acceptLines = lists(acceptance).length > 0
     ? lists(acceptance).map((item, index) => `${index + 1}. ${item}`).join('\n')
     : '（尚未建立验收判据，按锚点自行判断）'
@@ -1303,6 +1582,15 @@ export function buildVerifierInput({ anchor, brief, contract, carried, selfRepor
     ? lists(carried).map((item, index) => `${index + 1}. ${item}`).join('\n')
     : '（第一轮，还没有遗留账本）'
   const remaining = Number.isFinite(maxRounds) ? Math.max(0, maxRounds - round) : Infinity
+  // How much of the contract is still open, so the budget can be weighed
+  // against it. The ceiling is a flat number; a contract with ten critical
+  // requirements and four rounds left cannot be closed one requirement per
+  // round, and nobody says so until the last two rounds.
+  const criticalIds = Array.isArray(contract?.requirements)
+    ? contract.requirements.filter(item => item.critical === true).map(item => item.id)
+    : []
+  const metIds = new Set(priorList.filter(item => item?.status === 'met').map(item => item.id))
+  const openCritical = criticalIds.filter(id => !metIds.has(id))
   // Budget pressure is stated, not hinted at. A verifier that only learns the
   // ceiling on the last round will have spent every round before it widening
   // the gap, and the goal dies with a half-built result nobody agreed to.
@@ -1317,6 +1605,12 @@ export function buildVerifierInput({ anchor, brief, contract, carried, selfRepor
     budget.push(
       `【预算告急】只剩 ${remaining} 轮（第 ${round} / ${maxRounds} 轮）。`,
       '开始收口：不要再用一整轮去铺新的面。优先把已有成果做成完整可用、彼此一致，缺口写进 left。',
+    )
+  }
+  if (openCritical.length > 0 && Number.isFinite(remaining) && openCritical.length > remaining) {
+    budget.push(
+      `【缺口与预算】合同还有 ${openCritical.length} 条关键要求未满足（${openCritical.slice(0, 8).join('、')}${openCritical.length > 8 ? '…' : ''}），本轮之后只剩 ${remaining} 轮：一条一轮做不完。`,
+      '把能一起做的条目合并进同一轮，nextFocus 挑覆盖面最大的一条；做不完的如实写进 left，不要为了凑数把没做完的报成 met。',
     )
   }
   // A round with nothing to compare against says so by leaving the section out
@@ -1366,6 +1660,21 @@ export function buildVerifierInput({ anchor, brief, contract, carried, selfRepor
         '',
       ]
       : []),
+    ...(criteriaStalled
+      ? [
+        '【进展停滞】最近两轮没有任何一条要求从 unmet 变成 met：账本可能还在改写，但没有任何一条真正成立。',
+        '要么把下一轮拆到一轮做得完的粒度，要么承认当前条件下推不动、nextFocus 返回空字符串让人定方向。',
+        '',
+      ]
+      : []),
+    ...(priorLines === ''
+      ? []
+      : [
+        '上一轮验收状态（回归复查用；这是你上轮自己的判决，不是本轮结论）：',
+        priorLines,
+        '本轮有产物写入时，上轮 met 的条目必须重新读正文确认没有被改坏；发现被改坏就把它降级为 unmet 并写进 left。',
+        '',
+      ]),
     '执行模型自己在轮末说的话（这是它的自述，不是证据；它说"还欠什么"的每一条都要进账本核对）：',
     String(selfReport ?? '').trim() || '（本轮没有留下自述）',
     '',

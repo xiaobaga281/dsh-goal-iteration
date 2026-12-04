@@ -25,6 +25,10 @@ import {
   routeStillBroken,
   goalHistory,
   detectStall,
+  detectRegression,
+  newlyMet,
+  normalizeRoundState,
+  pushRoundState,
   parkedObjective,
   PARK,
   citedPaths,
@@ -40,7 +44,12 @@ import {
   buildContractInput,
   normalizeContractGap,
   validateContractGap,
+  normalizeCriterionDispute,
+  validateCriterionDispute,
   gateContractVerdict,
+  bindFocusToContract,
+  contractAcceptance,
+  ACCEPTANCE_MAX,
 } from '../logic.js'
 
 const evt = (seq, type, data) => ({ seq, type, data })
@@ -499,6 +508,81 @@ test('detectStall fires only when the ledger has been flat for the whole window'
   assert.equal(detectStall(h([[], []]), [], 3).stalled, false)
 })
 
+test('a reworded ledger is still a stall when no requirement has reached met', () => {
+  // The verifier rewrites "链条没有齿形" into "链条齿形仍缺失" every round. The
+  // ledger set changes, so the text rule stays quiet — and the goal would keep
+  // spinning until its budget ran out with nothing decided.
+  const h = (lefts) => lefts.map((left, i) => ({ focus: `f${i}`, left }))
+  const reworded = [['链条没有齿形'], ['链条齿形仍缺失']]
+  assert.equal(detectStall(h(reworded), ['链条齿形仍然缺失'], 3).stalled, false, 'the text rule alone sees movement')
+
+  const unmet = [{ id: 'r1', status: 'unmet', critical: true }]
+  const trail = [unmet, unmet]
+  const stalled = detectStall(h(reworded), ['链条齿形仍然缺失'], 3, { trail, current: unmet })
+  assert.equal(stalled.stalled, true)
+  assert.equal(stalled.kind, 'criteria')
+
+  // One requirement reaching met is real progress, whatever the ledger says.
+  const met = [{ id: 'r1', status: 'met', critical: true }, { id: 'r2', status: 'unmet', critical: true }]
+  const moved = detectStall(h(reworded), ['链条齿形仍然缺失'], 3, {
+    trail: [unmet, unmet],
+    current: met,
+  })
+  assert.equal(moved.stalled, false)
+
+  // Everything critical is met: nothing is stuck.
+  const done = [{ id: 'r1', status: 'met', critical: true }]
+  assert.equal(detectStall(h(reworded), ['还欠一条'], 3, { trail: [unmet, unmet], current: done }).stalled, false)
+  // Too little history, or no criteria at all: the text rule is all there is.
+  assert.equal(detectStall(h(reworded), ['还欠'], 3, { trail: [unmet], current: unmet }).stalled, false)
+  assert.equal(detectStall(h(reworded), ['还欠'], 3, { trail: [], current: [] }).stalled, false)
+})
+
+test('a requirement that was met and is not met now is a regression', () => {
+  const prior = [
+    { id: 'r1', status: 'met', critical: true },
+    { id: 'r2', status: 'met', critical: true },
+    { id: 'r3', status: 'unmet', critical: true },
+  ]
+  const current = [
+    { id: 'r1', status: 'unmet', critical: true },
+    { id: 'r2', status: 'met', critical: true },
+    { id: 'r3', status: 'unmet', critical: true },
+  ]
+  assert.deepEqual(detectRegression(prior, current), ['r1'])
+  assert.deepEqual(detectRegression(prior, prior), [], 'nothing regressed')
+  assert.deepEqual(detectRegression([], current), [], 'no memory, no regression')
+  assert.deepEqual(newlyMet(prior, current), [], 'r1 moved the wrong way')
+  assert.deepEqual(newlyMet(current, prior), ['r1'])
+})
+
+test('the round state belongs to one goal and one anchor, and a re-audited turn replaces itself', () => {
+  const criteria = [{ id: 'r1', status: 'unmet', critical: true, evidence: '看到了轮廓' }]
+  const state = normalizeRoundState(undefined, 'goal-1', 'hash-a')
+  assert.deepEqual(state.rounds, [])
+  const first = pushRoundState(state, { round: 1, turn: 1, focus: 'f1', left: ['欠一'], criteria })
+  assert.equal(first.rounds.length, 1)
+  // The same turn judged again — a verifier that broke, a contract question
+  // that was answered — must not read as two rounds of no progress.
+  const again = pushRoundState(first, { round: 1, turn: 1, focus: 'f1', left: [], criteria })
+  assert.equal(again.rounds.length, 1)
+  assert.deepEqual(again.rounds[0].left, [])
+  // A `create_goal` goal numbers the human turn 0 and normalises it to round 1,
+  // which is also the first real goal round. Keying on the round made the second
+  // audit overwrite the first and shrink the stall window by a whole round.
+  const second = pushRoundState(again, { round: 1, turn: 2, focus: 'f2', left: [], criteria })
+  assert.equal(second.rounds.length, 2, 'a different turn is a different round of history')
+  assert.deepEqual(second.rounds.map(item => item.turn), [1, 2])
+
+  const written = JSON.parse(JSON.stringify(second))
+  assert.equal(normalizeRoundState(written, 'goal-1', 'hash-a').rounds.length, 2)
+  assert.deepEqual(normalizeRoundState(written, 'goal-1', 'hash-a').rounds.map(item => item.turn), [1, 2])
+  // Another goal, or the same goal against a different anchor, is a different
+  // history: mixing them would invent progress that never happened.
+  assert.deepEqual(normalizeRoundState(written, 'goal-2', 'hash-a').rounds, [])
+  assert.deepEqual(normalizeRoundState(written, 'goal-1', 'hash-b').rounds, [])
+})
+
 test('composeObjective places a notice line above the focus', () => {
   const text = composeObjective({ anchor: 'A', focus: 'F', notice: '（预算：剩 1 轮）' }, 2000)
   const parsed = parseObjective(text)
@@ -523,6 +607,72 @@ test('buildVerifierInput shows past rewrites and warns one round before the hard
     round: 3, maxRounds: 8, evidence: '',
   })
   assert.doesNotMatch(calm, /【停滞警告】/)
+})
+
+test('the verifier is told what it concluded last round, and to re-check it', () => {
+  const base = {
+    anchor: '做一个鹈鹕骑车页',
+    brief: '', carried: [], selfReport: '', focus: '画车链', acceptance: [],
+    todos: [], removed: [], history: [], round: 2, maxRounds: 8, evidence: '',
+  }
+  const priorCriteria = [
+    { id: 'r1', status: 'met', critical: true, evidence: '正文里车架完整' },
+    { id: 'r2', status: 'unmet', critical: true, evidence: '' },
+  ]
+  const text = buildVerifierInput({ ...base, priorCriteria, criteriaTrail: [priorCriteria] })
+  assert.match(text, /上一轮验收状态/)
+  assert.match(text, /r1：met \[critical\]（上轮证据：正文里车架完整）/)
+  assert.match(text, /上轮 met 的条目必须重新读正文确认没有被改坏/)
+  // Nothing to remember on a first round: the section is left out entirely.
+  assert.doesNotMatch(buildVerifierInput(base), /上一轮验收状态/)
+})
+
+test('two rounds without a single requirement reaching met is called out', () => {
+  const base = {
+    anchor: '做一个鹈鹕骑车页',
+    brief: '', carried: ['车链没画'], selfReport: '', focus: '画车链', acceptance: [],
+    todos: [], removed: [], history: [{ focus: 'f1', left: ['车链没画'] }, { focus: 'f2', left: ['车链没画'] }],
+    round: 3, maxRounds: 8, evidence: '',
+  }
+  const unmet = [{ id: 'r1', status: 'unmet', critical: true }]
+  const stuck = buildVerifierInput({ ...base, priorCriteria: unmet, criteriaTrail: [unmet, unmet] })
+  assert.match(stuck, /【进展停滞】/)
+  const moved = buildVerifierInput({
+    ...base,
+    priorCriteria: [{ id: 'r1', status: 'met', critical: true }],
+    criteriaTrail: [unmet, [{ id: 'r1', status: 'met', critical: true }]],
+  })
+  assert.doesNotMatch(moved, /【进展停滞】/)
+})
+
+test('a gap wider than the remaining budget is stated before the last two rounds', () => {
+  const contract = {
+    requirements: [
+      { id: 'r1', quote: 'q1', statement: 's1', evidenceNeeded: 'e1', critical: true },
+      { id: 'r2', quote: 'q2', statement: 's2', evidenceNeeded: 'e2', critical: true },
+      { id: 'r3', quote: 'q3', statement: 's3', evidenceNeeded: 'e3', critical: true },
+    ],
+  }
+  const base = {
+    anchor: 'a', brief: '', carried: [], selfReport: '', focus: 'f', acceptance: [],
+    todos: [], removed: [], history: [], evidence: '', contract,
+    priorCriteria: [], criteriaTrail: [],
+  }
+  // Three critical requirements open, two rounds left: one per round cannot
+  // close it, and nobody said so while there was still time to merge work.
+  const tight = buildVerifierInput({ ...base, round: 6, maxRounds: 8 })
+  assert.match(tight, /【缺口与预算】/)
+  assert.match(tight, /3 条关键要求未满足（r1、r2、r3）/)
+  // Enough rounds: no such warning.
+  assert.doesNotMatch(buildVerifierInput({ ...base, round: 1, maxRounds: 8 }), /【缺口与预算】/)
+  // Requirements already met are not counted as open.
+  const closing = buildVerifierInput({
+    ...base,
+    round: 6,
+    maxRounds: 8,
+    priorCriteria: [{ id: 'r1', status: 'met' }, { id: 'r2', status: 'met' }],
+  })
+  assert.doesNotMatch(closing, /【缺口与预算】/)
 })
 
 test('every line the plugin parks a goal with is recognised, and nothing else is', () => {
@@ -821,7 +971,135 @@ test('a focus that names no contract requirement is dropped instead of opening a
   }), contract)
   assert.equal(gated.ok, true)
   assert.equal(gated.verdict.nextFocus, '')
-  assert.match(gated.verdict.reason, /已停下/)
+  assert.equal(gated.verdict.focusWithheld, true, 'a refused focus is marked, not silently emptied')
+  assert.match(gated.verdict.reason, /已撤回/)
+})
+
+test('a withdrawn focus is idempotent, and a bound one is left alone', () => {
+  const contract = normalizeContract({
+    version: 1,
+    goalReading: '接上 12 个指标',
+    doneDefinition: '12 个指标都有真实数据源',
+    requirements: [
+      { id: 'r1', quote: '12 个指标全部接上真实数据源', statement: '全部接上', evidenceNeeded: '代码', critical: true },
+      { id: 'r2', quote: '每个指标都有出处', statement: '出处注释', evidenceNeeded: '注释', critical: true },
+    ],
+    ambiguities: [],
+  })
+  const refused = bindFocusToContract(normalizeVerdict({
+    passed: false,
+    reason: '再润色',
+    criteria: [
+      { id: 'r1', status: 'met', critical: true },
+      { id: 'r2', status: 'unmet', critical: true },
+    ],
+    nextFocus: { criterionId: 'r1', instruction: '再润色一版' },
+  }), contract)
+  assert.equal(refused.withheld, true)
+  assert.equal(refused.verdict.nextFocus, '')
+  // Applying it twice must not append the note twice: the closure path reaches
+  // applyVerdict without having gone through the gate.
+  const again = bindFocusToContract(refused.verdict, contract)
+  assert.equal(again.withheld, false)
+  assert.equal(again.verdict.focusWithheld, true)
+  assert.equal(again.verdict.reason, refused.verdict.reason)
+
+  const bound = bindFocusToContract(normalizeVerdict({
+    passed: false,
+    reason: '还欠',
+    criteria: [{ id: 'r1', status: 'unmet', critical: true }],
+    nextFocus: { criterionId: 'r1', instruction: '先接 r1' },
+  }), contract)
+  assert.equal(bound.withheld, false)
+  assert.equal(bound.verdict.nextFocus, '先接 r1')
+  assert.equal(bound.verdict.focusWithheld, undefined)
+})
+
+test('a criterion dispute must name a contract requirement, quote the anchor, and have been tried', () => {
+  const contract = normalizeContract({
+    version: 1,
+    goalReading: '做一个页面',
+    doneDefinition: '页面成立',
+    requirements: [
+      { id: 'r1', quote: '页面要好看', statement: '观感成立', evidenceNeeded: '截图', critical: true },
+      { id: 'r2', quote: '结构完整', statement: '结构完整', evidenceNeeded: '正文', critical: true },
+    ],
+    ambiguities: [],
+  })
+  const anchor = '做一个页面，页面要好看，结构完整'
+  const prior = [{ id: 'r1', status: 'unmet', critical: true }]
+  const good = normalizeCriterionDispute({ id: 'r1', quote: '页面要好看', why: '锚点没说怎么算好看' })
+  assert.equal(validateCriterionDispute(good, contract, anchor, prior).valid, true)
+
+  // An id outside the contract, a paraphrase, an empty reason.
+  const codes = (dispute, priorCriteria = prior) =>
+    validateCriterionDispute(normalizeCriterionDispute(dispute), contract, anchor, priorCriteria)
+      .problems.map(item => item.code)
+  assert.ok(codes({ id: 'r9', quote: '页面要好看', why: 'x' }).includes('DISPUTE_ID_UNKNOWN'))
+  assert.ok(codes({ id: 'r1', quote: '页面必须好看', why: 'x' }).includes('DISPUTE_QUOTE_MISS'))
+  assert.ok(codes({ id: 'r1', quote: '页面要好看', why: '  ' }).includes('DISPUTE_WHY'))
+  // A requirement that was never judged unmet cannot be disputed: otherwise the
+  // first audit could declare the whole contract unverifiable and stop.
+  assert.ok(codes({ id: 'r1', quote: '页面要好看', why: 'x' }, []).includes('DISPUTE_UNTRIED'))
+  assert.ok(codes({ id: 'r1', quote: '页面要好看', why: 'x' }, [{ id: 'r1', status: 'met', critical: true }])
+    .includes('DISPUTE_UNTRIED'))
+  // `unknown` is not a judgment that the requirement was tried and failed.
+  assert.ok(codes({ id: 'r1', quote: '页面要好看', why: 'x' }, [{ id: 'r1', status: 'unknown', critical: true }])
+    .includes('DISPUTE_UNTRIED'))
+  // The trail keeps earlier rounds: an unmet two rounds ago still counts even
+  // when the latest round omitted the requirement or called it unknown.
+  const earlierUnmet = [
+    [{ id: 'r1', status: 'unmet', critical: true }],
+    [{ id: 'r1', status: 'unknown', critical: true }],
+  ]
+  assert.equal(codes({ id: 'r1', quote: '页面要好看', why: 'x' }, earlierUnmet).includes('DISPUTE_UNTRIED'), false)
+  assert.equal(normalizeCriterionDispute(null), null)
+  assert.equal(normalizeCriterionDispute('r1'), null)
+})
+
+test('the acceptance list is derived from the contract, critical first', () => {
+  const contract = normalizeContract({
+    version: 1,
+    goalReading: '做一个页面',
+    doneDefinition: '页面成立',
+    requirements: [
+      { id: 'r1', quote: '页面要好看', statement: '观感成立', evidenceNeeded: '截图', critical: false },
+      { id: 'r2', quote: '结构完整', statement: '结构完整', evidenceNeeded: '正文', critical: true },
+      { id: 'r3', quote: '能交互', statement: '可交互', evidenceNeeded: '点击结果', critical: true },
+    ],
+    ambiguities: [],
+  })
+  const merged = contractAcceptance(contract, ['r3｜点按钮会切换状态', 'r9｜编出来的要求', '没有 id 的一行'])
+  assert.equal(merged.bound, true)
+  assert.deepEqual(merged.acceptance, [
+    'r2｜结构完整（证据：正文）',
+    'r3｜点按钮会切换状态',
+    'r1｜观感成立（证据：截图）',
+  ])
+  assert.deepEqual(merged.filled, ['r2', 'r1'])
+  assert.deepEqual(merged.dropped, ['r9｜编出来的要求', '没有 id 的一行'])
+  // Without a contract the verifier's own list stands, so an old goal still works.
+  assert.deepEqual(contractAcceptance(undefined, ['甲', '乙']).acceptance, ['甲', '乙'])
+  assert.equal(contractAcceptance(undefined, ['甲']).bound, false)
+})
+
+test('every critical requirement survives the acceptance cap', () => {
+  const requirements = Array.from({ length: 12 }, (_, index) => ({
+    id: `r${index + 1}`,
+    quote: '锚点',
+    statement: `要求 ${index + 1}`,
+    evidenceNeeded: '证据',
+    critical: true,
+  }))
+  const merged = contractAcceptance({ requirements }, [])
+  assert.equal(merged.acceptance.length, 12, 'a pass condition is never dropped to save room')
+  const mixed = contractAcceptance({
+    requirements: [
+      ...requirements.slice(0, 1),
+      ...requirements.slice(1).map(item => ({ ...item, critical: false })),
+    ],
+  }, [])
+  assert.equal(mixed.acceptance.length, ACCEPTANCE_MAX)
 })
 
 test('a blocking ledger item must name a contract requirement', () => {

@@ -55,7 +55,6 @@ import {
   withinRoot,
 } from './artifacts.js'
 import {
-  DEFAULT_VERIFIER_SYSTEM,
   CONTRACT_SYSTEM,
   CONTRACT_VERSION,
   resolveConfig,
@@ -68,7 +67,11 @@ import {
   validateContract,
   normalizeContractGap,
   validateContractGap,
+  normalizeCriterionDispute,
+  validateCriterionDispute,
   gateContractVerdict,
+  bindFocusToContract,
+  contractAcceptance,
   parseObjective,
   composeObjective,
   unparkObjective,
@@ -91,6 +94,10 @@ import {
   routeStillBroken,
   goalHistory,
   detectStall,
+  detectRegression,
+  normalizeRoundState,
+  pushRoundState,
+  carriedAfter,
   parkedObjective,
   PARK,
   emptyRounds,
@@ -239,9 +246,6 @@ function plainConfig(value) {
   }
   return value
 }
-
-/** Re-export the default prompt for consumers/tests. */
-export { DEFAULT_VERIFIER_SYSTEM }
 
 /** Read-only tools the verifier may use to inspect the manifest. */
 const ARTIFACT_TOOL_SCHEMAS = [
@@ -834,6 +838,22 @@ export function apply(ctx, config) {
     return generateContract({ goalId, anchor, brief, hash, routes, cfg })
   }
 
+  /**
+   * A park is a question, not a verdict: the work already owed must survive it.
+   * A verdict-shaped empty ledger here would tell `carriedAfter` that every
+   * carried item was explicitly closed, and the person answering the question
+   * would resume a goal whose outstanding work had vanished.
+   */
+  function parkedLedger(carried) {
+    const items = Array.isArray(carried) ? carried.filter(item => typeof item === 'string' && item.trim() !== '') : []
+    return {
+      ledgerItems: items.map(text => ({ text, criterionId: '', blocking: true })),
+      ledgerSpecified: true,
+      left: [...items],
+      leftSpecified: true,
+    }
+  }
+
   /** A contract with a blocking ambiguity is a question for the person, not a verdict. */
   function parkContractAmbiguity(agent, goalId, expectedRevision, contract, anchor, brief, carried, acceptance, round, auditedTurn) {
     const questions = (contract.ambiguities ?? [])
@@ -847,22 +867,57 @@ export function apply(ctx, config) {
       reason: `目标合同待确认：${detail}`,
       anchorHits: [],
       criteria: [],
-      ledgerItems: [],
-      ledgerSpecified: true,
-      left: [],
-      leftSpecified: true,
+      ...parkedLedger(carried),
       nextFocus: '',
       nextFocusCriterion: '',
       acceptance,
       missing: [],
       artifactRefs: [],
+      // The question itself is a stop even when carried work is preserved:
+      // `carriedAfter` would otherwise give the goal a ledger fallback focus
+      // and resume it without the person ever answering the question.
+      forcePark: true,
       auditNotice: `（目标合同待确认：${detail}；确认后按播放继续）`,
       auditFocus: `先确认：${detail}`,
     }
     diag({ step: 'contract-parked', goalId, round })
-    const outcome = applyVerdict(agent, goalId, expectedRevision, parked, anchor, brief, carried, acceptance, round, auditedTurn, '')
+    const outcome = applyVerdict(agent, goalId, expectedRevision, parked, anchor, brief, carried, acceptance, round, auditedTurn, '', contract)
     // A contract question is not a failed audit: once the person answers it,
     // the same round must be auditable again instead of being skipped as seen.
+    unsee(agent?.session, `${goalId}:${auditedTurn}`)
+    return outcome
+  }
+
+  /**
+   * A criterion the verifier says cannot be judged from the anchor is a
+   * question for the person, not a failed round: burning the rest of the budget
+   * on a requirement nobody can prove either way ends the goal with a ledger
+   * that can never close.
+   */
+  function parkCriterionDispute(agent, goalId, expectedRevision, dispute, contract, anchor, brief, carried, acceptance, round, auditedTurn) {
+    const detail = `${dispute.id}：${dispute.why}`
+    const parked = {
+      passed: false,
+      outcome: 'UNKNOWN',
+      reason: `合同判据待确认：${detail}`,
+      anchorHits: [],
+      criteria: [],
+      ...parkedLedger(carried),
+      nextFocus: '',
+      nextFocusCriterion: '',
+      acceptance,
+      missing: [],
+      artifactRefs: [],
+      // See parkContractAmbiguity: preserving the ledger must not turn a
+      // question into an automatic resume.
+      forcePark: true,
+      auditNotice: `（合同判据待确认：${detail}；确认后按播放继续）`,
+      auditFocus: `先确认 ${detail}`,
+    }
+    diag({ step: 'criterion-dispute-parked', goalId, round, id: dispute.id })
+    const outcome = applyVerdict(agent, goalId, expectedRevision, parked, anchor, brief, carried, acceptance, round, auditedTurn, '', contract)
+    // Like a contract question, this is not a failed audit: once the person has
+    // answered, the same round must be auditable again.
     unsee(agent?.session, `${goalId}:${auditedTurn}`)
     return outcome
   }
@@ -1243,7 +1298,7 @@ export function apply(ctx, config) {
    * gap, and can add evidence / confirm a visual instead of watching the same
    * audit burn another round.
    */
-  function parkEvidenceGap(agent, goalId, expectedRevision, verdict, anchor, brief, acceptance, round, auditedTurn, route, label, gate) {
+  function parkEvidenceGap(agent, goalId, expectedRevision, verdict, anchor, brief, acceptance, round, auditedTurn, route, label, gate, contract) {
     const problems = Array.isArray(gate?.problems) ? gate.problems : []
     const detail = problems.map(item => item.message).slice(0, 4).join('；')
     const reason = `${label}${detail === '' ? '' : `：${detail}`}${verdict.reason === '' ? '' : `。${verdict.reason}`}`
@@ -1261,7 +1316,7 @@ export function apply(ctx, config) {
       auditNotice: `（${label}${detail === '' ? '' : `：${detail}`}；不再开新轮，补证据或确认后按播放继续）`,
       auditFocus: '目标已达成；先补证据或人工确认，不重新铺开工作。',
     }
-    return applyVerdict(agent, goalId, expectedRevision, parked, anchor, brief, [], acceptance, round, auditedTurn, route)
+    return applyVerdict(agent, goalId, expectedRevision, parked, anchor, brief, [], acceptance, round, auditedTurn, route, contract)
   }
 
   /**
@@ -1270,7 +1325,7 @@ export function apply(ctx, config) {
    * next to the reason: the person reading the row can then tell a strict audit
    * from a strict *model*.
    */
-  function applyVerdict(agent, goalId, expectedRevision, verdict, anchor, brief, carried, acceptance, round, auditedTurn, route) {
+  function applyVerdict(agent, goalId, expectedRevision, verdict, anchor, brief, carried, acceptance, round, auditedTurn, route, contract, progress) {
     const cfg = currentConfig()
     // The rewrite has to land in the gap between two rounds. A newer turn means
     // this verdict is about work that is already superseded. `agent.status` is
@@ -1301,20 +1356,24 @@ export function apply(ctx, config) {
     // to restate `left: []`. That removes the "old ledger blocks a finished
     // goal" round without weakening the ledger for unbound work.
     const criteria = Array.isArray(verdict.criteria) ? verdict.criteria : []
-    const metCriteria = new Set(criteria.filter(item => item.status === 'met').map(item => item.id))
-    const structuredLedger = verdict.ledgerSpecified === true && Array.isArray(verdict.ledgerItems)
-    const structuredCarried = structuredLedger
-      ? verdict.ledgerItems
-        .filter(item => item.blocking !== false)
-        .filter(item => !(item.criterionId !== '' && metCriteria.has(item.criterionId)))
-        .map(item => item.text)
-      : []
-    const nextCarried = structuredLedger
-      // `ledger` is authoritative, but a contradictory `left` still names work:
-      // keep both rather than letting one field silently erase the other.
-      ? [...new Set([...structuredCarried, ...(verdict.leftSpecified === true ? verdict.left : [])])]
-      : (verdict.leftSpecified === true ? verdict.left : carried)
-    const nextAcceptance = verdict.acceptance.length > 0 ? verdict.acceptance : acceptance
+    const nextCarried = carriedAfter(verdict, carried)
+    // The acceptance list the executor reads is derived from the contract, not
+    // from whatever the verifier felt like restating: the verifier keeps the
+    // wording of the requirements it named, and the Host fills in every one it
+    // left out. Without the contract the old behaviour stands.
+    const merged = contractAcceptance(contract, verdict.acceptance)
+    const nextAcceptance = merged.bound
+      ? merged.acceptance
+      : (verdict.acceptance.length > 0 ? verdict.acceptance : acceptance)
+    if (merged.bound && (merged.dropped.length > 0 || merged.filled.length > 0)) {
+      diag({
+        step: 'acceptance-normalized',
+        goalId,
+        round,
+        dropped: merged.dropped.length,
+        filled: merged.filled.length,
+      })
+    }
     const allCriticalMet = criteria.length > 0
       && !criteria.some(item => item.critical !== false && item.status !== 'met')
     // A pass with open items is still re-read as a fail. But a focus that
@@ -1324,13 +1383,20 @@ export function apply(ctx, config) {
     const criticalUnmet = criteria.filter(item => item.critical !== false && item.status !== 'met')
     const focusBound = verdict.nextFocusCriterion === ''
       || (criteria.length > 0 && unmetIds.has(verdict.nextFocusCriterion))
-    const effective = verdict.passed && (nextCarried.length > 0 || criticalUnmet.length > 0)
+    const downgraded = verdict.passed && (nextCarried.length > 0 || criticalUnmet.length > 0)
       ? {
         ...verdict,
         passed: false,
         reason: `${verdict.reason}（${nextCarried.length > 0 ? `账本仍有 ${nextCarried.length} 项未结` : `有 ${criticalUnmet.length} 条关键验收未成立`}，不允许通过）`.trim(),
       }
       : verdict
+    // The closure path reaches here without having passed the contract gate, so
+    // the binding is applied here as well. It is idempotent: a focus the gate
+    // already bound, or already withdrew, comes back untouched.
+    const bound = contract === undefined || contract === null
+      ? { verdict: downgraded, withheld: false }
+      : bindFocusToContract(downgraded, contract)
+    const effective = bound.verdict
 
     if (effective.passed) {
       // A pass has to leave its own reason on the goal before closing it: the
@@ -1373,32 +1439,77 @@ export function apply(ctx, config) {
     // half-built: the next person sees a paused goal and no idea where it broke.
     let history = []
     try { history = goalHistory(agent.session.snapshotEvents(), goalId) } catch { history = [] }
-    const stall = detectStall(history, nextCarried, cfg.stallRounds)
+    const stall = detectStall(history, nextCarried, cfg.stallRounds, {
+      trail: Array.isArray(progress?.trail) ? progress.trail : [],
+      current: criteria,
+    })
     // A round that failed to pass almost always still owes something: the ledger
     // says what. Ending the goal the moment the verifier forgets to restate a
     // focus turns "one more round of closing out" into "paused again", which the
     // person then has to resume by hand — round after round. The ledger is the
     // fallback focus, because closing it is exactly the work that is left.
-    const effectiveFocus = effective.nextFocus !== '' && focusBound && !allCriticalMet
-      ? effective.nextFocus
-      : (nextCarried.length > 0
-        ? `逐条销账：${nextCarried.slice(0, 6).join('；')}`
-        : (criticalUnmet.length > 0
-          ? `逐条补齐：${criticalUnmet.slice(0, 6).map(item => item.statement || item.id).join('；')}`
-          : ''))
-    const stopped = effectiveFocus === ''
+    //
+    // A focus the contract gate *withdrew* is a different case from a focus the
+    // verifier never wrote: the verifier asked for something the user's contract
+    // does not contain. One unmet critical requirement is the only thing the
+    // Host may put in its place; otherwise the ledger speaks, and with nothing
+    // in the ledger the goal stops. What the verdict says must match what the
+    // goal then does — the reason used to claim it had stopped while the round
+    // went on anyway.
+    const withheld = effective.focusWithheld === true
+    let effectiveFocus
+    let withheldNote = ''
+    if (withheld && criticalUnmet.length === 1) {
+      const only = criticalUnmet[0]
+      effectiveFocus = `补齐 ${only.id}：${only.statement || only.id}`
+      withheldNote = `（焦点已由 Host 改绑到唯一未满足的关键要求 ${only.id}）`
+    } else if (withheld && nextCarried.length > 0) {
+      effectiveFocus = `逐条销账：${nextCarried.slice(0, 6).join('；')}`
+      withheldNote = '（焦点已撤回，按账本兜底）'
+    } else if (withheld) {
+      effectiveFocus = ''
+      withheldNote = `（没有可绑定的关键要求${criticalUnmet.length > 1 ? `，还有 ${criticalUnmet.length} 条未满足` : ''}，停机等人）`
+    } else {
+      effectiveFocus = effective.nextFocus !== '' && focusBound && !allCriticalMet
+        ? effective.nextFocus
+        : (nextCarried.length > 0
+          ? `逐条销账：${nextCarried.slice(0, 6).join('；')}`
+          : (criticalUnmet.length > 0
+            ? `逐条补齐：${criticalUnmet.slice(0, 6).map(item => item.statement || item.id).join('；')}`
+            : ''))
+    }
+    if (withheldNote !== '') {
+      effective.reason = `${effective.reason}${effective.reason === '' ? '' : ' '}${withheldNote}`.trim()
+      // The verdict segment is capped, so a long reason pushes this note out of
+      // what the person reads on the row. The trail has to keep it.
+      diag({
+        step: 'focus-withheld',
+        goalId,
+        round,
+        rebound: effectiveFocus.startsWith('补齐 ') ? effectiveFocus.slice(0, 40) : '',
+        ledgerFallback: effectiveFocus.startsWith('逐条销账：'),
+        stopped: effectiveFocus === '',
+      })
+    }
+    // A contract question or a criterion dispute is explicitly a stop, even
+    // when its preserved ledger could otherwise supply a fallback focus.
+    const stopped = effective.forcePark === true
       ? 'no next focus'
-      : (round >= roundCap(current, cfg)
-        ? 'budget reached'
-        : (stall.stalled ? 'stalled' : ''))
+      : (effectiveFocus === ''
+        ? 'no next focus'
+        : (round >= roundCap(current, cfg)
+          ? 'budget reached'
+          : (stall.stalled ? 'stalled' : '')))
     if (stopped !== '') {
       const notice = typeof effective.auditNotice === 'string' && effective.auditNotice !== ''
         ? effective.auditNotice
         : (stopped === 'stalled'
-          ? `${PARK.stalled}账本已连续 ${cfg.stallRounds} 轮无变化，前几轮的焦点一项都没推进，需人决定方向）`
+          ? (stall.kind === 'criteria'
+            ? `${PARK.stalled}连续 ${cfg.stallRounds} 轮没有任何一条要求从 unmet 变成 met，需人决定方向）`
+            : `${PARK.stalled}账本已连续 ${cfg.stallRounds} 轮无变化，前几轮的焦点一项都没推进，需人决定方向）`)
           : stopped === 'budget reached'
             ? `${PARK.budget}已用满 ${roundCap(current, cfg)} 轮，停在这里等人接手）`
-            : '')
+            : (withheld ? '（验证器要的下一轮不在合同里，账本也没有可兜底的活，等人定方向）' : ''))
       const focus = typeof effective.auditFocus === 'string' && effective.auditFocus !== ''
         ? effective.auditFocus
         : (stopped === 'no next focus'
@@ -1440,11 +1551,19 @@ export function apply(ctx, config) {
     const audited = round === 0 ? 1 : round
     const cap = roundCap(current, cfg)
     const remaining = cap - audited
-    const notice = remaining <= 1
+    const budgetNote = remaining <= 1
       ? `（预算：下一轮是最后一轮（第 ${audited + 1} / ${cap} 轮），本轮请收口，缺口如实写进自述）`
       : remaining === 2
         ? `（预算：还剩 ${remaining} 轮（下一轮是第 ${audited + 1} / ${cap} 轮），请开始收口，不要再铺新的面）`
         : ''
+    // A contract with more open critical requirements than rounds left cannot
+    // be closed one at a time. Saying so while there is still room to merge work
+    // is the difference between a goal that lands and one that runs out of
+    // budget with every requirement half done.
+    const gapNote = criticalUnmet.length > 0 && criticalUnmet.length > remaining
+      ? `（合同还有 ${criticalUnmet.length} 条关键要求未满足，${remaining <= 0 ? '本轮是最后一轮' : `本轮之后只剩 ${remaining} 轮`}：能一起做的合并做，别一条一轮）`
+      : ''
+    const notice = [budgetNote, gapNote].filter(item => item !== '').join('\n')
     const objective = composeObjective(
       {
         anchor,
@@ -1681,6 +1800,17 @@ export function apply(ctx, config) {
           warn(parked)
           return
         }
+        // What the previous verdicts concluded about each requirement. Without
+        // it the verifier re-judges everything from scratch every round and has
+        // no way to notice that a requirement it called met last round no longer
+        // holds — the file is still there and still hashes the same way.
+        const roundState = normalizeRoundState(
+          readSidecar('goal-iteration-rounds', goalId),
+          goalId,
+          anchorSignature,
+        )
+        const criteriaTrail = roundState.rounds.map(item => item.criteria)
+        const priorCriteria = criteriaTrail.length > 0 ? criteriaTrail[criteriaTrail.length - 1] : []
         let input = buildVerifierInput({
           anchor,
           brief,
@@ -1699,6 +1829,8 @@ export function apply(ctx, config) {
           evidence: collectRoundEvidence(settled, auditedTurn, cfg.maxEvidenceChars, report?.event?.seq),
           artifacts: artifactText,
           checks: audit.checks,
+          priorCriteria,
+          criteriaTrail,
         })
 
         let text = null
@@ -1721,6 +1853,7 @@ export function apply(ctx, config) {
         let readRetryNote = ''
         let contractRepaired = false
         let contractRetried = false
+        let disputeRetried = false
         let contractVerdict
         for (let index = 0; index < attempts.length; index += 1) {
           const attempt = attempts[index]
@@ -1780,11 +1913,35 @@ export function apply(ctx, config) {
                 evidence: collectRoundEvidence(settled, auditedTurn, cfg.maxEvidenceChars, report?.event?.seq),
                 artifacts: artifactText,
                 checks: audit.checks,
+                priorCriteria,
+                criteriaTrail,
               })
               contractRepaired = true
               trace({ step: 'contract-regenerated', turn, round, revision: contract.revision })
               attempts.splice(index + 1, 0, attempt)
               continue
+            }
+            // A criterion the verifier says it cannot judge is not a verdict
+            // either: it is a question for the person. Parking here is what
+            // stops a goal from spending every remaining round on a requirement
+            // that can never be proved either way.
+            if (parsed !== undefined && parsed.criterionDispute !== undefined && parsed.criterionDispute !== null) {
+              const dispute = normalizeCriterionDispute(parsed.criterionDispute)
+              const disputeCheck = validateCriterionDispute(dispute, contract, anchor, criteriaTrail)
+              if (!disputeCheck.valid) {
+                if (disputeRetried === false) {
+                  disputeRetried = true
+                  retryNote = `\n\n【判据异议】上一次回复的 criterionDispute 没通过核对：${disputeCheck.problems.map(item => `${item.code}（${item.message}）`).join('；')}。criterionDispute.id 必须是合同里的要求 id，quote 必须逐字出现在锚点里，why 不能为空，而且这条要求必须至少有一次被判过 unmet（不是 unknown）。不满足就不要报异议，按合同正常给判决。`
+                  trace({ step: 'dispute-retry', turn, round, problems: disputeCheck.problems })
+                  attempts.splice(index + 1, 0, attempt)
+                  continue
+                }
+                throw new Error(`invalid criterionDispute: ${disputeCheck.problems.map(item => item.code).join(', ')}`)
+              }
+              const parked = parkCriterionDispute(agent, goalId, expectedRevision, dispute, contract, anchor, brief, carried, acceptance, round, auditedTurn)
+              trace({ step: 'criterion-dispute-parked', turn, round, id: dispute.id, outcome: parked })
+              warn(parked)
+              return
             }
             if (parsed !== undefined && quoteAnchor(normalizeVerdict(parsed).anchorHits, anchor).length > 0) {
               const contractCheck = gateContractVerdict(normalizeVerdict(parsed), contract)
@@ -2071,7 +2228,7 @@ export function apply(ctx, config) {
                 const closedLabel = closedGate.gate?.review === true || closedGate.gate?.failureClass === 'UNREADABLE_VISUAL'
                   ? '目标已达成 · 待人工确认'
                   : '目标已达成 · 证据待补'
-                const parked = parkEvidenceGap(agent, goalId, expectedRevision, closedGate, anchor, brief, acceptance, round, auditedTurn, usedRoute, closedLabel, closedGate.gate ?? gate)
+                const parked = parkEvidenceGap(agent, goalId, expectedRevision, closedGate, anchor, brief, acceptance, round, auditedTurn, usedRoute, closedLabel, closedGate.gate ?? gate, contract)
                 trace({ step: 'closure-parked', turn, round, outcome: parked })
                 warn(parked)
                 return
@@ -2079,14 +2236,14 @@ export function apply(ctx, config) {
             } catch (closureError) {
               const reason = String(closureError?.message ?? closureError).slice(0, 200)
               trace({ step: 'closure-failed', turn, round, reason })
-              const parked = parkEvidenceGap(agent, goalId, expectedRevision, cited, anchor, brief, acceptance, round, auditedTurn, usedRoute, label, gate)
+              const parked = parkEvidenceGap(agent, goalId, expectedRevision, cited, anchor, brief, acceptance, round, auditedTurn, usedRoute, label, gate, contract)
               warn(`${parked}（收口失败：${reason}）`)
               return
             } finally {
               clearTimeout(closureTimer)
             }
           } else {
-            const parked = parkEvidenceGap(agent, goalId, expectedRevision, cited, anchor, brief, acceptance, round, auditedTurn, usedRoute, label, gate)
+            const parked = parkEvidenceGap(agent, goalId, expectedRevision, cited, anchor, brief, acceptance, round, auditedTurn, usedRoute, label, gate, contract)
             trace({
               step: 'gate-parked',
               turn,
@@ -2104,9 +2261,41 @@ export function apply(ctx, config) {
         // failed scan leaves the previous sidecar untouched: writing its empty
         // or half-built replacement here would erase the real history on the
         // next round, when that history is exactly what the audit needs.
-        const outcome = applyVerdict(agent, goalId, expectedRevision, finalVerdict, anchor, brief, carried, acceptance, round, auditedTurn, finalRoute)
+        //
+        // A requirement that was met last round and is not met now is the one
+        // failure mode nothing else in the audit can see: the file is still on
+        // disk, still hashes the same way, and the ledger never mentioned it.
+        // It is named in the reason so the person reading the row sees it, and
+        // it rides into the next round's criteria trail. This is a diagnostic,
+        // not a second pass gate: a critical regression is already stopped by
+        // the criticalUnmet check above; a non-critical one is named but does
+        // not by itself turn a contract-valid pass into a fail.
+        const regressed = detectRegression(priorCriteria, finalVerdict.criteria)
+        if (regressed.length > 0) {
+          finalVerdict = {
+            ...finalVerdict,
+            reason: `${finalVerdict.reason}${finalVerdict.reason === '' ? '' : ' '}（回归：${regressed.join('、')} 上轮已满足，本轮不再成立）`.trim(),
+          }
+          trace({ step: 'regression', turn, round, ids: regressed })
+        }
+        const outcome = applyVerdict(agent, goalId, expectedRevision, finalVerdict, anchor, brief, carried, acceptance, round, auditedTurn, finalRoute, contract, { trail: criteriaTrail })
         trace({ step: 'verdict', turn, round, passed: finalVerdict.passed, anchorHits: finalVerdict.anchorHits, outcome })
         warn(outcome)
+        // Remember what this round concluded, so the next audit can tell a
+        // regression from a requirement that was never met, and so a stalled
+        // goal is not judged only by whether its ledger text was reworded.
+        if (Array.isArray(finalVerdict.criteria) && finalVerdict.criteria.length > 0 && !/skipped/.test(outcome)) {
+          const next = pushRoundState(roundState, {
+            round: round === 0 ? 1 : round,
+            turn: auditedTurn,
+            focus: current.focus,
+            left: carriedAfter(finalVerdict, carried),
+            criteria: finalVerdict.criteria,
+          })
+          if (!writeSidecar('goal-iteration-rounds', goalId, next)) {
+            diag({ step: 'round-state-write-failed', goalId, round })
+          }
+        }
         // An iterating verdict resumes the goal. The round driver reserves the
         // next round from a `goal/changed` listener, asynchronously; prevent a
         // one-shot headless runner from calling `io.exit` in the gap between
