@@ -996,3 +996,74 @@ test('a newest round that parked via objective edit renders 目标已暂停 (and
   })
   assert.match(wordsOf(initialPaused), /^目标已暂停/)
 })
+
+test('history mounts skip replay while live transitions animate all outcomes and drawer closes smoothly', async () => {
+  const histBoot = boot()
+  const histView = rowComponent(histBoot.captured)
+  const settledNode = histBoot.render(histView, {
+    t: histBoot.t,
+    node: { data: { turn: 2 } },
+    useProjection: faces(
+      { goal: { id: 'goal-1', phase: 'complete', objective: 'done' }, roundsStarted: 2 },
+      { goalId: 'goal-1', roundsStarted: 2, rounds: [record(2, { landed: true, verdict: { kind: 'passed', reason: 'ok', route: '' } })] },
+    ),
+  })
+  assert.equal('data-settled' in settledNode.props, true)
+  assert.equal('data-from-live' in settledNode.props, false)
+  assert.equal(pick(settledNode, (el) => el.props?.className === 'dsh-gi-hl').length, 0)
+
+  // Live transition from iterating -> paused/blocked keeps wrapper data-from-live and dual cur/nxt spans
+  for (const [phase, expected] of [['paused', '目标已暂停'], ['blocked', '目标受阻']]) {
+    const liveBoot = boot()
+    const liveView = rowComponent(liveBoot.captured)
+    const active = liveBoot.render(liveView, {
+      t: liveBoot.t,
+      node: { data: { turn: 2 } },
+      useProjection: faces(
+        { goal: { id: 'goal-1', phase: 'active', objective: 'run' }, roundsStarted: 2 },
+        { goalId: 'goal-1', roundsStarted: 2, rounds: [record(2)] },
+      ),
+    })
+    assert.equal('data-settled' in active.props, false)
+    assert.equal(pick(active, (el) => el.props?.className === 'dsh-gi-hl').length, 1)
+    assert.equal(pick(active, (el) => typeof el.props?.className === 'string' && el.props.className.includes('dsh-gi-nxt')).length, 2)
+
+    const halted = liveBoot.render(liveView, {
+      t: liveBoot.t,
+      node: { data: { turn: 2 } },
+      useProjection: faces(
+        { goal: { id: 'goal-1', phase, objective: 'run' }, roundsStarted: 2 },
+        { goalId: 'goal-1', roundsStarted: 2, rounds: [record(2, { verdict: { kind: 'stopped', reason: 'wait', route: '' } })] },
+      ),
+    })
+    assert.equal('data-settled' in halted.props, false)
+    assert.equal('data-from-live' in halted.props, true)
+    assert.match(wordsOf(halted), new RegExp(`^${expected}`))
+    const nxtSpans = pick(halted, (el) => typeof el.props?.className === 'string' && el.props.className.includes('dsh-gi-nxt'))
+    assert.ok(nxtSpans.some((el) => el.children.includes(expected)))
+
+    // Accordion open -> closing -> unmounted cleanly
+    rowElement(halted).props.onClick()
+    const props = {
+      t: liveBoot.t,
+      node: { data: { turn: 2 } },
+      useProjection: faces(
+        { goal: { id: 'goal-1', phase, objective: 'run' }, roundsStarted: 2 },
+        { goalId: 'goal-1', roundsStarted: 2, rounds: [record(2, { verdict: { kind: 'stopped', reason: 'wait', route: '' } })] },
+      ),
+    }
+    const opened = liveBoot.render(liveView, props)
+    assert.equal(pick(opened, (el) => el.props?.className === 'dsh-gi-dwrap')[0]?.props['data-open'], 'true')
+    rowElement(opened).props.onClick()
+    const closing = liveBoot.render(liveView, props)
+    assert.equal(pick(closing, (el) => el.props?.className === 'dsh-gi-dwrap')[0]?.props['data-open'], 'false')
+    await new Promise((resolve) => setTimeout(resolve, 260))
+    const unmounted = liveBoot.render(liveView, props)
+    assert.equal(pick(unmounted, (el) => el.props?.className === 'dsh-gi-dwrap').length, 0)
+  }
+
+  // GPU-friendly stylesheet without blur(2px) or drop-shadow animations
+  assert.ok(!source.includes('blur(2px)'))
+  assert.ok(!source.includes('drop-shadow('))
+  assert.ok(source.includes('grid-template-rows'))
+})

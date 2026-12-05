@@ -159,48 +159,50 @@ window.__ModuleLoader__.load({
       `.${P}ln.${P}r{background:linear-gradient(270deg,transparent,var(--gi-rule))}`,
       `.${P}lab{position:relative;flex:0 0 auto;display:inline-grid;place-items:center;`,
       `white-space:nowrap;color:var(--gi-ink);`,
-      `transition:color .7s cubic-bezier(.22,.8,.24,1)}`,
+      `transition:color .7s cubic-bezier(.22,.8,.24,1),opacity .18s ease}`,
+      `.${P}row[role=button]:hover .${P}lab{opacity:.82}`,
       // Tracking lives on the text layer and cancels its own trailing gap, so the
       // box is exactly as wide as the words look — the rules on either side end
-      // up the same distance from them.
+      // up the same distance from them. Avoid filter blur/drop-shadow during
+      // transitions so long conversation scrolls stay on GPU compositor layers.
       `.${P}t{grid-area:1/1;display:block;letter-spacing:.34em;margin-right:-.34em;`,
-      `transition:opacity .4s cubic-bezier(.22,.8,.24,1),`,
-      `transform .4s cubic-bezier(.22,.8,.24,1),filter .4s cubic-bezier(.22,.8,.24,1)}`,
-      `.${P}t.${P}nxt{opacity:0;transform:translateY(4px);filter:blur(2px);`,
-      `transition:opacity .34s cubic-bezier(.22,1,.36,1) .1s,`,
-      `transform .4s cubic-bezier(.22,1,.36,1) .1s,filter .34s cubic-bezier(.22,1,.36,1) .1s}`,
+      `transition:opacity .3s cubic-bezier(.22,.8,.24,1),`,
+      `transform .34s cubic-bezier(.22,.8,.24,1)}`,
+      `.${P}t.${P}nxt{opacity:0;transform:translateY(5px);`,
+      `transition:opacity .28s cubic-bezier(.22,1,.36,1) .08s,`,
+      `transform .34s cubic-bezier(.22,1,.36,1) .08s}`,
       // One ink per state, worn by the row and by the duplicate that carries the
       // sweep. The duplicate must switch words with the row, or its last pass
       // would light the old label on top of the new one.
       `[data-done],[data-noop],[data-complete]{--gi-ink:var(--gi-done)}`,
       `[data-paused]{--gi-ink:var(--gi-warn)}`,
       `[data-blocked]{--gi-ink:var(--gi-block)}`,
-      // The rewrite (or the close) is already in the past when this row mounts:
-      // the sweep is the only thing still "running", so the words settle into
-      // 已迭代 / 已完成 as it passes instead of waiting for a later frame.
+      // Cross-fade the active label out and the outcome label in; applies to both
+      // landed outcomes and live transitions into paused / blocked / noop.
       `[data-done]>.${P}lab .${P}cur,[data-done] .${P}hl .${P}lab .${P}cur,`,
-      `[data-complete]>.${P}lab .${P}cur,[data-complete] .${P}hl .${P}lab .${P}cur{`,
-      `opacity:0;transform:translateY(-4px);filter:blur(2px)}`,
+      `[data-complete]>.${P}lab .${P}cur,[data-complete] .${P}hl .${P}lab .${P}cur,`,
+      `[data-from-live] .${P}lab .${P}cur{`,
+      `opacity:0;transform:translateY(-4px)}`,
       `[data-done]>.${P}lab .${P}nxt,[data-done] .${P}hl .${P}lab .${P}nxt,`,
-      `[data-complete]>.${P}lab .${P}nxt,[data-complete] .${P}hl .${P}lab .${P}nxt{`,
-      `opacity:1;transform:none;filter:none}`,
-      // Landing is a hand-over, not a cut. The sweep does not get chopped off
-      // mid-stroke: it runs one last full pass and leaves off the right edge,
-      // so the eye reads it as the row being delivered rather than dropped.
-      `[data-done] .${P}hl,[data-complete] .${P}hl{animation:${P}last 1.45s cubic-bezier(.45,0,.55,1) 1 both}`,
-      // Any other way out of the live state — parked, blocked — fades the sweep
-      // where it is instead of snapping it off.
-      `[data-halt] .${P}hl{animation:${P}fade .4s ease-out 1 both}`,
+      `[data-complete]>.${P}lab .${P}nxt,[data-complete] .${P}hl .${P}lab .${P}nxt,`,
+      `[data-from-live] .${P}lab .${P}nxt{`,
+      `opacity:1;transform:none}`,
+      // Landing is a hand-over, not a cut. The sweep runs one last full pass and
+      // leaves off the right edge, unless the row mounted already settled in
+      // conversation history.
+      `[data-done] .${P}hl,[data-complete] .${P}hl{animation:${P}last 1.35s cubic-bezier(.45,0,.55,1) 1 both}`,
+      `[data-halt] .${P}hl{animation:${P}fade .36s ease-out 1 both}`,
       `@keyframes ${P}fade{0%{opacity:1}100%{opacity:0}}`,
       `@keyframes ${P}last{0%{-webkit-mask-position:-30% 0;mask-position:-30% 0;opacity:0}`,
-      `10%{opacity:1}72%{opacity:1}`,
+      `12%{opacity:1}72%{opacity:1}`,
       `100%{-webkit-mask-position:130% 0;mask-position:130% 0;opacity:0}}`,
-      // The words settle under it: the old label lifts and blurs out, the new
-      // one rises into place, and the colour arrives with it.
-      `[data-done]>.${P}lab,[data-complete]>.${P}lab{animation:${P}bloom 1s cubic-bezier(.22,.8,.24,1) both}`,
-      `@keyframes ${P}bloom{0%,18%{filter:none}`,
-      `45%{filter:drop-shadow(0 0 7px color-mix(in srgb,var(--gi-done) 45%,transparent))}`,
-      `100%{filter:drop-shadow(0 0 0 transparent)}}`,
+      // Gentle text-shadow bloom on completion/iteration without filter repaint.
+      `[data-done]>.${P}lab,[data-complete]>.${P}lab{animation:${P}bloom .85s cubic-bezier(.22,.8,.24,1) both}`,
+      `@keyframes ${P}bloom{0%,16%{text-shadow:none}`,
+      `45%{text-shadow:0 0 10px var(--gi-done)}`,
+      `100%{text-shadow:none}}`,
+      `[data-from-live] [data-blocked]>.${P}lab{animation:${P}bpulse .55s ease-out 1 both}`,
+      `@keyframes ${P}bpulse{0%{text-shadow:0 0 12px var(--gi-block);opacity:1}100%{text-shadow:none;opacity:.92}}`,
       `[data-halt]>.${P}lab{opacity:.55}`,
       // A parked goal is waiting, not finished: it wears the warning colour so
       // it can never be mistaken for the green of a landed verdict. Declared
@@ -209,12 +211,18 @@ window.__ModuleLoader__.load({
       // A blocked goal is the executor saying "I cannot go on": the person has
       // to read why. It is not a pause the person chose, and not a verdict.
       `[data-blocked]>.${P}lab{opacity:.92}`,
-      // A single-round goal never iterates: say so plainly, no sweep.
+      // A single-round goal never iterates: unless transitioning from live, no sweep.
       `[data-noop] .${P}hl{animation:none;opacity:0}`,
+      `[data-from-live] [data-noop] .${P}hl{animation:${P}fade .36s ease-out 1 both}`,
+      // History rows that mounted already settled skip sweep and bloom replay.
+      `[data-settled] .${P}hl{display:none;animation:none}`,
+      `[data-settled] .${P}lab,[data-settled] .${P}t,[data-settled] .${P}sub{animation:none;transition:none}`,
       // A goal that really iterated closes on its newest round instead of
       // leaving that round saying 已迭代; the last pass lights the words home.
       `.${P}sub{flex:0 0 auto;color:var(--gi-label);font-size:10.5px;`,
       `letter-spacing:.06em;margin-left:-6px}`,
+      `[data-from-live] [data-complete] .${P}sub:not(.${P}ghost){animation:${P}subin .32s cubic-bezier(.22,1,.36,1) .12s both}`,
+      `@keyframes ${P}subin{0%{opacity:0;transform:translateY(3px)}100%{opacity:.72;transform:none}}`,
       // The duplicate row has no words of its own beside the label, but it must
       // reserve the same width or its label drifts out of register with the one
       // underneath. A hidden copy keeps the flex geometry identical.
@@ -227,38 +235,53 @@ window.__ModuleLoader__.load({
       // and never wider than it needs to be.
       `.${P}why{max-width:38ch;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;`,
       `color:var(--gi-warn);opacity:.8}`,
+      // Smooth grid-row accordion drawer for verdict details (stays unmounted
+      // while closed, animates open/close via paired keyframes so Blink never drops
+      // the closing pass on animation cancellation or snaps 6px at unmount).
+      `.${P}dwrap{display:grid;grid-template-rows:0fr;opacity:0;margin:0 2px 0}`,
+      `.${P}dwrap[data-open=true]{animation:${P}din .24s cubic-bezier(.22,1,.36,1) both}`,
+      `.${P}dwrap[data-open=false]{animation:${P}dout .2s cubic-bezier(.4,0,1,1) both}`,
+      `@keyframes ${P}din{0%{grid-template-rows:0fr;opacity:0;margin-top:0}100%{grid-template-rows:1fr;opacity:1;margin-top:-6px}}`,
+      `@keyframes ${P}dout{0%{grid-template-rows:1fr;opacity:1;margin-top:-6px}100%{grid-template-rows:0fr;opacity:0;margin-top:0}}`,
+      `.${P}din{overflow:hidden;min-height:0}`,
       // What the audit actually said, opened by the row itself: a key column and
       // a value column, no panel border and no background of its own — it reads
       // as the row continuing to speak, not as a card dropped under it.
       `.${P}verdict{display:grid;grid-template-columns:auto 1fr;gap:3px 14px;`,
-      `margin:-6px 2px 0;font-size:11px;line-height:1.6;letter-spacing:.02em;`,
-      `color:var(--gi-label)}`,
+      `font-size:11px;line-height:1.6;letter-spacing:.02em;color:var(--gi-label)}`,
+      `.${P}dwrap[data-open=true] .${P}verdict{animation:${P}vin .24s cubic-bezier(.22,1,.36,1) both}`,
+      `.${P}dwrap[data-open=false] .${P}verdict{animation:${P}vout .2s cubic-bezier(.4,0,1,1) both}`,
+      `@keyframes ${P}vin{0%{transform:translateY(-4px)}100%{transform:none}}`,
+      `@keyframes ${P}vout{0%{transform:none}100%{transform:translateY(-4px)}}`,
       `.${P}vkey{color:var(--dsw-alias-label-caption,rgba(127,127,127,.62));white-space:nowrap}`,
       `.${P}vval{white-space:pre-wrap;word-break:break-word;min-width:0}`,
       `.${P}vval.${P}vok{color:var(--gi-done);opacity:.9}`,
       `.${P}vval.${P}vbad{color:var(--gi-warn);opacity:.9}`,
-      // duplicate layer: same geometry, clipped by a travelling window
+      // duplicate layer: same geometry, clipped by a softer travelling window
+      // that sweeps rapidly across thin rules and dwells gently over the glyphs.
       `.${P}hl{position:absolute;inset:0;display:flex;align-items:center;gap:16px;`,
       `pointer-events:none;opacity:0;`,
-      `-webkit-mask-image:linear-gradient(90deg,transparent 0%,#000 40%,#000 60%,transparent 100%);`,
-      `mask-image:linear-gradient(90deg,transparent 0%,#000 40%,#000 60%,transparent 100%);`,
+      `-webkit-mask-image:linear-gradient(90deg,transparent 0%,#000 32%,#000 68%,transparent 100%);`,
+      `mask-image:linear-gradient(90deg,transparent 0%,#000 32%,#000 68%,transparent 100%);`,
       `-webkit-mask-repeat:no-repeat;mask-repeat:no-repeat;`,
-      `-webkit-mask-size:22% 100%;mask-size:22% 100%;`,
+      `-webkit-mask-size:32% 100%;mask-size:32% 100%;`,
       `-webkit-mask-position:-30% 0;mask-position:-30% 0;`,
-      `animation:${P}scan 1.5s cubic-bezier(.45,0,.55,1) infinite}`,
+      `animation:${P}scan 1.7s linear infinite}`,
       `@keyframes ${P}scan{0%{-webkit-mask-position:-30% 0;mask-position:-30% 0;opacity:0}`,
-      `10%{opacity:1}82%{opacity:1}`,
+      `12%{-webkit-mask-position:22% 0;mask-position:22% 0;opacity:.85}`,
+      `38%{-webkit-mask-position:44% 0;mask-position:44% 0;opacity:1}`,
+      `66%{-webkit-mask-position:58% 0;mask-position:58% 0;opacity:1}`,
+      `88%{-webkit-mask-position:82% 0;mask-position:82% 0;opacity:.7}`,
       `100%{-webkit-mask-position:130% 0;mask-position:130% 0;opacity:0}}`,
-      `.${P}hl .${P}ln.${P}l{background:linear-gradient(90deg,transparent,var(--gi-lit));`,
-      `filter:drop-shadow(0 0 4px var(--gi-lit))}`,
-      `.${P}hl .${P}ln.${P}r{background:linear-gradient(270deg,transparent,var(--gi-lit));`,
-      `filter:drop-shadow(0 0 4px var(--gi-lit))}`,
+      `.${P}hl .${P}ln.${P}l{background:linear-gradient(90deg,transparent 20%,var(--gi-lit))}`,
+      `.${P}hl .${P}ln.${P}r{background:linear-gradient(270deg,transparent 20%,var(--gi-lit))}`,
       `.${P}hl .${P}lab{color:var(--gi-ink);`,
-      `text-shadow:0 0 9px var(--gi-lit),0 0 2px var(--gi-lit);`,
-      `filter:brightness(1.18);transition:none}`,
+      `text-shadow:0 0 9px var(--gi-lit),0 0 2px var(--gi-lit);transition:none}`,
       `.${P}hl .${P}t{transition:none}`,
-      `@media(prefers-reduced-motion:reduce){.${P}row .${P}hl{animation:none;opacity:0}`,
-      `.${P}row>.${P}lab{animation:none}}`,
+      `@media(prefers-reduced-motion:reduce){.${P}box *,`,
+      `.${P}box *::before,.${P}box *::after,.${P}cfg *,`,
+      `.${P}cfg *::before,.${P}cfg *::after{animation:none!important;transition:none!important}`,
+      `.${P}row .${P}hl{display:none}}`,
     ].join('')
 
     /**
@@ -294,7 +317,9 @@ window.__ModuleLoader__.load({
       `border-bottom:1.5px solid var(--gi-fg3);transform:rotate(45deg);pointer-events:none}`,
       `.${P}sel option{background:var(--dsw-alias-bg-layer-2,#1b1b1f);color:var(--dsw-alias-label-primary,#f2f2f4)}`,
       `.${P}note{font-size:12px;line-height:1.6;color:var(--gi-fg3)}`,
-      `.${P}grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}`,
+      `.${P}grid{display:grid;grid-template-columns:1fr 1fr;gap:12px;`,
+      `animation:${P}gin .22s cubic-bezier(.22,1,.36,1) both}`,
+      `@keyframes ${P}gin{0%{opacity:0;transform:translateY(-4px)}100%{opacity:1;transform:none}}`,
       `.${P}acts{display:flex;align-items:center;gap:12px;margin-top:-6px}`,
       `.${P}btn{height:32px;padding:0 16px;border-radius:8px;border:1px solid var(--gi-line);`,
       `background:transparent;color:var(--gi-fg2);font:inherit;font-size:12.5px;`,
@@ -303,7 +328,8 @@ window.__ModuleLoader__.load({
       `.${P}btn.${P}pri{background:var(--gi-accent);border-color:transparent;color:var(--dsw-alias-label-on-color,#08131a);font-weight:600}`,
       `.${P}btn.${P}pri:hover:not(:disabled){filter:brightness(1.08);color:var(--dsw-alias-label-on-color,#08131a)}`,
       `.${P}btn:disabled{opacity:.4;cursor:default}`,
-      `.${P}stat{font-size:12px;color:var(--gi-fg3)}`,
+      `.${P}stat{font-size:12px;color:var(--gi-fg3);animation:${P}statin .16s ease-out both}`,
+      `@keyframes ${P}statin{0%{opacity:0;transform:translateY(2px)}100%{opacity:1;transform:none}}`,
       `.${P}stat.${P}ok{color:var(--gi-done)}`,
       `.${P}stat.${P}err{color:var(--gi-block)}`,
       `@media(max-width:520px){.${P}grid{grid-template-columns:1fr}}`,
@@ -385,16 +411,21 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * The words of a row. A row that is still being audited says 自迭代 and
-     * sweeps; when the verdict lands the words hand over to 已迭代 — or, when
-     * that same verdict closes an already-iterated goal, to 已完成 — under the
-     * sweep's last pass. Every other state has one word set and nothing to
-     * cross-fade, so it is drawn once — no hidden layer that a failed style
-     * rule could let slip through.
+     * The words of a row. While a round is iterating, both `.cur` and an empty
+     * `.nxt` slot sit in the DOM so when any outcome arrives — done, complete,
+     * paused, blocked or noop — Chromium transitions both existing spans in place.
+     * Rows that mounted already settled in conversation history only draw their
+     * resting label once.
      */
-    const label = (t, kind) => {
+    const label = (t, kind, fromLive = false) => {
       const look = LOOK[kind]
-      if (kind !== 'done' && kind !== 'complete') {
+      if (kind === 'iterating') {
+        return h('span', { className: `${P}lab` },
+          h('span', { className: `${P}t ${P}cur` }, t('label.iterating')),
+          h('span', { className: `${P}t ${P}nxt`, 'aria-hidden': 'true' }),
+        )
+      }
+      if (kind !== 'done' && kind !== 'complete' && !fromLive) {
         return h('span', { className: `${P}lab` }, h('span', { className: `${P}t` }, t(look.label)))
       }
       return h('span', { className: `${P}lab` },
@@ -491,7 +522,31 @@ window.__ModuleLoader__.load({
       const goalFace = useProjection === null ? null : useProjection('goal')
       const roundsFace = useProjection === null ? null : useProjection('goal-iteration')
       const [open, setOpen] = useState(false)
-      const toggle = useCallback(() => setOpen((value) => !value), [])
+      const [closing, setClosing] = useState(false)
+      const [motion] = useState({ settled: null, liveSeen: false, closeTimer: null })
+      const toggle = useCallback(() => {
+        if (motion.closeTimer !== null) {
+          clearTimeout(motion.closeTimer)
+          motion.closeTimer = null
+        }
+        if (open) {
+          setOpen(false)
+          setClosing(true)
+          motion.closeTimer = setTimeout(() => {
+            motion.closeTimer = null
+            setClosing(false)
+          }, 220)
+        } else {
+          setClosing(false)
+          setOpen(true)
+        }
+      }, [open, motion])
+      useEffect(() => () => {
+        if (motion.closeTimer !== null) {
+          clearTimeout(motion.closeTimer)
+          motion.closeTimer = null
+        }
+      }, [motion])
 
       // `conversation.chat.node` is session-scoped, so the live goal projection
       // tells this row whether it speaks for the goal on screen — not merely for
@@ -531,6 +586,15 @@ window.__ModuleLoader__.load({
       const verdict = round.verdict ?? null
       const kind = resolveRow(phase, round.landed === true, newest, roundsStarted, iterated, verdict?.kind ?? '')
       if (kind === 'none') return null
+
+      if (kind === 'iterating') {
+        motion.liveSeen = true
+        motion.settled = false
+      } else if (motion.settled === null) {
+        motion.settled = true
+      }
+      const settled = motion.settled === true
+      const fromLive = motion.liveSeen && kind !== 'iterating'
 
       const look = LOOK[kind]
       const view = verdict === null ? null : (VERDICT_LOOK[verdict.kind] ?? VERDICT_LOOK.failed)
@@ -581,25 +645,36 @@ window.__ModuleLoader__.load({
         ...(verdict.route === '' ? [] : [[t('label.route'), verdict.route, '']]),
       ]
 
-      return h('div', { className: `${P}box` },
+      const boxAttrs = { className: `${P}box` }
+      if (settled) boxAttrs['data-settled'] = ''
+      if (fromLive) boxAttrs['data-from-live'] = ''
+      const drawerVisible = (open || closing) && panel.length > 0
+
+      return h('div', boxAttrs,
         h('div', attrs,
           rule('l'),
-          label(t, kind),
+          label(t, kind, fromLive),
           sub ? h('span', { className: `${P}sub${why === sub ? ` ${P}why` : ''}`, title: sub }, sub) : null,
           rule('r'),
-          h('span', { className: `${P}hl`, 'aria-hidden': 'true' },
-            rule('l'),
-            label(t, kind),
-            sub ? h('span', { className: `${P}sub ${P}ghost` }, sub) : null,
-            rule('r'),
-          ),
+          settled
+            ? null
+            : h('span', { className: `${P}hl`, 'aria-hidden': 'true' },
+              rule('l'),
+              label(t, kind, fromLive),
+              sub ? h('span', { className: `${P}sub ${P}ghost` }, sub) : null,
+              rule('r'),
+            ),
         ),
-        open && panel.length > 0
-          ? h('div', { className: `${P}verdict`, role: 'group', 'aria-label': t('label.verdict') },
-            ...panel.flatMap(([key, value, tone]) => [
-              h('span', { className: `${P}vkey` }, key),
-              h('span', { className: `${P}vval${tone === '' ? '' : ` ${P}v${tone}`}` }, value),
-            ]),
+        drawerVisible
+          ? h('div', { className: `${P}dwrap`, 'data-open': open ? 'true' : 'false' },
+            h('div', { className: `${P}din` },
+              h('div', { className: `${P}verdict`, role: 'group', 'aria-label': t('label.verdict') },
+                ...panel.flatMap(([key, value, tone]) => [
+                  h('span', { className: `${P}vkey` }, key),
+                  h('span', { className: `${P}vval${tone === '' ? '' : ` ${P}v${tone}`}` }, value),
+                ]),
+              ),
+            ),
           )
           : null,
       )
