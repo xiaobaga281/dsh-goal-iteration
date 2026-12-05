@@ -891,14 +891,17 @@ test('every colour is a Host theme alias; the only literals left are artwork', (
   assert.deepEqual([...new Set(bare.filter((colour) => !artwork.has(colour)))], [])
 })
 
-test('the sweep lights the row ink instead of painting an opaque white copy', () => {
-  // The old layer was white text with a wide white glow, sitting exactly over
-  // the label: when the mask crossed it the words looked covered, not lit.
-  assert.match(source, /\.\$\{P\}hl \.\$\{P\}lab\{color:var\(--gi-ink\)/)
+test('the sweep brightens the glyphs themselves via background-clip:text without a hazy overlay', () => {
+  // The overlay `.hl` hides its own `.lab` spacer and only sweeps the side
+  // hairlines; the glyphs themselves brighten via single-layer
+  // `background-clip: text` so there is neither an opaque duplicate nor a
+  // fuzzy text-shadow fog crossing the letters.
+  assert.match(source, /\.\$\{P\}hl \.\$\{P\}lab\{visibility:hidden/)
   assert.ok(!/\.\$\{P\}hl \.\$\{P\}lab\{[^}]*label-on-color/.test(source))
-  assert.ok(source.includes('text-shadow:0 0 9px var(--gi-lit)'))
-  // The duplicate row must reserve the subtitle's width, or its label drifts
-  // sideways and paints over the real words.
+  assert.ok(!source.includes('text-shadow:'))
+  assert.ok(source.includes('background-clip:text'))
+  // The hairline overlay must still reserve the subtitle's width, or its side
+  // rules drift out of register with the row underneath.
   assert.ok(source.includes('.${P}ghost{visibility:hidden}'))
   assert.ok(source.includes('className: `${P}sub ${P}ghost`'))
 })
@@ -1062,8 +1065,172 @@ test('history mounts skip replay while live transitions animate all outcomes and
     assert.equal(pick(unmounted, (el) => el.props?.className === 'dsh-gi-dwrap').length, 0)
   }
 
-  // GPU-friendly stylesheet without blur(2px) or drop-shadow animations
+  // GPU-friendly stylesheet without blur(2px), drop-shadow, or hazy text-shadow mask over glyphs
   assert.ok(!source.includes('blur(2px)'))
   assert.ok(!source.includes('drop-shadow('))
-  assert.ok(source.includes('grid-template-rows'))
+  assert.ok(!source.includes('text-shadow:'))
+  assert.ok(source.includes('background-clip:text'))
+  assert.ok(source.includes('visibility:hidden;transition:none'))
+  assert.ok(source.includes('overflow-anchor:none'))
+})
+
+test('verdict drawer uses interruptible WAAPI height animation without scroll-anchor jank, and forced-colors resets text clip', () => {
+  assert.ok(source.includes('contain:layout style'))
+  assert.doesNotMatch(source, /dwrap[^}]*margin-top/)
+  assert.match(source, /@keyframes \$\{P\}scan-land\{/)
+  assert.match(source, /animation:\$\{P\}scan-land 1\.35s linear 1 both/)
+  assert.match(source, /@media\(forced-colors:active\)/)
+
+  // Exercise WAAPI ref lifecycle: mount expand -> collapse -> onfinish unmount, plus mid-collapse reversal
+  const { captured, render, t } = boot()
+  const view = rowComponent(captured)
+  const props = {
+    t,
+    node: { data: { turn: 2 } },
+    useProjection: faces(
+      { goal: { id: 'goal-1', phase: 'paused', objective: 'run' }, roundsStarted: 2 },
+      { goalId: 'goal-1', roundsStarted: 2, rounds: [record(2, { landed: true, verdict: { kind: 'stopped', reason: 'wait', route: '' } })] },
+    ),
+  }
+  const anims = []
+  let liveHeight = 96
+  const fakeEl = {
+    scrollHeight: 96,
+    getBoundingClientRect: () => ({ height: liveHeight }),
+    animate(keyframes, options) {
+      const anim = { keyframes: json(keyframes), options: json(options), cancelled: false, onfinish: null, oncancel: null, cancel() { this.cancelled = true; this.oncancel?.() } }
+      anims.push(anim)
+      return anim
+    },
+  }
+  rowElement(render(view, props)).props.onClick()
+  const opened = render(view, props)
+  const wrap = pick(opened, (el) => el.props?.className === 'dsh-gi-dwrap')[0]
+  assert.equal(typeof wrap.props.ref, 'function')
+  // Mounting ref starts expand WAAPI from 0px -> 96px
+  wrap.props.ref(fakeEl)
+  assert.equal(anims.length, 1)
+  assert.equal(anims[0].keyframes[0].height, '0px')
+  assert.equal(anims[0].keyframes[1].height, '96px')
+
+  // Clicking collapse starts WAAPI from live height -> 0px
+  liveHeight = 64
+  rowElement(opened).props.onClick()
+  const closing = render(view, props)
+  assert.equal(anims[0].cancelled, true, 'in-flight expand animation is cancelled before closing')
+  assert.equal(anims.length, 2)
+  assert.equal(anims[1].keyframes[0].height, '64px')
+  assert.equal(anims[1].keyframes.at(-1).height, '0px')
+  assert.equal(pick(closing, (el) => el.props?.className === 'dsh-gi-dwrap')[0]?.props['data-open'], 'false')
+
+  // Clicking expand mid-collapse smoothly reverses from current height instead of snapping
+  liveHeight = 28
+  rowElement(closing).props.onClick()
+  const reopened = render(view, props)
+  assert.equal(anims[1].cancelled, true)
+  assert.equal(anims.length, 3)
+  assert.equal(anims[2].keyframes[0].height, '28px')
+  assert.equal(anims[2].keyframes[1].height, '96px')
+
+  // Closing cleanly unmounts on `anim.onfinish`
+  liveHeight = 96
+  rowElement(reopened).props.onClick()
+  render(view, props)
+  assert.equal(anims.length, 4)
+  anims[3].onfinish()
+  assert.equal(pick(render(view, props), (el) => el.props?.className === 'dsh-gi-dwrap').length, 0)
+})
+
+test('stopped or broken rounds never render as green done, settled rows emit one span, and Divider resets on identity change', () => {
+  const { captured, render, t } = boot()
+  const view = rowComponent(captured)
+
+  // Non-newest stopped round stays amber paused even after a later round opened
+  const oldStopped = render(view, {
+    t,
+    node: { data: { turn: 1 } },
+    useProjection: faces(
+      { goal: { id: 'goal-1', phase: 'active', objective: 'r2' }, roundsStarted: 2 },
+      { goalId: 'goal-1', roundsStarted: 2, rounds: [record(1, { landed: true, verdict: { kind: 'stopped', reason: '停机', route: '' } }), record(2)] },
+    ),
+  })
+  assert.equal(rowElement(oldStopped).props['data-paused'], '')
+  assert.match(wordsOf(oldStopped), /^目标已暂停/)
+
+  // Open the drawer on goal-1:turn 1, then switch the same mounted Divider to goal-2:turn 2
+  rowElement(oldStopped).props.onClick()
+  const opened = render(view, {
+    t,
+    node: { data: { turn: 1 } },
+    useProjection: faces(
+      { goal: { id: 'goal-1', phase: 'active', objective: 'r2' }, roundsStarted: 2 },
+      { goalId: 'goal-1', roundsStarted: 2, rounds: [record(1, { landed: true, verdict: { kind: 'stopped', reason: '停机', route: '' } }), record(2)] },
+    ),
+  })
+  assert.equal(rowElement(opened).props['aria-expanded'], 'true')
+
+  // Key repeat on Enter/Space is ignored while open
+  let prevented = 0
+  rowElement(opened).props.onKeyDown({ key: 'Enter', repeat: true, preventDefault: () => { prevented += 1 } })
+  assert.equal(prevented, 0)
+
+  const switched = render(view, {
+    t,
+    node: { data: { turn: 2 } },
+    useProjection: faces(
+      { goal: { id: 'goal-2', phase: 'complete', objective: 'ok' }, roundsStarted: 2 },
+      { goalId: 'goal-2', roundsStarted: 2, rounds: [record(2, { landed: true, verdict: { kind: 'passed', reason: '通过', route: '' } })] },
+    ),
+  })
+  assert.equal(rowElement(switched).props['aria-expanded'], 'false', 'switching goalId:turn closes stale drawer')
+  assert.equal(pick(switched, (el) => el.props?.className === 'dsh-gi-dwrap').length, 0)
+  // Settled history row renders a single text span with no phantom "目标自迭代"
+  assert.equal(textOf(switched).includes('目标自迭代'), false)
+  assert.equal(pick(switched, (el) => typeof el.props?.className === 'string' && el.props.className.includes('dsh-gi-cur')).length, 0)
+})
+
+test('SettingsCard allows clearing maxRounds during typing, preserves saved flash, and updates model placeholder after choosing route', async () => {
+  const groups = [{ id: 'workbuddy', name: 'WorkBuddy', models: [{ id: 'm1', name: 'Model 1' }] }]
+  const { captured, render, t } = boot(catalogRemote(groups))
+  const [, view] = captured.slots.find(([name]) => name === 'plugins.row.config')
+
+  const writes = []
+  const form = formFace({ provider: '', model: '', maxRounds: 8 }, writes)
+  const page = { view: 'page', form, t }
+  render(view.component, page)
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  let node = render(view.component, page)
+
+  // Switch to custom and choose a provider -> model placeholder changes from 先选路由 to 选择模型
+  pick(node, (el) => el.type === 'select')[0].props.onChange({ target: { value: 'custom' } })
+  node = render(view.component, page)
+  assert.equal(pick(node, (el) => el.type === 'select')[2].children[0].children[0], '先选路由')
+  pick(node, (el) => el.type === 'select')[1].props.onChange({ target: { value: 'workbuddy' } })
+  node = render(view.component, page)
+  assert.equal(pick(node, (el) => el.type === 'select')[2].children[0].children[0], '选择模型')
+  pick(node, (el) => el.type === 'select')[2].props.onChange({ target: { value: 'm1' } })
+
+  // Clear maxRounds input with Backspace -> stays empty, shows range error, disables Save (does not snap to "1")
+  node = render(view.component, page)
+  const roundInput = pick(node, (el) => el.type === 'input')[0]
+  roundInput.props.onChange({ target: { value: '' } })
+  node = render(view.component, page)
+  assert.equal(pick(node, (el) => el.type === 'input')[0].props.value, '')
+  assert.equal(pick(node, (el) => el.type === 'button' && el.props.className.includes('pri'))[0].props.disabled, true)
+  assert.match(textOf(node), /1 到 256/)
+
+  // Type valid "12" and save -> flash "已保存" persists after save and clears on next edit
+  pick(node, (el) => el.type === 'input')[0].props.onChange({ target: { value: '12' } })
+  node = render(view.component, page)
+  const saveBtn = pick(node, (el) => el.type === 'button' && el.props.className.includes('pri'))[0]
+  assert.equal(saveBtn.props.disabled, false)
+  await saveBtn.props.onClick()
+  node = render(view.component, page)
+  assert.match(textOf(node), /已保存/)
+
+  // Subsequent edit clears stale "已保存" flash
+  pick(node, (el) => el.type === 'input')[0].props.onChange({ target: { value: '14' } })
+  node = render(view.component, page)
+  assert.equal(textOf(node).includes('已保存'), false)
+  assert.match(textOf(node), /有未保存的修改/)
 })

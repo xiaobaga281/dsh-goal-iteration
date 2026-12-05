@@ -55,10 +55,12 @@ window.__ModuleLoader__.load({
       'cfg.modelHint': '例如 DeepSeek-V4.1-Flash',
       'cfg.pickProvider': '选择路由',
       'cfg.pickModel': '先选路由',
+      'cfg.pickModelReady': '选择模型',
       'cfg.stale': '已不在目录中',
       'cfg.catalogNote': '选项来自宿主当前的模型目录；读不到时可以手动填写 id。',
       'cfg.rhythm': '迭代节奏',
       'cfg.maxRounds': '最多续轮',
+      'cfg.maxRoundsRange': '请填写 1 到 256 之间的整数',
       'cfg.maxRoundsDesc': '原生 goal 的硬上限是 256 轮，那一层只防死循环；这里的数字是本插件自动续轮的次数，用满即停，把目标停在最后一轮焦点上等人工决定。',
       'cfg.save': '保存',
       'cfg.revert': '撤销',
@@ -101,10 +103,12 @@ window.__ModuleLoader__.load({
       'cfg.modelHint': 'for example DeepSeek-V4.1-Flash',
       'cfg.pickProvider': 'Choose a route',
       'cfg.pickModel': 'Choose a route first',
+      'cfg.pickModelReady': 'Choose a model',
       'cfg.stale': 'no longer in the catalog',
       'cfg.catalogNote': 'Options come from the Host model catalog; if it cannot be read, type the ids instead.',
       'cfg.rhythm': 'Iteration pace',
       'cfg.maxRounds': 'Round budget',
+      'cfg.maxRoundsRange': 'Enter a whole number from 1 to 256',
       'cfg.maxRoundsDesc': 'The native goal hard cap is 256 rounds and only stops a runaway loop; this number is how many rounds this plugin may auto-continue before it parks the goal on its last focus for a person to decide.',
       'cfg.save': 'Save',
       'cfg.revert': 'Revert',
@@ -128,10 +132,11 @@ window.__ModuleLoader__.load({
      * does. The only literal left is the `#000` mask stop, which is geometry,
      * not a theme colour.
      *
-     * The highlight pass uses the row's own ink for the words, not an opaque
-     * white copy: the duplicate sits exactly over the text and adds a cyan
-     * bloom, so the glyphs are lit rather than painted over. The mask keeps the
-     * highlight inside a narrow window and nothing leaves a visible band behind.
+     * Active shimmer uses single-layer `background-clip: text` directly on the
+     * glyphs so the character strokes themselves brighten to crisp foreground
+     * ink (zero duplicate text overlay, zero fuzzy `text-shadow` halo). The
+     * `.hl` overlay hides its own `.lab` spacer and carries only a soft
+     * bell-curve sheen along the left/right hairlines in phase with the glyphs.
      */
     const CSS = [
       // The row and its verdict panel share one wrapper, so the colours live on
@@ -142,18 +147,23 @@ window.__ModuleLoader__.load({
       `.${P}box,.${P}cfg{--gi-done:var(--dsw-alias-state-success-primary,#63D9A6);`,
       `--gi-warn:var(--dsw-alias-state-warn-primary,#E3A648);`,
       `--gi-block:var(--dsw-alias-state-error-primary,#F2765B)}`,
-      `.${P}box{display:block;margin:22px 0;`,
+      `.${P}box{display:block;margin:25px 0;overflow-anchor:none;`,
+      `--gi-fg:var(--dsw-alias-label-primary,rgba(255,255,255,.94));`,
       `--gi-label:var(--dsw-alias-label-tertiary,rgba(127,127,127,.9));`,
       `--gi-rule:var(--dsw-alias-border-l3,rgba(127,127,127,.28));`,
-      `--gi-lit:var(--dsw-alias-state-business-primary,#6FD7FF)}`,
+      `--gi-lit:var(--dsw-alias-state-business-primary,#6FD7FF);`,
+      `--gi-line-lit:color-mix(in srgb,var(--gi-fg) 52%,var(--gi-lit) 48%)}`,
       `.${P}row{position:relative;display:flex;align-items:center;gap:16px;`,
-      `height:38px;font-size:11.5px;line-height:1;user-select:none;`,
-      `--gi-ink:var(--gi-label)}`,
+      `height:32px;font-size:11.5px;line-height:1;user-select:none;`,
+      `--gi-ink:var(--gi-label);`,
+      `--gi-g-base:color-mix(in srgb,var(--gi-ink) 74%,transparent);`,
+      `--gi-g-mid:color-mix(in srgb,var(--gi-fg) 66%,var(--gi-ink) 34%);`,
+      `--gi-g-peak:var(--gi-fg)}`,
       // A row with a verdict behind it is a control: it opens on click, on
       // Enter and on Space, and says so. Only the ring is drawn — the row's own
       // geometry and colours are the same as a row with nothing to show.
       `.${P}row[role=button]{cursor:pointer;border-radius:6px;outline:none}`,
-      `.${P}row[role=button]:focus-visible{box-shadow:0 0 0 2px var(--gi-rule)}`,
+      `.${P}row[role=button]:focus-visible{box-shadow:0 0 0 2px color-mix(in srgb,var(--gi-lit) 55%,transparent)}`,
       `.${P}ln{flex:1 1 0;height:1px;min-width:16px}`,
       `.${P}ln.${P}l{background:linear-gradient(90deg,transparent,var(--gi-rule))}`,
       `.${P}ln.${P}r{background:linear-gradient(270deg,transparent,var(--gi-rule))}`,
@@ -171,57 +181,57 @@ window.__ModuleLoader__.load({
       `.${P}t.${P}nxt{opacity:0;transform:translateY(5px);`,
       `transition:opacity .28s cubic-bezier(.22,1,.36,1) .08s,`,
       `transform .34s cubic-bezier(.22,1,.36,1) .08s}`,
-      // One ink per state, worn by the row and by the duplicate that carries the
-      // sweep. The duplicate must switch words with the row, or its last pass
-      // would light the old label on top of the new one.
-      `[data-done],[data-noop],[data-complete]{--gi-ink:var(--gi-done)}`,
-      `[data-paused]{--gi-ink:var(--gi-warn)}`,
-      `[data-blocked]{--gi-ink:var(--gi-block)}`,
-      // Cross-fade the active label out and the outcome label in; applies to both
-      // landed outcomes and live transitions into paused / blocked / noop.
-      `[data-done]>.${P}lab .${P}cur,[data-done] .${P}hl .${P}lab .${P}cur,`,
-      `[data-complete]>.${P}lab .${P}cur,[data-complete] .${P}hl .${P}lab .${P}cur,`,
-      `[data-from-live] .${P}lab .${P}cur{`,
-      `opacity:0;transform:translateY(-4px)}`,
-      `[data-done]>.${P}lab .${P}nxt,[data-done] .${P}hl .${P}lab .${P}nxt,`,
-      `[data-complete]>.${P}lab .${P}nxt,[data-complete] .${P}hl .${P}lab .${P}nxt,`,
-      `[data-from-live] .${P}lab .${P}nxt{`,
-      `opacity:1;transform:none}`,
-      // Landing is a hand-over, not a cut. The sweep runs one last full pass and
-      // leaves off the right edge, unless the row mounted already settled in
-      // conversation history.
-      `[data-done] .${P}hl,[data-complete] .${P}hl{animation:${P}last 1.35s cubic-bezier(.45,0,.55,1) 1 both}`,
-      `[data-halt] .${P}hl{animation:${P}fade .36s ease-out 1 both}`,
-      `@keyframes ${P}fade{0%{opacity:1}100%{opacity:0}}`,
-      `@keyframes ${P}last{0%{-webkit-mask-position:-30% 0;mask-position:-30% 0;opacity:0}`,
-      `12%{opacity:1}72%{opacity:1}`,
-      `100%{-webkit-mask-position:130% 0;mask-position:130% 0;opacity:0}}`,
-      // Gentle text-shadow bloom on completion/iteration without filter repaint.
-      `[data-done]>.${P}lab,[data-complete]>.${P}lab{animation:${P}bloom .85s cubic-bezier(.22,.8,.24,1) both}`,
-      `@keyframes ${P}bloom{0%,16%{text-shadow:none}`,
-      `45%{text-shadow:0 0 10px var(--gi-done)}`,
-      `100%{text-shadow:none}}`,
-      `[data-from-live] [data-blocked]>.${P}lab{animation:${P}bpulse .55s ease-out 1 both}`,
-      `@keyframes ${P}bpulse{0%{text-shadow:0 0 12px var(--gi-block);opacity:1}100%{text-shadow:none;opacity:.92}}`,
-      `[data-halt]>.${P}lab{opacity:.55}`,
+      // One ink per state, scoped to our own row so global Host attributes never collide.
+      `.${P}row[data-done],.${P}row[data-noop],.${P}row[data-complete]{--gi-ink:var(--gi-done)}`,
+      `.${P}row[data-paused]{--gi-ink:var(--gi-warn)}`,
+      `.${P}row[data-blocked]{--gi-ink:var(--gi-block)}`,
+      // Cross-fade the active label out and the outcome label in on live transitions.
+      `.${P}box[data-from-live] .${P}lab .${P}cur{opacity:0;transform:translateY(-4px)}`,
+      `.${P}box[data-from-live] .${P}lab .${P}nxt{opacity:1;transform:none}`,
+      // Landing is a hand-over, not a cut. Distinct `@keyframes` (`scan-land`)
+      // guarantees the one-shot landing pass always starts from 0% after any
+      // length of live `scan` sweep (even > 1.35s).
+      `.${P}row[data-done] .${P}hl,.${P}row[data-complete] .${P}hl{animation:${P}scan-land 1.35s linear 1 both}`,
+      `.${P}row[data-done] .${P}hl .${P}ln.${P}l,.${P}row[data-complete] .${P}hl .${P}ln.${P}l{background:linear-gradient(90deg,transparent 15%,var(--gi-done))}`,
+      `.${P}row[data-done] .${P}hl .${P}ln.${P}r,.${P}row[data-complete] .${P}hl .${P}ln.${P}r{background:linear-gradient(270deg,transparent 15%,var(--gi-done))}`,
+      `.${P}row[data-halt] .${P}hl{-webkit-mask-position:50% 0;mask-position:50% 0;animation:${P}fade .36s ease-out 1 both}`,
+      `@keyframes ${P}fade{0%{opacity:.85}100%{opacity:0}}`,
+      // Live and landing glyph-intrinsic specular wave (Scheme A: crisp foreground peak, zero shadow fog).
+      `.${P}box:not([data-settled]) .${P}row[data-live]>.${P}lab .${P}cur{`,
+      `background-image:linear-gradient(105deg,var(--gi-g-base) 0%,var(--gi-g-base) 38%,var(--gi-g-mid) 45%,var(--gi-g-peak) 50%,var(--gi-g-mid) 55%,var(--gi-g-base) 62%,var(--gi-g-base) 100%);`,
+      `background-size:320% 100%;background-repeat:no-repeat;background-position:100% 0;`,
+      `-webkit-background-clip:text;background-clip:text;-webkit-text-fill-color:transparent;color:transparent;`,
+      `animation:${P}gsweep 1.85s linear infinite}`,
+      `.${P}box:not([data-settled]) .${P}row[data-done]>.${P}lab .${P}nxt,`,
+      `.${P}box:not([data-settled]) .${P}row[data-complete]>.${P}lab .${P}nxt{`,
+      `background-image:linear-gradient(105deg,var(--gi-done) 0%,var(--gi-done) 38%,color-mix(in srgb,var(--gi-fg) 72%,var(--gi-done) 28%) 50%,var(--gi-done) 62%,var(--gi-done) 100%);`,
+      `background-size:320% 100%;background-repeat:no-repeat;background-position:100% 0;`,
+      `-webkit-background-clip:text;background-clip:text;-webkit-text-fill-color:transparent;`,
+      `animation:${P}gsweep 1.35s linear 1 both}`,
+      `@keyframes ${P}gsweep{0%,20%{background-position:100% 0}34%{background-position:73% 0}`,
+      `50%{background-position:50% 0}66%{background-position:27% 0}80%,100%{background-position:0% 0}}`,
+      `.${P}box[data-from-live] .${P}row[data-blocked]>.${P}lab{animation:${P}bpulse .55s ease-out 1 backwards}`,
+      `@keyframes ${P}bpulse{0%{opacity:1;transform:scale(1.02)}100%{opacity:.92;transform:none}}`,
+      `.${P}row[data-halt]>.${P}lab{opacity:.55}`,
       // A parked goal is waiting, not finished: it wears the warning colour so
       // it can never be mistaken for the green of a landed verdict. Declared
       // after [data-halt] on purpose — a paused row carries both.
-      `[data-paused]>.${P}lab{opacity:.92}`,
+      `.${P}row[data-paused]>.${P}lab{opacity:.92}`,
       // A blocked goal is the executor saying "I cannot go on": the person has
       // to read why. It is not a pause the person chose, and not a verdict.
-      `[data-blocked]>.${P}lab{opacity:.92}`,
+      `.${P}row[data-blocked]>.${P}lab{opacity:.92}`,
       // A single-round goal never iterates: unless transitioning from live, no sweep.
-      `[data-noop] .${P}hl{animation:none;opacity:0}`,
-      `[data-from-live] [data-noop] .${P}hl{animation:${P}fade .36s ease-out 1 both}`,
+      `.${P}row[data-noop] .${P}hl{animation:none;opacity:0}`,
+      `.${P}box[data-from-live] .${P}row[data-noop] .${P}hl{-webkit-mask-position:50% 0;mask-position:50% 0;animation:${P}fade .36s ease-out 1 both}`,
       // History rows that mounted already settled skip sweep and bloom replay.
-      `[data-settled] .${P}hl{display:none;animation:none}`,
-      `[data-settled] .${P}lab,[data-settled] .${P}t,[data-settled] .${P}sub{animation:none;transition:none}`,
+      `.${P}box[data-settled] .${P}hl{display:none;animation:none}`,
+      `.${P}box[data-settled] .${P}lab,.${P}box[data-settled] .${P}t,.${P}box[data-settled] .${P}sub{animation:none;transition:none}`,
+      `.${P}box[data-settled] .${P}t{background-image:none;-webkit-text-fill-color:currentColor;color:var(--gi-ink)}`,
       // A goal that really iterated closes on its newest round instead of
       // leaving that round saying 已迭代; the last pass lights the words home.
       `.${P}sub{flex:0 0 auto;color:var(--gi-label);font-size:10.5px;`,
       `letter-spacing:.06em;margin-left:-6px}`,
-      `[data-from-live] [data-complete] .${P}sub:not(.${P}ghost){animation:${P}subin .32s cubic-bezier(.22,1,.36,1) .12s both}`,
+      `.${P}box[data-from-live] .${P}row[data-complete] .${P}sub:not(.${P}ghost){animation:${P}subin .32s cubic-bezier(.22,1,.36,1) .12s both}`,
       `@keyframes ${P}subin{0%{opacity:0;transform:translateY(3px)}100%{opacity:.72;transform:none}}`,
       // The duplicate row has no words of its own beside the label, but it must
       // reserve the same width or its label drifts out of register with the one
@@ -230,57 +240,66 @@ window.__ModuleLoader__.load({
       // The round count closes the goal with the words, not beside them: same
       // green, a shade quieter. A closing row has it; a parked row's `why`
       // is a different class and keeps the warning colour.
-      `[data-noop] .${P}sub,[data-complete] .${P}sub{color:var(--gi-done);opacity:.72}`,
+      `.${P}row[data-noop] .${P}sub,.${P}row[data-complete] .${P}sub{color:var(--gi-done);opacity:.72}`,
       // A parked goal says why it parked. Warning colour, dimmer than the words,
       // and never wider than it needs to be.
       `.${P}why{max-width:38ch;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;`,
       `color:var(--gi-warn);opacity:.8}`,
-      // Smooth grid-row accordion drawer for verdict details (stays unmounted
-      // while closed, animates open/close via paired keyframes so Blink never drops
-      // the closing pass on animation cancellation or snaps 6px at unmount).
-      `.${P}dwrap{display:grid;grid-template-rows:0fr;opacity:0;margin:0 2px 0}`,
-      `.${P}dwrap[data-open=true]{animation:${P}din .24s cubic-bezier(.22,1,.36,1) both}`,
-      `.${P}dwrap[data-open=false]{animation:${P}dout .2s cubic-bezier(.4,0,1,1) both}`,
-      `@keyframes ${P}din{0%{grid-template-rows:0fr;opacity:0;margin-top:0}100%{grid-template-rows:1fr;opacity:1;margin-top:-6px}}`,
-      `@keyframes ${P}dout{0%{grid-template-rows:1fr;opacity:1;margin-top:-6px}100%{grid-template-rows:0fr;opacity:0;margin-top:0}}`,
-      `.${P}din{overflow:hidden;min-height:0}`,
+      // Smooth accordion drawer for verdict details, driven by Web Animations
+      // API (`height: 0px ↔ scrollHeight`) instead of nested `grid-template-rows`:
+      // - Avoids per-frame LayoutNG intrinsic re-measurement of the inner grid.
+      // - Avoids GPU layer promotion/demotion desync from child `transform`.
+      // - Disables scroll anchoring (`overflow-anchor: none`) so Chromium never
+      //   jerks `scrollTop` mid-expand or mid-collapse.
+      // - Zero margin animation (row height is 32px, drawer sits at `margin: 0 2px`).
+      // - Interruptible mid-flight and unmounts on exact `anim.onfinish`.
+      `.${P}dwrap{overflow:hidden;margin:0 2px;overflow-anchor:none}`,
+      `.${P}dwrap[data-open=false]{pointer-events:none}`,
       // What the audit actually said, opened by the row itself: a key column and
       // a value column, no panel border and no background of its own — it reads
       // as the row continuing to speak, not as a card dropped under it.
-      `.${P}verdict{display:grid;grid-template-columns:auto 1fr;gap:3px 14px;`,
-      `font-size:11px;line-height:1.6;letter-spacing:.02em;color:var(--gi-label)}`,
-      `.${P}dwrap[data-open=true] .${P}verdict{animation:${P}vin .24s cubic-bezier(.22,1,.36,1) both}`,
-      `.${P}dwrap[data-open=false] .${P}verdict{animation:${P}vout .2s cubic-bezier(.4,0,1,1) both}`,
-      `@keyframes ${P}vin{0%{transform:translateY(-4px)}100%{transform:none}}`,
-      `@keyframes ${P}vout{0%{transform:none}100%{transform:translateY(-4px)}}`,
+      `.${P}verdict{display:grid;grid-template-columns:auto 1fr;gap:3px 14px;padding-top:2px;`,
+      `contain:layout style;font-size:11px;line-height:1.6;letter-spacing:.02em;color:var(--gi-label)}`,
       `.${P}vkey{color:var(--dsw-alias-label-caption,rgba(127,127,127,.62));white-space:nowrap}`,
       `.${P}vval{white-space:pre-wrap;word-break:break-word;min-width:0}`,
       `.${P}vval.${P}vok{color:var(--gi-done);opacity:.9}`,
       `.${P}vval.${P}vbad{color:var(--gi-warn);opacity:.9}`,
-      // duplicate layer: same geometry, clipped by a softer travelling window
-      // that sweeps rapidly across thin rules and dwells gently over the glyphs.
+      // Hairline-only sheen overlay: same geometry as the row, but `.lab` is
+      // hidden so it never draws a duplicate layer over the glyphs; a soft
+      // bell-curve window relays light along the left rule into the glyphs and
+      // back out along the right rule.
       `.${P}hl{position:absolute;inset:0;display:flex;align-items:center;gap:16px;`,
       `pointer-events:none;opacity:0;`,
-      `-webkit-mask-image:linear-gradient(90deg,transparent 0%,#000 32%,#000 68%,transparent 100%);`,
-      `mask-image:linear-gradient(90deg,transparent 0%,#000 32%,#000 68%,transparent 100%);`,
+      `-webkit-mask-image:linear-gradient(90deg,transparent 0%,rgba(0,0,0,.24) 26%,#000 50%,rgba(0,0,0,.24) 74%,transparent 100%);`,
+      `mask-image:linear-gradient(90deg,transparent 0%,rgba(0,0,0,.24) 26%,#000 50%,rgba(0,0,0,.24) 74%,transparent 100%);`,
       `-webkit-mask-repeat:no-repeat;mask-repeat:no-repeat;`,
-      `-webkit-mask-size:32% 100%;mask-size:32% 100%;`,
-      `-webkit-mask-position:-30% 0;mask-position:-30% 0;`,
-      `animation:${P}scan 1.7s linear infinite}`,
-      `@keyframes ${P}scan{0%{-webkit-mask-position:-30% 0;mask-position:-30% 0;opacity:0}`,
-      `12%{-webkit-mask-position:22% 0;mask-position:22% 0;opacity:.85}`,
-      `38%{-webkit-mask-position:44% 0;mask-position:44% 0;opacity:1}`,
-      `66%{-webkit-mask-position:58% 0;mask-position:58% 0;opacity:1}`,
-      `88%{-webkit-mask-position:82% 0;mask-position:82% 0;opacity:.7}`,
-      `100%{-webkit-mask-position:130% 0;mask-position:130% 0;opacity:0}}`,
-      `.${P}hl .${P}ln.${P}l{background:linear-gradient(90deg,transparent 20%,var(--gi-lit))}`,
-      `.${P}hl .${P}ln.${P}r{background:linear-gradient(270deg,transparent 20%,var(--gi-lit))}`,
-      `.${P}hl .${P}lab{color:var(--gi-ink);`,
-      `text-shadow:0 0 9px var(--gi-lit),0 0 2px var(--gi-lit);transition:none}`,
+      `-webkit-mask-size:26% 100%;mask-size:26% 100%;`,
+      `-webkit-mask-position:-36% 0;mask-position:-36% 0;`,
+      `animation:${P}scan 1.85s linear infinite}`,
+      `@keyframes ${P}scan{0%{-webkit-mask-position:-36% 0;mask-position:-36% 0;opacity:0}`,
+      `10%{opacity:.88}`,
+      `28%{-webkit-mask-position:34% 0;mask-position:34% 0;opacity:1}`,
+      `50%{-webkit-mask-position:50% 0;mask-position:50% 0;opacity:1}`,
+      `72%{-webkit-mask-position:66% 0;mask-position:66% 0;opacity:1}`,
+      `90%{opacity:.82}`,
+      `100%{-webkit-mask-position:136% 0;mask-position:136% 0;opacity:0}}`,
+      `@keyframes ${P}scan-land{0%{-webkit-mask-position:-36% 0;mask-position:-36% 0;opacity:0}`,
+      `10%{opacity:.88}`,
+      `28%{-webkit-mask-position:34% 0;mask-position:34% 0;opacity:1}`,
+      `50%{-webkit-mask-position:50% 0;mask-position:50% 0;opacity:1}`,
+      `72%{-webkit-mask-position:66% 0;mask-position:66% 0;opacity:1}`,
+      `90%{opacity:.82}`,
+      `100%{-webkit-mask-position:136% 0;mask-position:136% 0;opacity:0}}`,
+      `.${P}hl .${P}ln.${P}l{background:linear-gradient(90deg,transparent 15%,var(--gi-line-lit))}`,
+      `.${P}hl .${P}ln.${P}r{background:linear-gradient(270deg,transparent 15%,var(--gi-line-lit))}`,
+      `.${P}hl .${P}lab{visibility:hidden;transition:none}`,
       `.${P}hl .${P}t{transition:none}`,
       `@media(prefers-reduced-motion:reduce){.${P}box *,`,
       `.${P}box *::before,.${P}box *::after,.${P}cfg *,`,
       `.${P}cfg *::before,.${P}cfg *::after{animation:none!important;transition:none!important}`,
+      `.${P}t{background-image:none!important;-webkit-text-fill-color:currentColor!important;color:var(--gi-ink)!important}`,
+      `.${P}row .${P}hl{display:none}}`,
+      `@media(forced-colors:active){.${P}t{background-image:none!important;-webkit-text-fill-color:currentColor!important;color:CanvasText!important}`,
       `.${P}row .${P}hl{display:none}}`,
     ].join('')
 
@@ -311,6 +330,7 @@ window.__ModuleLoader__.load({
       `.${P}in:focus,.${P}sel:focus{border-color:var(--gi-accent);`,
       `box-shadow:0 0 0 3px color-mix(in srgb,var(--gi-accent) 18%,transparent)}`,
       `.${P}sel{cursor:pointer;background-image:none}`,
+      `.${P}sel:disabled{opacity:.5;cursor:not-allowed}`,
       `.${P}wrap{position:relative}`,
       `.${P}wrap::after{content:'';position:absolute;right:13px;top:50%;width:7px;`,
       `height:7px;margin-top:-5px;border-right:1.5px solid var(--gi-fg3);`,
@@ -425,11 +445,11 @@ window.__ModuleLoader__.load({
           h('span', { className: `${P}t ${P}nxt`, 'aria-hidden': 'true' }),
         )
       }
-      if (kind !== 'done' && kind !== 'complete' && !fromLive) {
+      if (!fromLive) {
         return h('span', { className: `${P}lab` }, h('span', { className: `${P}t` }, t(look.label)))
       }
       return h('span', { className: `${P}lab` },
-        h('span', { className: `${P}t ${P}cur` }, t('label.iterating')),
+        h('span', { className: `${P}t ${P}cur`, 'aria-hidden': 'true' }, t('label.iterating')),
         h('span', { className: `${P}t ${P}nxt` }, t(look.label)),
       )
     }
@@ -499,15 +519,30 @@ window.__ModuleLoader__.load({
      * draws nothing.
      */
     const resolveRow = (phase, landed, newest, roundsStarted, iterated = roundsStarted >= 2, verdictKind = '') => {
-      if (!newest) return landed ? 'done' : 'none'
+      if (!newest) {
+        if (verdictKind === 'stopped' || verdictKind === 'broken') return 'paused'
+        return landed ? 'done' : 'none'
+      }
       if (phase === 'complete') {
         return iterated ? 'complete' : 'noop'
       }
-      if (phase === 'paused' && (verdictKind === 'stopped' || verdictKind === 'broken')) return 'paused'
+      if (verdictKind === 'stopped' || verdictKind === 'broken') {
+        return phase === 'blocked' ? 'blocked' : 'paused'
+      }
       if (landed) return 'done'
       if (phase === 'paused') return 'paused'
       if (phase === 'blocked') return 'blocked'
       return 'iterating'
+    }
+
+    const prefersReducedMotion = () => {
+      try {
+        return typeof window !== 'undefined'
+          && typeof window.matchMedia === 'function'
+          && window.matchMedia('(prefers-reduced-motion: reduce)').matches === true
+      } catch {
+        return false
+      }
     }
 
     const Divider = memo(function GoalIterationDivider(props) {
@@ -523,7 +558,80 @@ window.__ModuleLoader__.load({
       const roundsFace = useProjection === null ? null : useProjection('goal-iteration')
       const [open, setOpen] = useState(false)
       const [closing, setClosing] = useState(false)
-      const [motion] = useState({ settled: null, liveSeen: false, closeTimer: null })
+      const [motion] = useState({
+        identity: null,
+        settled: null,
+        liveSeen: false,
+        closeTimer: null,
+        drawerEl: null,
+        drawerAnim: null,
+        drawerRaf: null,
+      })
+      const stopDrawerAnim = useCallback(() => {
+        if (motion.drawerRaf !== null && typeof cancelAnimationFrame === 'function') {
+          cancelAnimationFrame(motion.drawerRaf)
+          motion.drawerRaf = null
+        }
+        if (motion.drawerAnim !== null) {
+          try { motion.drawerAnim.cancel() } catch { /* already finished */ }
+          motion.drawerAnim = null
+        }
+      }, [motion])
+      const playOnNextFrame = useCallback((anim) => {
+        // Align WAAPI t=0 with the first freshly painted vsync so React commit
+        // and scrollHeight measurement never eat the opening frames of the curve.
+        if (typeof anim.pause === 'function' && typeof anim.play === 'function'
+          && typeof requestAnimationFrame === 'function') {
+          anim.pause()
+          anim.currentTime = 0
+          motion.drawerRaf = requestAnimationFrame(() => {
+            motion.drawerRaf = null
+            if (motion.drawerAnim === anim) anim.play()
+          })
+        }
+      }, [motion])
+      const finishClose = useCallback(() => {
+        if (motion.closeTimer !== null) {
+          clearTimeout(motion.closeTimer)
+          motion.closeTimer = null
+        }
+        if (motion.drawerRaf !== null && typeof cancelAnimationFrame === 'function') {
+          cancelAnimationFrame(motion.drawerRaf)
+          motion.drawerRaf = null
+        }
+        motion.drawerAnim = null
+        setClosing(false)
+      }, [motion])
+      const animateDrawerOpen = useCallback((el, fromHeight = 0, fromOpacity = 0) => {
+        if (el === null || prefersReducedMotion() || typeof el.animate !== 'function') return
+        const target = el.scrollHeight
+        if (!(target > 0)) return
+        stopDrawerAnim()
+        const anim = el.animate(
+          [
+            { height: `${fromHeight}px`, opacity: fromOpacity },
+            { height: `${target}px`, opacity: 1 },
+          ],
+          { duration: 260, easing: 'cubic-bezier(0.4, 0, 0.2, 1)', fill: 'backwards' },
+        )
+        motion.drawerAnim = anim
+        const clear = () => { if (motion.drawerAnim === anim) motion.drawerAnim = null }
+        anim.onfinish = clear
+        anim.oncancel = clear
+        playOnNextFrame(anim)
+      }, [motion, stopDrawerAnim, playOnNextFrame])
+      const drawerRef = useCallback((el) => {
+        if (el === null) {
+          stopDrawerAnim()
+          motion.drawerEl = null
+          return
+        }
+        const mounted = motion.drawerEl !== el
+        motion.drawerEl = el
+        if (mounted && motion.drawerAnim === null) {
+          animateDrawerOpen(el, 0, 0)
+        }
+      }, [motion, stopDrawerAnim, animateDrawerOpen])
       const toggle = useCallback(() => {
         if (motion.closeTimer !== null) {
           clearTimeout(motion.closeTimer)
@@ -531,22 +639,74 @@ window.__ModuleLoader__.load({
         }
         if (open) {
           setOpen(false)
-          setClosing(true)
-          motion.closeTimer = setTimeout(() => {
-            motion.closeTimer = null
+          if (prefersReducedMotion()) {
+            stopDrawerAnim()
             setClosing(false)
-          }, 220)
+            return
+          }
+          const el = motion.drawerEl
+          if (el !== null && typeof el.animate === 'function') {
+            const curHeight = typeof el.getBoundingClientRect === 'function'
+              ? el.getBoundingClientRect().height
+              : el.scrollHeight
+            let curOpacity = 1
+            try {
+              if (typeof getComputedStyle === 'function') {
+                const parsed = Number.parseFloat(getComputedStyle(el).opacity)
+                if (Number.isFinite(parsed)) curOpacity = parsed
+              }
+            } catch { /* default opacity 1 */ }
+            stopDrawerAnim()
+            if (!(curHeight > 0.5)) {
+              setClosing(false)
+              return
+            }
+            setClosing(true)
+            const anim = el.animate(
+              [
+                { height: `${curHeight}px`, opacity: curOpacity },
+                { height: '0px', opacity: 0 },
+              ],
+              { duration: 220, easing: 'cubic-bezier(0.4, 0, 0.2, 1)', fill: 'both' },
+            )
+            motion.drawerAnim = anim
+            anim.onfinish = () => {
+              if (motion.drawerAnim === anim) finishClose()
+            }
+            playOnNextFrame(anim)
+            // Safety fallback in case a backgrounded tab suppresses `onfinish`.
+            motion.closeTimer = setTimeout(finishClose, 340)
+            return
+          }
+          setClosing(true)
+          motion.closeTimer = setTimeout(finishClose, 220)
         } else {
+          const el = motion.drawerEl
+          if (el !== null && motion.drawerAnim !== null && typeof el.animate === 'function') {
+            const curHeight = typeof el.getBoundingClientRect === 'function'
+              ? el.getBoundingClientRect().height
+              : 0
+            let curOpacity = 0
+            try {
+              if (typeof getComputedStyle === 'function') {
+                const parsed = Number.parseFloat(getComputedStyle(el).opacity)
+                if (Number.isFinite(parsed)) curOpacity = parsed
+              }
+            } catch { /* default opacity 0 */ }
+            stopDrawerAnim()
+            animateDrawerOpen(el, curHeight, curOpacity)
+          }
           setClosing(false)
           setOpen(true)
         }
-      }, [open, motion])
+      }, [open, motion, finishClose, stopDrawerAnim, animateDrawerOpen, playOnNextFrame])
       useEffect(() => () => {
+        stopDrawerAnim()
         if (motion.closeTimer !== null) {
           clearTimeout(motion.closeTimer)
           motion.closeTimer = null
         }
-      }, [motion])
+      }, [motion, stopDrawerAnim])
 
       // `conversation.chat.node` is session-scoped, so the live goal projection
       // tells this row whether it speaks for the goal on screen — not merely for
@@ -558,6 +718,33 @@ window.__ModuleLoader__.load({
       if (!['active', 'paused', 'blocked', 'complete'].includes(goal.phase)) return null
       const goalId = String(goal.id ?? '')
       if (goalId === '' || String(roundsFace?.goalId ?? '') !== goalId) return null
+
+      // Reset per-row motion & drawer state if a reused component instance
+      // switches to a different goal or turn (e.g. session navigation).
+      const identity = `${goalId}:${turn}`
+      let effectiveOpen = open
+      let effectiveClosing = closing
+      if (motion.identity !== identity) {
+        const switched = motion.identity !== null
+        motion.identity = identity
+        if (switched) {
+          motion.settled = null
+          motion.liveSeen = false
+          stopDrawerAnim()
+          if (motion.closeTimer !== null) {
+            clearTimeout(motion.closeTimer)
+            motion.closeTimer = null
+          }
+          if (open) {
+            effectiveOpen = false
+            setOpen(false)
+          }
+          if (closing) {
+            effectiveClosing = false
+            setClosing(false)
+          }
+        }
+      }
 
       // Which round this turn ran, or nothing at all: a turn the person typed
       // themselves has no goal round, except the initial turn of a `create_goal`
@@ -613,11 +800,12 @@ window.__ModuleLoader__.load({
       if (view !== null) {
         attrs.role = 'button'
         attrs.tabIndex = 0
-        attrs['aria-expanded'] = open ? 'true' : 'false'
-        attrs['aria-label'] = `${t(look.label)} · ${t(open ? 'label.collapse' : 'label.expand')}`
+        attrs['aria-expanded'] = effectiveOpen ? 'true' : 'false'
+        attrs['aria-label'] = `${t(look.label)} · ${t(effectiveOpen ? 'label.collapse' : 'label.expand')}`
         attrs.onClick = toggle
         attrs.onKeyDown = (event) => {
           if (event === null || typeof event !== 'object') return
+          if (event.repeat === true) return
           if (event.key !== 'Enter' && event.key !== ' ' && event.key !== 'Spacebar') return
           if (typeof event.preventDefault === 'function') event.preventDefault()
           toggle()
@@ -638,17 +826,19 @@ window.__ModuleLoader__.load({
 
       // What the audit said, in the order a person reads it. No panel and no
       // border: the same label colour, one size down, level with the rule.
+      const reasonText = typeof verdict?.reason === 'string' ? verdict.reason.trim() : ''
+      const routeText = typeof verdict?.route === 'string' ? verdict.route.trim() : ''
       const panel = view === null ? [] : [
         [t('label.verdict'), t(view.label), view.tone],
         ...(hits.length === 0 ? [] : [[t('label.anchorHits'), hits.join('｜'), '']]),
-        [t('label.reason'), verdict.reason === '' ? t('label.noReason') : verdict.reason, ''],
-        ...(verdict.route === '' ? [] : [[t('label.route'), verdict.route, '']]),
+        [t('label.reason'), reasonText === '' ? t('label.noReason') : verdict.reason, ''],
+        ...(routeText === '' ? [] : [[t('label.route'), routeText, '']]),
       ]
 
       const boxAttrs = { className: `${P}box` }
       if (settled) boxAttrs['data-settled'] = ''
       if (fromLive) boxAttrs['data-from-live'] = ''
-      const drawerVisible = (open || closing) && panel.length > 0
+      const drawerVisible = (effectiveOpen || effectiveClosing) && panel.length > 0
 
       return h('div', boxAttrs,
         h('div', attrs,
@@ -666,14 +856,16 @@ window.__ModuleLoader__.load({
             ),
         ),
         drawerVisible
-          ? h('div', { className: `${P}dwrap`, 'data-open': open ? 'true' : 'false' },
-            h('div', { className: `${P}din` },
-              h('div', { className: `${P}verdict`, role: 'group', 'aria-label': t('label.verdict') },
-                ...panel.flatMap(([key, value, tone]) => [
-                  h('span', { className: `${P}vkey` }, key),
-                  h('span', { className: `${P}vval${tone === '' ? '' : ` ${P}v${tone}`}` }, value),
-                ]),
-              ),
+          ? h('div', {
+            className: `${P}dwrap`,
+            'data-open': effectiveOpen ? 'true' : 'false',
+            ref: drawerRef,
+          },
+            h('div', { className: `${P}verdict`, role: 'group', 'aria-label': t('label.verdict') },
+              ...panel.flatMap(([key, value, tone]) => [
+                h('span', { className: `${P}vkey` }, key),
+                h('span', { className: `${P}vval${tone === '' ? '' : ` ${P}v${tone}`}` }, value),
+              ]),
             ),
           )
           : null,
@@ -722,53 +914,89 @@ window.__ModuleLoader__.load({
       const [draft, setDraft] = useState(null)
       const [busy, setBusy] = useState(false)
       const [flash, setFlash] = useState(null)
+      const [saveTrack] = useState({ justSaved: false })
       const catalog = useCatalog()
 
-      // A settled Host write (or an outside change) is the new baseline.
-      useEffect(() => { setDraft(null); setFlash(null) }, [saved.mode, saved.provider, saved.model, saved.maxRounds])
+      // A settled Host write (or an outside change) is the new baseline. Keep
+      // our own `saved` confirmation toast alive across the matching Host ack.
+      useEffect(() => {
+        setDraft(null)
+        if (saveTrack.justSaved) {
+          saveTrack.justSaved = false
+        } else {
+          setFlash(null)
+        }
+      }, [saved.mode, saved.provider, saved.model, saved.maxRounds, saveTrack])
 
-      const current = draft ?? saved
+      const current = draft ?? { ...saved, maxRoundsText: String(saved.maxRounds) }
+      const maxRoundsText = typeof current.maxRoundsText === 'string'
+        ? current.maxRoundsText
+        : String(current.maxRounds)
+      const trimmedRounds = maxRoundsText.trim()
+      const parsedRounds = /^\d+$/.test(trimmedRounds) ? Number(trimmedRounds) : NaN
+      const maxRoundsValid = Number.isInteger(parsedRounds) && parsedRounds >= 1 && parsedRounds <= 256
       const custom = current.mode === 'custom'
-      const incomplete = custom && (current.provider.trim() === '' || current.model.trim() === '')
+      const trimmedProvider = current.provider.trim()
+      const trimmedModel = current.model.trim()
+      const incomplete = custom && (trimmedProvider === '' || trimmedModel === '')
       const dirty = current.mode !== saved.mode
-        || current.provider !== saved.provider
-        || current.model !== saved.model
-        || current.maxRounds !== saved.maxRounds
-      const ready = snapshot?.status === 'ready' && form !== undefined && snapshot.writable !== false
+        || trimmedProvider !== saved.provider.trim()
+        || trimmedModel !== saved.model.trim()
+        || !maxRoundsValid
+        || parsedRounds !== saved.maxRounds
+      const loaded = snapshot?.status === 'ready' && form !== undefined
+      const ready = loaded && snapshot.writable !== false
 
-      const edit = useCallback((patch) => { setDraft({ ...current, ...patch }) }, [current])
-      const revert = useCallback(() => { setDraft(null); setFlash(null) }, [])
+      const edit = useCallback((patch) => {
+        saveTrack.justSaved = false
+        setFlash(null)
+        setDraft({ ...current, maxRoundsText, ...patch })
+      }, [current, maxRoundsText, saveTrack])
+      const revert = useCallback(() => {
+        saveTrack.justSaved = false
+        setDraft(null)
+        setFlash(null)
+      }, [saveTrack])
 
       const save = useCallback(async () => {
-        if (form === undefined || !dirty) return
+        if (form === undefined || !dirty || incomplete || !maxRoundsValid) return
         setBusy(true)
         setFlash(null)
         try {
           const ops = []
           if (custom) {
             ops.push(
-              { op: 'set', path: ['provider'], value: current.provider.trim() },
-              { op: 'set', path: ['model'], value: current.model.trim() },
+              { op: 'set', path: ['provider'], value: trimmedProvider },
+              { op: 'set', path: ['model'], value: trimmedModel },
             )
           } else if (saved.provider !== '' || saved.model !== '') {
             // Clearing the route un-sets both fields, so the verifier inherits
             // the session route again instead of pinning an empty pair.
             ops.push({ op: 'unset', path: ['provider'] }, { op: 'unset', path: ['model'] })
           }
-          if (current.maxRounds !== saved.maxRounds) {
-            ops.push({ op: 'set', path: ['maxRounds'], value: current.maxRounds })
+          if (parsedRounds !== saved.maxRounds) {
+            ops.push({ op: 'set', path: ['maxRounds'], value: parsedRounds })
           }
           const accepted = ops.length === 0 ? true : await form.mutate(ops, snapshot?.revision)
-          setFlash(accepted ? 'ok' : 'err')
+          if (accepted) {
+            saveTrack.justSaved = true
+            setDraft(null)
+            setFlash('ok')
+          } else {
+            saveTrack.justSaved = false
+            setFlash('err')
+          }
         } catch {
+          saveTrack.justSaved = false
           setFlash('err')
         } finally {
           setBusy(false)
         }
-      }, [form, dirty, custom, current, saved, snapshot?.revision])
+      }, [form, dirty, incomplete, maxRoundsValid, custom, trimmedProvider, trimmedModel, parsedRounds, saved, snapshot?.revision, saveTrack])
 
       if (props.view === 'summary') {
-        if (!ready) return h('span', null, t('cfg.summary.broken'))
+        if (snapshot?.status === 'loading') return h('span', null, t('cfg.loading'))
+        if (!loaded) return h('span', null, t('cfg.summary.broken'))
         if (saved.provider !== '' && saved.model !== '') {
           return h('span', null, t('cfg.summary.custom').replace('{route}', routeLabel(catalog, saved)))
         }
@@ -801,6 +1029,7 @@ window.__ModuleLoader__.load({
             className: `${P}in`,
             value: current.provider,
             placeholder: t('cfg.providerHint'),
+            'aria-label': t('cfg.provider'),
             spellCheck: false,
             onChange: (event) => { edit({ provider: event.target.value }) },
           })
@@ -828,6 +1057,7 @@ window.__ModuleLoader__.load({
             className: `${P}in`,
             value: current.model,
             placeholder: t('cfg.modelHint'),
+            'aria-label': t('cfg.model'),
             spellCheck: false,
             onChange: (event) => { edit({ model: event.target.value }) },
           })
@@ -839,7 +1069,7 @@ window.__ModuleLoader__.load({
               'aria-label': t('cfg.model'),
               onChange: (event) => { edit({ model: event.target.value }) },
             },
-              h('option', { value: '' }, t('cfg.pickModel')),
+              h('option', { value: '' }, chosen === null ? t('cfg.pickModel') : t('cfg.pickModelReady')),
               ...modelOptions.map((item) => h('option', { key: item.id, value: item.id }, item.name)),
               ...(modelStale
                 ? [h('option', { key: '__stale', value: current.model }, `${current.model} · ${t('cfg.stale')}`)]
@@ -849,12 +1079,14 @@ window.__ModuleLoader__.load({
       )
 
       const status = flash === 'ok'
-        ? h('span', { className: `${P}stat ${P}ok` }, t('cfg.saved'))
+        ? h('span', { className: `${P}stat ${P}ok`, role: 'status', 'aria-live': 'polite' }, t('cfg.saved'))
         : flash === 'err'
-          ? h('span', { className: `${P}stat ${P}err` }, t('cfg.failed'))
-          : dirty
-            ? h('span', { className: `${P}stat` }, t('cfg.unsaved'))
-            : null
+          ? h('span', { className: `${P}stat ${P}err`, role: 'status', 'aria-live': 'polite' }, t('cfg.failed'))
+          : !maxRoundsValid
+            ? h('span', { className: `${P}stat ${P}err`, role: 'status', 'aria-live': 'polite' }, t('cfg.maxRoundsRange'))
+            : dirty
+              ? h('span', { className: `${P}stat`, role: 'status', 'aria-live': 'polite' }, t('cfg.unsaved'))
+              : null
 
       return h('div', { className: `${P}cfg` },
         h('section', { className: `${P}grp` },
@@ -891,13 +1123,15 @@ window.__ModuleLoader__.load({
               type: 'number',
               min: 1,
               max: 256,
-              value: String(current.maxRounds),
+              step: 1,
+              'aria-label': t('cfg.maxRounds'),
+              value: maxRoundsText,
               onChange: (event) => {
-                const next = Number(event.target.value)
+                const raw = String(event.target.value ?? '')
+                const num = /^\d+$/.test(raw.trim()) ? Number(raw.trim()) : current.maxRounds
                 edit({
-                  maxRounds: Number.isFinite(next)
-                    ? Math.max(1, Math.min(256, Math.round(next)))
-                    : current.maxRounds,
+                  maxRoundsText: raw,
+                  maxRounds: Number.isInteger(num) && num >= 1 && num <= 256 ? num : current.maxRounds,
                 })
               },
             }),
@@ -908,7 +1142,7 @@ window.__ModuleLoader__.load({
           h('button', {
             className: `${P}btn ${P}pri`,
             type: 'button',
-            disabled: busy || !dirty || incomplete,
+            disabled: busy || !dirty || incomplete || !maxRoundsValid,
             onClick: save,
           }, t('cfg.save')),
           h('button', {

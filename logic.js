@@ -41,6 +41,8 @@ export const PARK = {
   contract: '（目标合同待确认：',
   dispute: '（合同判据待确认：',
   evidence: '（目标已达成 · ',
+  /** Notice written when the verifier's focus was withdrawn and nothing remains to bind. */
+  withheld: '（验证器要的下一轮不在合同里',
 }
 
 /**
@@ -99,13 +101,23 @@ export const CONTRACT_SYSTEM = [
 ].join('\n')
 
 /** Extra instruction when the verifier found a contract gap. */
-function contractGapNote(gap) {
+function contractGapNote(gap, base) {
   const quote = String(gap?.quote ?? '').trim()
   const statement = String(gap?.statement ?? '').trim()
   const evidence = String(gap?.evidenceNeeded ?? '').trim()
+  const existing = Array.isArray(base?.requirements) && base.requirements.length > 0
+    ? [
+      '',
+      '现有合同要求（必须保留原有 id 与内容，仅追加下面漏掉的这一条）：',
+      ...base.requirements.map(item => (
+        `- ${item.id}${item.critical === true ? ' [critical]' : ''} quote=「${item.quote}」 statement=${item.statement} evidenceNeeded=${item.evidenceNeeded}`
+      )),
+    ]
+    : []
   return [
+    ...existing,
     '',
-    '【补漏】上一轮判决发现合同漏了一条锚点要求。只允许把这条补进合同，不许扩大范围：',
+    '【补漏】上一轮判决发现合同漏了一条锚点要求。只允许把这条补进合同，不许扩大范围，也不许重排或删除已有要求 id：',
     `- quote：${quote}`,
     `- statement：${statement}`,
     `- evidenceNeeded：${evidence}`,
@@ -206,6 +218,7 @@ function listConfig(value, fallback) {
 export function resolveConfig(config) {
   const c = config ?? {}
   const num = (v, fallback, min, max) => {
+    if (v === null || v === undefined || v === '' || typeof v === 'boolean') return fallback
     const n = Number(v)
     return Number.isFinite(n) ? Math.max(min, Math.min(max, Math.floor(n))) : fallback
   }
@@ -317,13 +330,13 @@ function isHumanUserMessage(event) {
 /** All visible text of one message, preserving block order. */
 function userMessageText(event) {
   const data = event?.data
-  const raw = typeof data?.text === 'string'
+  const raw = typeof data?.text === 'string' && data.text.trim() !== ''
     ? data.text
     : (blocksText(data?.message?.content) || blocksText(data?.content))
-  // The headless CLI prepends its own command word to the prompt it feeds the
-  // agent. It is a launcher artifact, not something the person typed, and it
-  // must never become part of the anchor.
-  return raw.trim().replace(/^headless\b[\s:：-]*/i, '').trim()
+  // The headless CLI prepends its own lowercase `headless ` command word to
+  // the prompt it feeds the agent. Avoid stripping capitalized user phrases
+  // like "Headless Chrome" or hyphenated identifiers like "headless-cms:".
+  return raw.trim().replace(/^headless(?:\s*[:：]\s*|\s+)/, '').trim()
 }
 
 /**
@@ -385,9 +398,15 @@ export function findCreationAnchorMessages(events, goalId, turn) {
   let source = 'user-message'
   let contextIncomplete = false
   if (isContinuation(current.text)) {
-    const prior = humans.slice(0, -1).reverse().find(item => !isContinuation(item.text))
-    if (prior !== undefined) {
-      segments = [prior, current]
+    let priorIndex = -1
+    for (let i = humans.length - 2; i >= 0; i -= 1) {
+      if (!isContinuation(humans[i].text)) {
+        priorIndex = i
+        break
+      }
+    }
+    if (priorIndex >= 0) {
+      segments = humans.slice(priorIndex)
       source = 'user-message-thread'
     } else {
       contextIncomplete = true
@@ -406,15 +425,21 @@ export function findCreationAnchorMessages(events, goalId, turn) {
  * dispute). Goal-round prompts and non-human sources are ignored.
  */
 export function findHumanMessagesAfter(events, afterSeq) {
-  const floor = Number.isFinite(Number(afterSeq)) ? Number(afterSeq) : -1
+  const floor = afterSeq !== null && afterSeq !== undefined && afterSeq !== '' && typeof afterSeq !== 'boolean' && Number.isFinite(Number(afterSeq))
+    ? Number(afterSeq)
+    : -1
   const out = []
   for (const event of events ?? []) {
     if (event.seq <= floor) continue
     if (!isHumanUserMessage(event)) continue
     const text = userMessageText(event)
     if (text === '') continue
+    const rawTurn = event.data?.turn
+    const turn = rawTurn !== null && rawTurn !== undefined && rawTurn !== '' && typeof rawTurn !== 'boolean' && Number.isFinite(Number(rawTurn))
+      ? Number(rawTurn)
+      : findTurnOf(events, event.seq)
     out.push({
-      turn: Number.isFinite(Number(event.data?.turn)) ? Number(event.data.turn) : findTurnOf(events, event.seq),
+      turn,
       seq: event.seq,
       text,
     })
@@ -472,14 +497,35 @@ export function routeStillBroken(entry, now, ttlMs) {
  */
 export function goalHistory(events, goalId) {
   const out = []
+  let lastObjective
+  let prevParkedCarried
   for (const event of events) {
     if (event.type !== 'goal/change') continue
     const data = event.data
     if (data?.kind !== 'goal/change' || data.operation !== 'edit') continue
     if (data.goal?.id !== goalId) continue
     const objective = data.goal.objective ?? ''
-    if (parkedObjective(objective).parked) continue
+    // Metadata-only edits (such as budget sync) re-emit the exact same objective.
+    if (objective === lastObjective) continue
+    lastObjective = objective
     const parsed = parseObjective(objective)
+    if (parkedObjective(objective).parked) {
+      prevParkedCarried = ledgerKey(parsed.carried)
+      continue
+    }
+    // `unparkObjective` on resume strips park markers without a verdict while
+    // keeping the exact same carried ledger; do not count it as a new verdict.
+    if (prevParkedCarried !== undefined) {
+      const sameCarried = ledgerKey(parsed.carried) === prevParkedCarried
+      prevParkedCarried = undefined
+      if (parsed.verdict === undefined && sameCarried) continue
+    }
+    // Initial `captureAnchorOnCreate` normalization carries no verdict, no
+    // ledger, and only the placeholder focus.
+    if (out.length === 0 && parsed.verdict === undefined && parsed.carried.length === 0
+      && (parsed.focus === '' || parsed.focus === '（未指定，按锚点推进）')) {
+      continue
+    }
     out.push({ focus: parsed.focus, left: parsed.carried })
   }
   return out
@@ -589,36 +635,48 @@ export function detectRegression(prior, current) {
  */
 export function detectStall(history, currentLeft, threshold = 3, progress = undefined) {
   const floor = Math.max(2, Number(threshold) || 3)
+  const trail = Array.isArray(progress?.trail) ? progress.trail : []
+  const now = Array.isArray(progress?.current) ? progress.current : []
+  const stillOpen = now.some(item => item?.critical !== false && item.status !== 'met')
+  // If criteria visibly advanced this round (or no critical requirement remains
+  // open), do not falsely declare a stall merely because a coarse ledger string
+  // stayed identical.
+  const criteriaAdvancedNow = now.length > 0 && (
+    !stillOpen || (trail.length > 0 && newlyMet(trail[trail.length - 1], now).length > 0)
+  )
   const current = ledgerKey(currentLeft)
-  if (current !== '' && history.length >= floor - 1) {
+  if (current !== '' && !criteriaAdvancedNow && history.length >= floor - 1) {
     const recent = history.slice(-(floor - 1))
     if (recent.every(entry => ledgerKey(entry.left) === current)) {
       return { stalled: true, kind: 'ledger', rounds: floor }
     }
   }
-  const trail = Array.isArray(progress?.trail) ? progress.trail : []
-  const now = Array.isArray(progress?.current) ? progress.current : []
   if (trail.length >= floor - 1 && now.length > 0) {
-    const snapshots = [...trail.slice(-(floor - 1)), now]
-    let moved = false
-    for (let index = 1; index < snapshots.length && !moved; index += 1) {
-      moved = newlyMet(snapshots[index - 1], snapshots[index]).length > 0
-    }
+    const baseline = trail.length >= floor ? trail[trail.length - floor] : []
+    const metCount = (list) => (Array.isArray(list) ? list : []).filter(item => item?.status === 'met').length
+    const netMoved = newlyMet(baseline, now).length > 0 && metCount(now) > metCount(baseline)
     // A coarse-grained critical requirement that genuinely shrinks the ledger
     // while producing new file changes on disk is making measurable progress,
     // even before its single top-level criterion flips to `met`.
     const tangibleProgress = progress?.artifactsChanged === true && progress?.ledgerShrank === true
-    const stillOpen = now.some(item => item?.critical !== false && item.status !== 'met')
-    if (!moved && !tangibleProgress && stillOpen) return { stalled: true, kind: 'criteria', rounds: floor }
+    if (!netMoved && !tangibleProgress && stillOpen) return { stalled: true, kind: 'criteria', rounds: floor }
   }
   return { stalled: false, kind: '' }
 }
 
-/** The newest goal-round turn, or undefined when this session never ran one. */
-export function lastGoalRound(events) {
+/** The newest goal-round turn (optionally scoped to `goalId`), or undefined. */
+export function lastGoalRound(events, goalId = undefined) {
   let result
-  for (const event of events) {
-    if (event.type === 'user/message' && isGoalRoundSource(event.data?.source)) {
+  const target = goalId === undefined || goalId === null || String(goalId).trim() === '' ? '' : String(goalId)
+  for (const event of events ?? []) {
+    if (target === '' && event?.type === 'goal/change'
+      && (event.data?.operation === 'create' || event.data?.operation === 'clear')) {
+      result = undefined
+      continue
+    }
+    if (event?.type === 'user/message' && isGoalRoundSource(event.data?.source)) {
+      const srcGoalId = String(event.data?.source?.goalId ?? '')
+      if (target !== '' && srcGoalId !== '' && srcGoalId !== target) continue
       const round = Number(event.data.source.round)
       const turn = event.data.turn ?? findTurnOf(events, event.seq)
       if (result === undefined || round >= result.round) result = { round, turn }
@@ -667,9 +725,11 @@ export function composeVerdict(verdict, maxChars = VERDICT_MAX_CHARS) {
   if (verdict === null || typeof verdict !== 'object') return ''
   const kind = Object.hasOwn(VERDICT, verdict.kind) ? verdict.kind : 'failed'
   const reason = typeof verdict.reason === 'string' ? verdict.reason.trim() : ''
-  const route = typeof verdict.route === 'string' ? verdict.route.trim() : ''
+  const route = typeof verdict.route === 'string' ? verdict.route.replace(/\s+/g, ' ').trim() : ''
   const hits = Array.isArray(verdict.anchorHits)
-    ? verdict.anchorHits.filter((hit) => typeof hit === 'string' && hit.trim() !== '').map((hit) => hit.trim())
+    ? verdict.anchorHits
+      .filter((hit) => typeof hit === 'string' && hit.trim() !== '')
+      .map((hit) => hit.replace(/\s+/g, ' ').trim())
     : []
   const cap = Math.max(40, Number(maxChars) || VERDICT_MAX_CHARS)
   // The route is citation, not prose: it is short by construction, so the
@@ -695,19 +755,17 @@ export function parseVerdict(text) {
   if (kind === undefined) return undefined
   let route = ''
   let anchorHits = []
-  const rest = []
-  for (const line of lines.slice(1)) {
-    if (line.startsWith(ROUTE_PREFIX)) {
-      route = line.slice(ROUTE_PREFIX.length).trim()
-      continue
-    }
-    if (line.startsWith(ANCHOR_PREFIX)) {
-      anchorHits = line.slice(ANCHOR_PREFIX.length).split('｜').map((hit) => hit.trim()).filter((hit) => hit !== '')
-      continue
-    }
-    rest.push(line)
+  const body = lines.slice(1)
+  // `composeVerdict` always places `对应锚点：` immediately after the heading and
+  // `[路由] ` on the very last line, so parsing only those positions prevents
+  // arbitrary text inside `reason` from hijacking either field.
+  if (body.length > 0 && body[0].startsWith(ANCHOR_PREFIX)) {
+    anchorHits = body.shift().slice(ANCHOR_PREFIX.length).split('｜').map((hit) => hit.trim()).filter((hit) => hit !== '')
   }
-  return { kind, anchorHits, reason: rest.join('\n').trim(), route }
+  if (body.length > 0 && body[body.length - 1].startsWith(ROUTE_PREFIX)) {
+    route = body.pop().slice(ROUTE_PREFIX.length).trim()
+  }
+  return { kind, anchorHits, reason: body.join('\n').trim(), route }
 }
 
 /**
@@ -739,26 +797,37 @@ export function quoteAnchor(hits, anchor) {
  */
 export function parseObjective(text) {
   const raw = typeof text === 'string' ? text : ''
-  const found = []
-  const marks = [
-    ['anchor', MARK.anchor],
-    ['anchor', LEGACY_ANCHOR_MARK],
-    ...Object.entries(MARK).filter(([key]) => key !== 'anchor'),
-  ]
-  for (const [key, mark] of marks) {
-    let at = raw.indexOf(mark)
-    while (at > 0 && raw[at - 1] !== '\n' && raw[at - 1] !== '\r') {
-      at = raw.indexOf(mark, at + 1)
-    }
-    if (at >= 0) found.push({ key, at, end: at + mark.length })
-  }
-  found.sort((a, b) => a.at - b.at)
-  if (found.length === 0 || found[0].key !== 'anchor') {
+  const isMarkerLine = (at, len) => (at === 0 || raw[at - 1] === '\n' || raw[at - 1] === '\r')
+    && (at + len === raw.length || raw[at + len] === '\n' || raw[at + len] === '\r')
+  const anchorMark = [MARK.anchor, LEGACY_ANCHOR_MARK].find(mark => raw.startsWith(mark) && isMarkerLine(0, mark.length))
+  if (anchorMark === undefined) {
     return { anchor: raw.trim(), brief: '', carried: [], focus: '', acceptance: [], verdict: undefined }
   }
+  // Scan composer-written sections from the bottom up in reverse canonical order
+  // (`accept` -> `verdict` -> `focus` -> `carried` -> `brief`), requiring each
+  // marker to stand alone on its own line. Any marker quoted inside the user's
+  // anchor (even at line start) therefore stays part of the anchor instead of
+  // truncating it or shadowing the real section written below.
+  const orderedKeys = ['accept', 'verdict', 'focus', 'carried', 'brief']
+  const found = []
+  let ceiling = raw.length
+  const anchorEnd = anchorMark.length
+  for (const key of orderedKeys) {
+    const mark = MARK[key]
+    let pos = raw.lastIndexOf(mark, Math.max(0, ceiling - mark.length))
+    while (pos >= anchorEnd) {
+      if (isMarkerLine(pos, mark.length) && pos + mark.length <= ceiling) {
+        found.push({ key, at: pos, end: pos + mark.length })
+        ceiling = pos
+        break
+      }
+      pos = raw.lastIndexOf(mark, pos - 1)
+    }
+  }
+  found.push({ key: 'anchor', at: 0, end: anchorEnd })
+  found.sort((a, b) => a.at - b.at)
   const section = new Map()
   found.forEach((item, index) => {
-    if (section.has(item.key)) return
     const stop = index + 1 < found.length ? found[index + 1].at : raw.length
     section.set(item.key, raw.slice(item.end, stop).trim())
   })
@@ -776,47 +845,26 @@ export function parseObjective(text) {
   }
 }
 
-/**
- * Whether an objective is one the plugin wrote to park the goal, and which
- * kind of park it was. `parked: false` for a live objective; otherwise `kind`
- * is `stopped` (no next focus), `error` (verifier silent), `stalled` or
- * `budget`, and `focus` is the real focus the stop still carried, or ''.
- *
- * Every marker is matched at the very start of the focus section, which is
- * where `composeObjective` writes both the focus and the notice above it; a
- * focus that merely mentions "预算用尽" is a live one.
- */
 export function parkedObjective(text) {
   const section = parseObjective(text).focus
   // A notice, when there is one, is the first line; the focus follows it.
-  const notice = ['stalled', 'budget', 'verifier'].find((kind) => section.startsWith(PARK[kind]))
+  const notice = ['stalled', 'budget', 'verifier', 'withheld'].find((kind) => section.startsWith(PARK[kind]))
   const questionOrEvidence = ['contract', 'dispute', 'evidence'].find((kind) => section.startsWith(PARK[kind]))
   const lineEnd = section.indexOf('\n')
   const focus = notice === undefined ? section : (lineEnd < 0 ? '' : section.slice(lineEnd + 1).trim())
   if (focus.startsWith(PARK.error)) return { parked: true, kind: 'error', focus: '' }
   if (focus.startsWith(PARK.stopped)) return { parked: true, kind: 'stopped', focus: '' }
+  if (notice === 'withheld') return { parked: true, kind: 'stopped', focus: '' }
   if (questionOrEvidence !== undefined) return { parked: true, kind: 'stopped', focus: '' }
   if (notice !== undefined) return { parked: true, kind: notice, focus }
   return { parked: false, kind: '', focus: section }
 }
 
-/**
- * Compose the objective written back into the goal.
- *
- * The cap budgets the document, but it is never a licence to shorten the
- * anchor: that is the one thing the person said, and a silently cut anchor
- * makes every later round audit a goal they never wrote. The anchor block is
- * paid for first and written whole. If it alone fills or exceeds the cap, the
- * document is returned whole and the cap is exceeded; the Host's own limit is
- * the only thing that may reject it. Within the cap, acceptance, the focus and
- * the verdict are written whole too, and the ledger is the section that yields
- * (overflow entries collapse into one trailing line that still counts them).
- */
 export function composeObjective({ anchor, brief, carried, focus, acceptance, notice, verdict }, maxChars) {
   const list = (acceptance ?? []).filter(item => typeof item === 'string' && item.trim() !== '')
   const left = (carried ?? []).filter(item => typeof item === 'string' && item.trim() !== '')
   const anchorText = String(anchor ?? '').trim()
-  const briefText = String(brief ?? '').trim()
+  let briefText = String(brief ?? '').trim()
   const focusText = String(focus ?? '').trim() || '（未指定，按锚点推进）'
   // One line above the focus: budget pressure, or a stall the person has to
   // break. The host re-reads the whole objective every round, so this is how
@@ -826,24 +874,40 @@ export function composeObjective({ anchor, brief, carried, focus, acceptance, no
 
   const numbered = (items) => items.map((item, index) => `${index + 1}. ${item.trim()}`)
   const acceptBlock = list.length > 0 ? ['', MARK.accept, ...numbered(list)] : []
-  const briefBlock = briefText === '' ? [] : ['', MARK.brief, briefText]
   const focusBlock = ['', MARK.focus, ...(noticeText !== '' ? [noticeText] : []), focusText]
   // What the last audit said, kept where both the executor and the row can
   // read it. The ledger and the focus are already above; this is the reason.
   const verdictText = composeVerdict(verdict)
   const verdictBlock = verdictText === '' ? [] : ['', MARK.verdict, ...verdictText.split('\n')]
 
-  // Everything except the ledger, in display order. The marker is part of the
-  // anchor's cost: a cap that fits the text but not its heading still cuts the
-  // text when the whole document is sliced.
+  // Everything except brief & ledger, in display order. The anchor is paid for
+  // first and written whole; `brief` is non-binding background context and
+  // yields before `focus`, `verdict`, `acceptance`, or park notices are ever cut.
+  const shortTail = (n) => `（另有 ${n} 条未逐条列出，见会话日志）`
+  const reserve = left.length > 0 ? shortTail(999).length + 1 : 0
+  const fullLedgerBodyLength = left.length === 0
+    ? 0
+    : left.map((item, index) => `${index + 1}. ${item.trim()}`).join('\n').length + 1
+  const minLedgerBudget = left.length === 0
+    ? 0
+    : MARK.carried.length + 2 + reserve + Math.min(fullLedgerBodyLength, Math.floor(cap * 0.35))
   const anchorBlock = [MARK.anchor, anchorText]
   const anchorBlockLength = anchorBlock.join('\n').length
+  const coreWithoutBrief = [...anchorBlock, ...focusBlock, ...verdictBlock, ...acceptBlock].join('\n')
+  if (briefText !== '') {
+    const briefOverhead = MARK.brief.length + 3 // `\n\n【目标说明】\n`
+    const maxBriefChars = cap - coreWithoutBrief.length - minLedgerBudget - briefOverhead
+    if (maxBriefChars <= 20) {
+      briefText = ''
+    } else if (briefText.length > maxBriefChars) {
+      briefText = `${briefText.slice(0, maxBriefChars - 1).trimEnd()}…`
+    }
+  }
+  const briefBlock = briefText === '' ? [] : ['', MARK.brief, briefText]
   const fixed = [...anchorBlock, ...briefBlock, ...focusBlock, ...verdictBlock, ...acceptBlock].join('\n')
   // A ledger section costs its marker line, and room is held back for a
   // summary line in case not every entry fits — the summary is what keeps the
   // count honest, so it is paid for before any entry is.
-  const shortTail = (n) => `（另有 ${n} 条未逐条列出，见会话日志）`
-  const reserve = left.length > 0 ? shortTail(999).length + 1 : 0
   const ledgerRoom = cap - fixed.length - MARK.carried.length - 2 - reserve
   const kept = []
   let used = 0
@@ -860,7 +924,7 @@ export function composeObjective({ anchor, brief, carried, focus, acceptance, no
   if (overflow.length > 0) {
     // Name what was left out if the room allows; otherwise the count alone.
     const named = `（另有 ${overflow.length} 条未逐条列出：${overflow.join('；')}）`
-    kept.push(named.length + used <= ledgerRoom + reserve ? named : shortTail(overflow.length))
+    kept.push(named.length + 1 + used <= ledgerRoom + reserve ? named : shortTail(overflow.length))
   }
 
   const lines = [...anchorBlock, ...briefBlock]
@@ -880,25 +944,30 @@ export function composeObjective({ anchor, brief, carried, focus, acceptance, no
   return candidate
 }
 
-/**
- * Take a parked objective back to a live one — what a resume has to start from.
- *
- * Parking writes a notice and, for a stop with no next focus, throws the focus
- * away. Both are right while the goal is parked and wrong the moment a person
- * resumes it: the driver would run the next round on 「（已停下，等人接手）」
- * and the verifier would audit that as if it were a direction.
- *
- * The real focus the park still carried is preferred (a stall or a budget stop
- * knows what was left); otherwise the ledger becomes the focus, because closing
- * it is exactly the work that remains. A parked goal the person edited by hand
- * carries no marker and is returned untouched — those are their words.
- */
+/** Expand any named overflow placeholder line back into individual ledger items. */
+function unpackCarriedOverflow(items) {
+  const real = []
+  for (const raw of Array.isArray(items) ? items : []) {
+    const text = String(raw ?? '').trim()
+    if (text === '') continue
+    const named = /^（另有 \d+ 条未逐条列出：(.+)）$/.exec(text)
+    if (named !== null) {
+      for (const piece of named[1].split('；').map(s => s.trim()).filter(Boolean)) real.push(piece)
+      continue
+    }
+    if (/^（另有 \d+ 条未逐条列出/.test(text)) continue
+    real.push(text)
+  }
+  return real
+}
+
 export function unparkObjective(text, maxChars) {
   const parked = parkedObjective(text)
   if (!parked.parked) return { changed: false, kind: '', text: typeof text === 'string' ? text : '' }
   const parsed = parseObjective(text)
-  const ledgerFocus = parsed.carried.length > 0
-    ? `逐条销账：${parsed.carried.slice(0, 6).join('；')}`
+  const unpacked = unpackCarriedOverflow(parsed.carried)
+  const ledgerFocus = unpacked.length > 0
+    ? `逐条销账：${unpacked.slice(0, 6).join('；')}`
     : ''
   return {
     changed: true,
@@ -906,7 +975,7 @@ export function unparkObjective(text, maxChars) {
     text: composeObjective({
       anchor: parsed.anchor,
       brief: parsed.brief,
-      carried: parsed.carried,
+      carried: unpacked.length > 0 ? unpacked : parsed.carried,
       focus: parked.focus !== '' ? parked.focus : ledgerFocus,
       acceptance: parsed.acceptance,
     }, maxChars),
@@ -954,20 +1023,25 @@ function blocksText(blocks) {
  */
 export function collectRoundEvidence(events, turn, cap, omitSeq) {
   const bounds = turnBounds(events, turn)
-  if (bounds.start < 0 || bounds.end < 0) return ''
+  if (bounds.start < 0) return ''
+  const limit = Number.isFinite(Number(cap)) && Number(cap) > 0 ? Math.floor(Number(cap)) : 14000
   const lines = []
   for (const event of events) {
-    if (event.seq <= bounds.start || event.seq > bounds.end) continue
+    if (event.seq <= bounds.start) continue
+    if (bounds.end >= 0 && event.seq > bounds.end) continue
     if (event.type === 'assistant/message') {
       if (event.seq === omitSeq) continue
       const text = blocksText(event.data?.message?.content)
       if (text !== '') lines.push(`[assistant]\n${text}`)
     } else if (event.type === 'tool/result') {
       const message = event.data?.message
-      const text = blocksText(message?.content)
+      const text = typeof message?.content === 'string' ? message.content.trim() : blocksText(message?.content)
       if (text !== '') lines.push(`[tool:${message?.name ?? '?'}${message?.isError ? ' ERROR' : ''}]\n${text}`)
     } else if (event.type === 'tool/call') {
-      const args = typeof event.data?.arguments === 'string' ? event.data.arguments : ''
+      const rawArgs = event.data?.arguments
+      const args = typeof rawArgs === 'string'
+        ? rawArgs
+        : (rawArgs !== undefined && rawArgs !== null ? JSON.stringify(rawArgs) : '')
       lines.push(`[call ${event.data?.name ?? '?'}]\n${args.slice(0, 500)}`)
     } else if (event.type === 'tool/ptc-dispatch-start') {
       const raw = typeof event.data?.arguments === 'string'
@@ -975,20 +1049,22 @@ export function collectRoundEvidence(events, turn, cap, omitSeq) {
         : JSON.stringify(event.data?.arguments ?? {})
       lines.push(`[call ${event.data?.name ?? '?'} (ptc)]\n${String(raw).slice(0, 500)}`)
     } else if (event.type === 'tool/ptc-dispatch-end') {
-      const text = blocksText(event.data?.content) || (typeof event.data?.output === 'string' ? event.data.output : '')
+      const rawOut = event.data?.output
+      const text = blocksText(event.data?.content)
+        || (typeof rawOut === 'string' ? rawOut : (rawOut !== undefined && rawOut !== null ? JSON.stringify(rawOut) : ''))
       if (text !== '') {
         lines.push(`[tool:${event.data?.name ?? '?'} (ptc)${event.data?.isError ? ' ERROR' : ''}]\n${text}`)
       }
     }
   }
   const text = lines.join('\n\n')
-  if (text.length <= cap) return text
+  if (text.length <= limit) return text
   // Preserve both the opening context and the closing actions/test outputs:
   // an agent typically reads files early and runs edits + tests at the end,
   // so head-only truncation would throw away the exact verification results.
-  const marker = `\n…[evidence truncated at ${cap} chars; middle omitted]…\n`
-  const budget = Math.max(0, cap - marker.length)
-  if (budget < 80) return `${text.slice(0, cap)}\n…[evidence truncated at ${cap} chars]`
+  const marker = `\n…[evidence truncated at ${limit} chars; middle omitted]…\n`
+  const budget = Math.max(0, limit - marker.length)
+  if (budget < 80) return `${text.slice(0, limit)}\n…[evidence truncated at ${limit} chars]`
   const headBudget = Math.floor(budget * 0.35)
   const tailBudget = budget - headBudget
   return `${text.slice(0, headBudget)}${marker}${text.slice(text.length - tailBudget)}`
@@ -1014,11 +1090,20 @@ export function removedTodos(events, turn) {
   const bounds = turnBounds(events, turn)
   if (bounds.start < 0) return []
   const lastStatus = new Map()
-  let final = []
+  // Seed from todos standing at turn start so items written in earlier turns
+  // and silently wiped in this turn are surfaced too.
+  let final = latestTodos(events, bounds.start)
+  for (const item of final) {
+    if (item && typeof item.content === 'string' && item.content.trim() !== '') {
+      lastStatus.set(item.content, item.status)
+    }
+  }
+  let sawWrite = false
   for (const event of events) {
     if (event.seq < bounds.start) continue
     if (bounds.end >= 0 && event.seq > bounds.end) break
     if (event.type !== 'todo/write' || !Array.isArray(event.data?.todos)) continue
+    sawWrite = true
     for (const item of event.data.todos) {
       if (item && typeof item.content === 'string' && item.content.trim() !== '') {
         lastStatus.set(item.content, item.status)
@@ -1026,6 +1111,7 @@ export function removedTodos(events, turn) {
     }
     final = event.data.todos
   }
+  if (!sawWrite) return []
   const present = new Set(final.map(item => item?.content))
   return [...lastStatus]
     .filter(([content, status]) => !present.has(content) && status !== 'completed')
@@ -1044,25 +1130,39 @@ export function removedTodos(events, turn) {
  * cost of accepting a repaired object is that a `reason` may keep a partial
  * sentence — and `passed`, `left` and `nextFocus` are what the caller acts on.
  */
-function closeTruncatedJson(body) {
-  // Pass 1: rebuild the text so every string is legally escaped.
+/** Repair illegal backslashes/control chars inside JSON strings without closing brackets. */
+function repairJsonStrings(body) {
   let text = ''
   let inString = false
-  let escaping = false
-  for (const ch of body) {
+  for (let i = 0; i < body.length; i += 1) {
+    const ch = body[i]
     if (inString === false) {
       if (ch === '"') inString = true
       text += ch
       continue
     }
-    if (escaping) {
-      // `\新` is not an escape: keep the backslash as a literal, which JSON
-      // spells `\\`.
-      text += '"\\/bfnrtu'.includes(ch) ? `\\${ch}` : `\\\\${ch}`
-      escaping = false
+    if (ch === '\\') {
+      if (i + 1 >= body.length) {
+        text += '\\\\'
+        continue
+      }
+      const next = body[i + 1]
+      if (next === 'u') {
+        const hex = body.slice(i + 2, i + 6)
+        if (/^[0-9a-fA-F]{4}$/.test(hex)) {
+          text += `\\u${hex}`
+          i += 5
+        } else {
+          // Windows path segment like `D:\app\utils\a.js` or truncated `\u4e`.
+          text += '\\\\u'
+          i += 1
+        }
+        continue
+      }
+      text += '"\\/bfnrt'.includes(next) ? `\\${next}` : `\\\\${next}`
+      i += 1
       continue
     }
-    if (ch === '\\') { escaping = true; continue }
     if (ch === '"') { inString = false; text += ch; continue }
     if (ch === '\n') { text += '\\n'; continue }
     if (ch === '\r') { text += '\\r'; continue }
@@ -1070,8 +1170,44 @@ function closeTruncatedJson(body) {
     if (ch < ' ') { text += `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`; continue }
     text += ch
   }
-  // A reply cut off right after a backslash: keep it as a literal.
-  if (escaping) text += '\\\\'
+  return text
+}
+
+/** Extract top-level balanced `{...}` object slices using a string-aware scanner. */
+function balancedJsonObjects(source) {
+  const out = []
+  let depth = 0
+  let start = -1
+  let inString = false
+  let escaping = false
+  for (let i = 0; i < source.length; i += 1) {
+    const ch = source[i]
+    if (inString) {
+      if (escaping) escaping = false
+      else if (ch === '\\') escaping = true
+      else if (ch === '"') inString = false
+      continue
+    }
+    if (ch === '"') { inString = true; continue }
+    if (ch === '{') {
+      if (depth === 0) start = i
+      depth += 1
+    } else if (ch === '}') {
+      if (depth > 0) {
+        depth -= 1
+        if (depth === 0 && start >= 0) {
+          out.push(source.slice(start, i + 1))
+          start = -1
+        }
+      }
+    }
+  }
+  return out
+}
+
+function closeTruncatedJson(body) {
+  // Pass 1: rebuild the text so every string is legally escaped.
+  const text = repairJsonStrings(body)
 
   // Pass 2: close the open string and the open brackets, in the order they opened.
   const stack = []
@@ -1091,27 +1227,71 @@ function closeTruncatedJson(body) {
   }
   let fixed = text
   if (open) fixed += '"'
-  // A dangling `"key":` or `,` cannot be closed into valid JSON: drop the tail.
-  fixed = fixed.replace(/,\s*$/, '').replace(/:\s*$/, '')
-  while (stack.length > 0) fixed += stack.pop()
+  // Drop dangling `,`, `"key":`, or incomplete `"key"` at the end of an object.
+  fixed = fixed
+    .replace(/,\s*$/, '')
+    .replace(/,?\s*"(?:[^"\\]|\\.)*"\s*:\s*$/, '')
+    .replace(/,\s*$/, '')
+  // Recompute remaining open stack after trimming dangling tails.
+  const closing = []
+  let inStr = false
+  let esc = false
+  for (const ch of fixed) {
+    if (inStr) {
+      if (esc) esc = false
+      else if (ch === '\\') esc = true
+      else if (ch === '"') inStr = false
+      continue
+    }
+    if (ch === '"') inStr = true
+    else if (ch === '{') closing.push('}')
+    else if (ch === '[') closing.push(']')
+    else if (ch === '}' || ch === ']') closing.pop()
+  }
+  while (closing.length > 0) fixed += closing.pop()
   return fixed
 }
 
 export function extractJson(text) {
   const raw = String(text ?? '').trim()
   if (raw === '') return undefined
-  const candidates = [raw]
-  const fenced = raw.match(/```(?:json)?\s*([\s\S]*?)```/i)
-  if (fenced) candidates.push(fenced[1].trim())
+  const candidates = []
+  const seen = new Set()
+  const add = (candidate) => {
+    if (typeof candidate !== 'string') return
+    const trimmed = candidate.trim()
+    if (trimmed === '' || seen.has(trimmed)) return
+    seen.add(trimmed)
+    candidates.push(trimmed)
+  }
+  add(raw)
+  add(repairJsonStrings(raw))
+  for (const match of raw.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)) {
+    const inner = match[1].trim()
+    add(inner)
+    add(repairJsonStrings(inner))
+    for (const obj of balancedJsonObjects(inner)) {
+      add(obj)
+      add(repairJsonStrings(obj))
+    }
+    if (inner.includes('{')) add(closeTruncatedJson(inner.slice(inner.indexOf('{'))))
+  }
+  for (const obj of balancedJsonObjects(raw)) {
+    add(obj)
+    add(repairJsonStrings(obj))
+  }
   const braced = raw.match(/\{[\s\S]*\}/)
-  if (braced) candidates.push(braced[0])
+  if (braced) {
+    add(braced[0])
+    add(repairJsonStrings(braced[0]))
+  }
   const start = raw.indexOf('{')
   if (start >= 0) {
     const open = raw.slice(start)
-    candidates.push(open)
-    candidates.push(closeTruncatedJson(open))
+    add(open)
+    add(closeTruncatedJson(open))
     const lastBreak = open.lastIndexOf(',')
-    if (lastBreak > 0) candidates.push(closeTruncatedJson(open.slice(0, lastBreak)))
+    if (lastBreak > 0) add(closeTruncatedJson(open.slice(0, lastBreak)))
   }
   for (const candidate of candidates) {
     try {
@@ -1165,16 +1345,19 @@ export function normalizeVerdict(raw) {
   // contract can be replayed.
   const criteria = Array.isArray(v.criteria)
     ? v.criteria.filter(item => item !== null && typeof item === 'object')
-      .map((item, index) => ({
-        id: typeof item.id === 'string' && item.id.trim() !== '' ? item.id.trim() : `c${index + 1}`,
-        statement: typeof item.statement === 'string' ? item.statement.trim() : '',
-        status: item.status === 'met' || item.status === 'unmet' || item.status === 'unknown' ? item.status : 'unknown',
-        critical: item.critical !== false,
-        // What the verifier said it saw. It is the only trace of *why* a
-        // requirement was called met, and the next round needs it to tell a
-        // regression from a requirement that was never really there.
-        evidence: typeof item.evidence === 'string' ? item.evidence.trim() : '',
-      })).slice(0, 24)
+      .map((item, index) => {
+        const st = typeof item.status === 'string' ? item.status.trim().toLowerCase() : ''
+        return {
+          id: typeof item.id === 'string' && item.id.trim() !== '' ? item.id.trim() : `c${index + 1}`,
+          statement: typeof item.statement === 'string' ? item.statement.trim() : '',
+          status: st === 'met' || st === 'unmet' || st === 'unknown' ? st : 'unknown',
+          critical: item.critical !== false,
+          // What the verifier said it saw. It is the only trace of *why* a
+          // requirement was called met, and the next round needs it to tell a
+          // regression from a requirement that was never really there.
+          evidence: typeof item.evidence === 'string' ? item.evidence.trim() : '',
+        }
+      }).slice(0, 24)
     : []
   const ledgerItems = Array.isArray(v.ledger)
     ? v.ledger.filter(item => item !== null && typeof item === 'object' && typeof item.text === 'string' && item.text.trim() !== '')
@@ -1206,7 +1389,7 @@ export function normalizeVerdict(raw) {
     nextFocus,
     nextFocusCriterion,
     nextFocusCriteria,
-    acceptance: strings(v.acceptance, ACCEPTANCE_MAX),
+    acceptance: strings(v.acceptance, 24),
     missing: strings(v.missing, LEDGER_CAP),
     // What the verdict actually inspected on disk. The id is required; the
     // hash is optional here but the Host gate rejects a ref without a matching one.
@@ -1307,14 +1490,14 @@ export function validateContract(contract, anchor) {
 }
 
 /** Build the model input for the contract stage. No evidence is passed here. */
-export function buildContractInput({ anchor, brief, gap }) {
+export function buildContractInput({ anchor, brief, gap, base }) {
   return [
     '锚点（用户最初的目标，逐字不可改写）：',
     String(anchor ?? ''),
     '',
     '目标说明（执行模型创建目标时的解释，只用于理解指代，不作为契约）：',
     String(brief ?? '').trim() || '（没有目标说明）',
-    ...(gap === undefined || gap === null ? [] : [contractGapNote(gap)]),
+    ...(gap === undefined || gap === null ? [] : [contractGapNote(gap, base)]),
     '',
     '请只输出合同 JSON。',
   ].join('\n')
@@ -1323,7 +1506,7 @@ export function buildContractInput({ anchor, brief, gap }) {
 /** Normalize the verifier's optional contract-gap report. */
 export function normalizeContractGap(raw) {
   if (raw === null || raw === undefined) return null
-  if (typeof raw !== 'object') return null
+  if (typeof raw !== 'object' || Array.isArray(raw)) return null
   return {
     quote: typeof raw.quote === 'string' ? raw.quote.trim() : '',
     statement: typeof raw.statement === 'string' ? raw.statement.trim() : '',
@@ -1334,7 +1517,7 @@ export function normalizeContractGap(raw) {
 /** A gap is only usable when its quote is really in the anchor. */
 export function validateContractGap(gap, anchor) {
   const problems = []
-  if (gap === null || typeof gap !== 'object') {
+  if (gap === null || typeof gap !== 'object' || Array.isArray(gap)) {
     return { valid: false, problems: [{ code: 'GAP_NOT_OBJECT', message: 'contractGap 不是对象' }] }
   }
   if (String(gap.quote ?? '').trim() === '' || quoteAnchor([gap.quote], anchor).length === 0) {
@@ -1352,7 +1535,7 @@ export function validateContractGap(gap, anchor) {
 /** Normalize the verifier's optional "this criterion cannot be judged" report. */
 export function normalizeCriterionDispute(raw) {
   if (raw === null || raw === undefined) return null
-  if (typeof raw !== 'object') return null
+  if (typeof raw !== 'object' || Array.isArray(raw)) return null
   return {
     id: typeof raw.id === 'string' ? raw.id.trim() : '',
     quote: typeof raw.quote === 'string' ? raw.quote.trim() : '',
@@ -1441,8 +1624,8 @@ export function contractAcceptance(contract, proposed, criteria = undefined, reg
   const worded = new Map()
   const dropped = []
   for (const item of list) {
-    const cleaned = stripBadge(item)
-    const match = /^([A-Za-z0-9_.-]+)\s*[｜|：:、,，]\s*(.+)$/.exec(cleaned)
+    const cleaned = stripBadge(item).replace(/\s+/g, ' ').trim()
+    const match = /^([^\s｜|：:、,，]+)\s*[｜|：:、,，]\s*(.+)$/.exec(cleaned)
     const id = match === null ? '' : match[1]
     const text = match === null ? '' : stripBadge(match[2].trim())
     if (id === '' || !ids.has(id) || text === '' || worded.has(id)) {
@@ -1511,6 +1694,8 @@ export function bindFocusToContract(verdict, contract) {
     })
     if (validIds.length === 0) {
       adjusted.nextFocus = ''
+      adjusted.nextFocusCriterion = ''
+      adjusted.nextFocusCriteria = []
       adjusted.auditFocus = ''
       adjusted.focusWithheld = true
       adjusted.reason = `${adjusted.reason}${adjusted.reason === '' ? '' : ' '}（下一轮焦点未绑定合同关键要求，已撤回）`.trim()
@@ -1585,9 +1770,15 @@ export function gateContractVerdict(verdict, contract) {
   const blockingAmbiguity = (Array.isArray(contract.ambiguities) ? contract.ambiguities : [])
     .some(item => item.blocking === true)
   if (blockingAmbiguity) add('CONTRACT_AMBIGUOUS', '合同仍有 blocking 歧义，不能判决')
-  const adjustedDraft = { ...verdict }
+  // Canonicalize each criterion's `critical` flag from the contract so an
+  // omitted or mistaken boolean on the model's reply cannot reject a valid
+  // pass on an optional requirement or silence an unmet critical requirement.
+  const canonicalCriteria = criteria.map(item => (
+    requirements.has(item.id) ? { ...item, critical: critical.has(item.id) } : item
+  ))
+  const adjustedDraft = { ...verdict, criteria: canonicalCriteria }
   if (adjustedDraft.passed === true) {
-    const unmet = criteria.filter(item => critical.has(item.id) && item.status !== 'met')
+    const unmet = canonicalCriteria.filter(item => critical.has(item.id) && item.status !== 'met')
     if (unmet.length > 0) {
       adjustedDraft.passed = false
       adjustedDraft.outcome = 'UNMET'
@@ -1623,20 +1814,58 @@ export function gateContractVerdict(verdict, contract) {
  * path. Anything looser (`a/b`, `1/2`, `http://…`) would turn prose into false
  * accusations.
  */
+const PATH_STOP = `\\s"'` + '`' + `<>|,;!?*~【】《》—…，。；、()（）\\[\\]{}「」『』“”‘’：？！`
 const PATH_PATTERNS = [
-  /(?<!\w)[A-Za-z]:[\\/][^\s"'`<>|，。；、）】()（）\[\]{}「」『』“”‘’：？！]+/g,
-  /(?<![\w:/.])\/(?:[^\s"'`<>|，。；、）】()（）\[\]{}「」『』“”‘’：？！]+\/)+[^\s"'`<>|，。；、）】()（）\[\]{}「」『』“”‘’：？！]+\.[A-Za-z0-9]{1,8}/g,
-  /(?<![\w:/])\.{1,2}\/[^\s"'`<>|，。；、）】()（）\[\]{}「」『』“”‘’：？！]+/g,
+  // Quoted/backticked Windows drive paths (may contain spaces, e.g. `D:\My Project\index.html`)
+  new RegExp('(?<=["\'`])([A-Za-z]:[\\\\/][^"\'`<>|\\r\\n]+?)(?=["\'`])', 'gu'),
+  // Unquoted Windows drive paths (Unicode lookbehind avoids `选项A:/foo`)
+  new RegExp(`(?<![\\p{L}\\p{N}_])[A-Za-z]:[\\\\/][^${PATH_STOP}]+`, 'gu'),
+  // Unquoted POSIX absolute paths with file extension (Unicode lookbehind avoids splitting Chinese dirs in `d:/5/新建文件夹/a.js`)
+  new RegExp(`(?<![\\p{L}\\p{N}_:/.\\\\-])\\/(?:[^${PATH_STOP}]+\\/)+[^${PATH_STOP}]+\\.[A-Za-z0-9]{1,8}`, 'gu'),
+  // Explicit relative paths `./...` or `../...`
+  new RegExp(`(?<![\\p{L}\\p{N}_:/\\\\])\\.{1,2}\\/[^${PATH_STOP}]+`, 'gu'),
 ]
+
+function cleanCitedPath(rawPath) {
+  let path = String(rawPath ?? '').trim()
+  // Strip CJK prose glued directly after an ASCII extension or `:line`/`#L` citation (e.g. `D:\work\a.md:42已验证`)
+  path = path.replace(/(\.[A-Za-z0-9]{1,8})(?::\d+(?:-\d+)?|#L\d+(?:-L?\d+)?)?[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef].*$/i, '$1')
+  // Strip trailing line/column citations like `:42`, `:42-60`, `#L12-L20`
+  path = path.replace(/(?::\d+(?:-\d+)?|#L\d+(?:-L?\d+)?)+$/i, '')
+  // Strip trailing punctuation / markdown emphasis
+  path = path.replace(/[.,;:*~`]+$/, '')
+  return path
+}
 
 /** Every file path a verdict's prose points at, in reading order, deduplicated. */
 export function citedPaths(text) {
   const raw = typeof text === 'string' ? text : ''
-  const found = []
-  for (const pattern of PATH_PATTERNS) {
-    for (const match of raw.matchAll(pattern)) found.push(match[0].replace(/[.,;:]+$/, ''))
+  const occupied = []
+  // Mask out URLs (`http://...`, `https://...`) so their paths are never read as local files.
+  for (const url of raw.matchAll(/https?:\/\/[^\s"'`<>|，。；、）】()（）\[\]{}「」『』“”‘’？！]+/gi)) {
+    occupied.push([url.index, url.index + url[0].length])
   }
-  return [...new Set(found)]
+  const overlaps = (start, end) => occupied.some(([a, b]) => start < b && end > a)
+  const found = []
+  for (let pIndex = 0; pIndex < PATH_PATTERNS.length; pIndex += 1) {
+    const pattern = PATH_PATTERNS[pIndex]
+    for (const match of raw.matchAll(pattern)) {
+      const start = match.index
+      const end = start + match[0].length
+      if (overlaps(start, end)) continue
+      // Ignore HTTP API endpoints like `GET /api/v1/report.json`
+      if (pIndex === 2) {
+        const before = raw.slice(Math.max(0, start - 12), start)
+        if (/(?:^|[\s(「『“'`])(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+$/i.test(before)) continue
+      }
+      const cleaned = cleanCitedPath(match[1] ?? match[0])
+      if (cleaned === '') continue
+      occupied.push([start, end])
+      found.push({ start, path: cleaned })
+    }
+  }
+  found.sort((a, b) => a.start - b.start)
+  return [...new Set(found.map(item => item.path))]
 }
 
 /**
@@ -1728,7 +1957,7 @@ export function buildVerifierInput({ anchor, brief, contract, carried, selfRepor
       '开始收口：不要再用一整轮去铺新的面。优先把已有成果做成完整可用、彼此一致，缺口写进 left。',
     )
   }
-  if (openCritical.length > 0 && Number.isFinite(remaining) && openCritical.length > remaining) {
+  if (openCritical.length > 0 && remaining > 0 && Number.isFinite(remaining) && openCritical.length > remaining) {
     budget.push(
       `【缺口与预算】合同还有 ${openCritical.length} 条关键要求未满足（${openCritical.slice(0, 8).join('、')}${openCritical.length > 8 ? '…' : ''}），本轮之后只剩 ${remaining} 轮：一条一轮做不完。`,
       '把能一起做的条目合并进同一轮（可用 nextFocus.criterionIds 绑定多条未满足的关键要求），nextFocus 挑覆盖面最大的一组；做不完的如实写进 left，不要为了凑数把没做完的报成 met。',
@@ -1986,7 +2215,7 @@ export function foldRounds(state, event) {
       next = {
         goalId,
         objective,
-        roundsStarted: 0,
+        roundsStarted: Number.isSafeInteger(data.roundsStarted) ? data.roundsStarted : 0,
         turn: state.turn,
         rounds: [],
         initial: data.operation === 'create',
@@ -1996,13 +2225,14 @@ export function foldRounds(state, event) {
     }
     if (data.operation === 'create') next = { ...next, initial: true }
     // An audit's write-back is the goal saying what it made of a round: the
-    // objective it wrote (or the close it executed) belongs to the oldest round
-    // that ended cleanly and has not been judged yet. A round the person
-    // stopped is never judged, so it cannot inherit a later round's verdict.
+    // objective it wrote (or the close it executed) belongs to the newest round
+    // that ended cleanly and has not been judged yet (matching the newest
+    // prevents an earlier unaudited round from shifting every later verdict
+    // off by one).
     const judged = data.operation === 'edit' || data.operation === 'complete'
     if (!judged) return next
     if (data.operation === 'edit' && objective === state.objective) return next
-    const index = next.rounds.findIndex((round) => audited(round.ended) && round.verdict === undefined)
+    const index = next.rounds.findLastIndex((round) => audited(round.ended) && round.verdict === undefined)
     if (index < 0) return next
     const judgedRound = next.rounds[index]
     const verdict = verdictOf(data.operation, objective)
@@ -2039,41 +2269,45 @@ export function foldRounds(state, event) {
       verdict: undefined,
     }
     const rounds = state.rounds.filter((item) => Number(item.round) !== round || item.goalId !== goalId)
-    return { ...state, goalId, roundsStarted, rounds: [...rounds, record] }
+    const nextTurn = Number.isFinite(turn) && turn > state.turn ? turn : state.turn
+    return { ...state, goalId, roundsStarted, turn: nextTurn, rounds: [...rounds, record] }
   }
 
   if (event.type === 'turn/end') {
     const turn = Number(data.turn)
     const ended = String(data.reason?.kind ?? '')
     let next = state
-    if (state.initial === true && ended !== '') {
+    if (next.initial === true && ended !== '') {
       // `create_goal` runs inside the first human turn; that turn is round 0,
       // not a goal round. Keep it only as the one row a single-turn goal can
       // speak through. A `/goal` command creates before the turn, so its first
       // turn already carries a real goal round and must not grow a round 0.
-      const hasGoalRound = state.rounds.some((round) => Number(round?.round) >= 1)
-      const already = state.rounds.some((round) => Number(round?.round) === 0 && Number(round?.turn) === turn)
-      if (!hasGoalRound && !already && state.goalId !== '') {
+      const hasGoalRound = next.rounds.some((round) => Number(round?.round) >= 1)
+      const already = next.rounds.some((round) => Number(round?.round) === 0 && Number(round?.turn) === turn)
+      if (!hasGoalRound && !already && next.goalId !== '') {
+        const nextTurn = Number.isFinite(turn) && turn > next.turn ? turn : next.turn
         return {
-          ...state,
+          ...next,
+          turn: nextTurn,
           initial: false,
-          rounds: [...state.rounds, {
-            goalId: state.goalId,
+          rounds: [...next.rounds, {
+            goalId: next.goalId,
             round: 0,
             turn,
             ended,
-            objective: state.objective,
+            objective: next.objective,
             verdict: undefined,
           }],
         }
       }
-      next = { ...state, initial: false }
+      next = { ...next, initial: false }
     }
     // A turn that ended without a reason says nothing about how the round went.
     if (ended === '') return next
     const index = next.rounds.findIndex((round) => Number(round.turn) === turn && round.ended === '')
     if (index < 0) return next
-    return { ...next, rounds: next.rounds.with(index, { ...next.rounds[index], ended }) }
+    const nextTurn = Number.isFinite(turn) && turn > next.turn ? turn : next.turn
+    return { ...next, turn: nextTurn, rounds: next.rounds.with(index, { ...next.rounds[index], ended }) }
   }
 
   return state

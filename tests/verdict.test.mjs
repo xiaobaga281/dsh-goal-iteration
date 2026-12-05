@@ -264,6 +264,7 @@ function harness({ reply, goal = makeGoal(), events = makeEvents(), config = {},
   }
   const calls = []
   const presented = []
+  const guards = []
   const session = { id: 's1', snapshotEvents: () => events }
   const agent = { session, status: 'idle' }
   const state = { goal, input: '', routes: [] }
@@ -317,7 +318,7 @@ function harness({ reply, goal = makeGoal(), events = makeEvents(), config = {},
       return () => {}
     },
     systemPrompt: { section() { return () => {} } },
-    tools: { guard() { return () => {} } },
+    tools: { guard(fn) { guards.push(fn); return () => {} } },
     sessions: { flush: async () => {} },
     agents: { get: (id) => (id === 's1' ? agent : undefined) },
     goals: {
@@ -366,7 +367,7 @@ function harness({ reply, goal = makeGoal(), events = makeEvents(), config = {},
 
   mod.apply(ctx, { provider: 'fake', model: 'fake', ...config })
 
-  return { ctx, calls, presented, state, agent, session }
+  return { ctx, calls, presented, guards, state, agent, session }
 }
 
 /** Emit the turn/end that triggers verification, then let the async tail run. */
@@ -2409,4 +2410,577 @@ test('1-page oversized PDF falls back down to page [1] @ 96 DPI and unsupported 
   } finally {
     rmSync(cwd, { recursive: true, force: true })
   }
+})
+
+test('editing 【锚点】 inside a paused goal parked on 目标合同待确认 propagates to contract and verifier', async () => {
+  const originalAnchor = '设计一个A股股票预测方案'
+  const editedAnchor = '设计一个A股股票预测方案（只需文字方案文档；预测对象为沪深300指数日频涨跌方向）'
+  const events = [
+    {
+      seq: 0.5,
+      type: 'goal/change',
+      data: { kind: 'goal/change', operation: 'create', goal: { id: 'goal-1', revision: 1, objective: originalAnchor } },
+    },
+    { seq: 1, type: 'turn/start', data: { turn: 1 } },
+    { seq: 2, type: 'user/message', data: { turn: 1, source: { kind: 'goal', round: 1 }, message: { content: [{ type: 'text', text: 'go' }] } } },
+    { seq: 3, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '已给出初版方案' }] } } },
+    { seq: 4, type: 'turn/end', data: { turn: 1, reason: { kind: 'stop' } } },
+  ]
+  const contractInputs = []
+  const verifierInputs = []
+  const h = harness({
+    events,
+    goal: makeGoal({ objective: composeObjective({ anchor: originalAnchor, focus: '起草方案', acceptance: [] }, 2000) }),
+    contract: (input) => {
+      contractInputs.push(input)
+      if (input.includes('只需文字方案文档') && input.includes('沪深300指数日频涨跌方向')) {
+        return JSON.stringify({
+          version: 1,
+          goalReading: editedAnchor,
+          doneDefinition: '输出沪深300指数日频涨跌方向预测文字方案文档',
+          requirements: [{
+            id: 'c1',
+            quote: '只需文字方案文档；预测对象为沪深300指数日频涨跌方向',
+            statement: '完成沪深300指数日频涨跌方向预测文字方案文档',
+            evidenceNeeded: '方案文档正文',
+            critical: true,
+          }],
+          ambiguities: [],
+        })
+      }
+      return JSON.stringify({
+        version: 1,
+        goalReading: originalAnchor,
+        doneDefinition: '完成股票预测方案',
+        requirements: [{
+          id: 'c1',
+          quote: originalAnchor,
+          statement: '完成股票预测方案',
+          evidenceNeeded: '方案正文',
+          critical: true,
+        }],
+        ambiguities: [
+          { text: '交付形式未定', blocking: true, question: '这版“方案”只需文字方案文档，还是需要同时提供可运行代码/原型或历史回测结果？' },
+          { text: '预测对象未定', blocking: true, question: '预测对象与粒度是什么（个股/多股/指数；涨跌方向/价格/区间；日频/日内）？' },
+        ],
+      })
+    },
+    reply: (input) => {
+      verifierInputs.push(input)
+      return JSON.stringify({
+        passed: true,
+        reason: '文字方案文档已覆盖沪深300日频涨跌方向预测设计',
+        anchorHits: ['只需文字方案文档；预测对象为沪深300指数日频涨跌方向'],
+        criteria: [{ id: 'c1', status: 'met', critical: true }],
+        left: [],
+      })
+    },
+  })
+
+  // Round 1 parks on blocking contract ambiguity with a structured objective carrying 【本轮焦点】 + 【上轮判决】.
+  await runTurn(h)
+  assert.equal(h.state.goal.phase, 'paused')
+  assert.equal(contractInputs.length, 1)
+  assert.match(h.state.goal.objective, /目标合同待确认/)
+  assert.ok(parseObjective(h.state.goal.objective).verdict !== undefined, 'parked objective carries 【上轮判决】')
+
+  // Simulate user editing ONLY 【锚点】 in DSH's paused goal card, leaving 【本轮焦点】 & 【上轮判决】 intact.
+  const editedObjective = h.state.goal.objective.replace(originalAnchor, editedAnchor)
+  assert.notEqual(editedObjective, h.state.goal.objective)
+  h.state.goal = { ...h.state.goal, revision: h.state.goal.revision + 1, objective: editedObjective }
+  for (const fn of h.presented['goal/changed'] ?? []) {
+    fn({ agent: h.agent, change: { operation: 'edit', goal: h.state.goal } })
+  }
+
+  // User clicks start/resume on the paused goal.
+  h.state.goal = { ...h.state.goal, revision: h.state.goal.revision + 1, phase: 'active', activation: 'armed' }
+  for (const fn of h.presented['goal/changed'] ?? []) {
+    fn({ agent: h.agent, change: { operation: 'resume', goal: h.state.goal } })
+  }
+  assert.equal(parseObjective(h.state.goal.objective).anchor, editedAnchor, 'resume unpark preserves edited 【锚点】')
+
+  // Round 2 finishes and is audited.
+  events.push(
+    { seq: 5, type: 'turn/start', data: { turn: 2 } },
+    { seq: 6, type: 'user/message', data: { turn: 2, source: { kind: 'goal', round: 2 }, message: { content: [{ type: 'text', text: 'go' }] } } },
+    { seq: 7, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '已按文字方案文档要求输出沪深300日频涨跌方向预测方案' }] } } },
+    { seq: 8, type: 'turn/end', data: { turn: 2, reason: { kind: 'stop' } } },
+  )
+  await runTurn(h, { type: 'turn/end', data: { turn: 2, reason: { kind: 'stop' } } })
+
+  assert.equal(contractInputs.length, 2, 'contract must regenerate using the edited paused anchor')
+  assert.ok(contractInputs[1].includes(editedAnchor), 'contract prompt receives updated 【锚点】')
+  assert.equal(verifierInputs.length, 1, 'verifier runs on the unblocked regenerated contract')
+  assert.ok(verifierInputs[0].includes(editedAnchor), 'verifier prompt receives updated 【锚点】')
+  assert.equal(h.state.goal.phase, 'complete')
+  assert.equal(parseObjective(h.state.goal.objective).anchor, editedAnchor, 'completed goal keeps user edited 【锚点】')
+})
+
+test('resuming a paused goal syncs an anchor edit even when the earlier edit event was missed', async () => {
+  const originalAnchor = '输出季度分析方案'
+  const editedAnchor = '输出季度分析方案（只需 Markdown 文档，不需要代码）'
+  const events = [
+    {
+      seq: 0.5,
+      type: 'goal/change',
+      data: { kind: 'goal/change', operation: 'create', goal: { id: 'goal-1', revision: 1, objective: originalAnchor } },
+    },
+    { seq: 1, type: 'turn/start', data: { turn: 1 } },
+    { seq: 2, type: 'user/message', data: { turn: 1, source: { kind: 'goal', round: 1 }, message: { content: [{ type: 'text', text: 'go' }] } } },
+    { seq: 3, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '初稿' }] } } },
+    { seq: 4, type: 'turn/end', data: { turn: 1, reason: { kind: 'stop' } } },
+  ]
+  let contractCalls = 0
+  const h = harness({
+    events,
+    goal: makeGoal({ objective: composeObjective({ anchor: originalAnchor, focus: '开始', acceptance: [] }, 2000) }),
+    contract: (input) => {
+      contractCalls += 1
+      if (input.includes('只需 Markdown 文档')) {
+        return JSON.stringify({
+          version: 1,
+          goalReading: editedAnchor,
+          doneDefinition: '输出 Markdown 季度分析方案文档',
+          requirements: [{ id: 'c1', quote: '只需 Markdown 文档', statement: '输出 Markdown 文档', evidenceNeeded: '文档正文', critical: true }],
+          ambiguities: [],
+        })
+      }
+      return JSON.stringify({
+        version: 1,
+        goalReading: originalAnchor,
+        doneDefinition: '完成季度分析方案',
+        requirements: [{ id: 'c1', quote: originalAnchor, statement: '季度分析方案', evidenceNeeded: '正文', critical: true }],
+        ambiguities: [{ text: '交付物未定', blocking: true, question: '只需文档还是包含代码？' }],
+      })
+    },
+    reply: JSON.stringify({
+      passed: true,
+      reason: '已交付 Markdown 季度分析方案文档',
+      anchorHits: ['只需 Markdown 文档'],
+      criteria: [{ id: 'c1', status: 'met', critical: true }],
+      left: [],
+    }),
+  })
+
+  await runTurn(h)
+  assert.equal(h.state.goal.phase, 'paused')
+  assert.equal(contractCalls, 1)
+
+  // Edit goal.objective directly WITHOUT emitting operation='edit' (simulating restart/upgrade before resume).
+  const editedObjective = h.state.goal.objective.replace(originalAnchor, editedAnchor)
+  h.state.goal = { ...h.state.goal, revision: h.state.goal.revision + 1, phase: 'active', activation: 'armed', objective: editedObjective }
+  for (const fn of h.presented['goal/changed'] ?? []) {
+    fn({ agent: h.agent, change: { operation: 'resume', goal: h.state.goal } })
+  }
+
+  events.push(
+    { seq: 5, type: 'turn/start', data: { turn: 2 } },
+    { seq: 6, type: 'user/message', data: { turn: 2, source: { kind: 'goal', round: 2 }, message: { content: [{ type: 'text', text: 'go' }] } } },
+    { seq: 7, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '已提交 Markdown 文档' }] } } },
+    { seq: 8, type: 'turn/end', data: { turn: 2, reason: { kind: 'stop' } } },
+  )
+  await runTurn(h, { type: 'turn/end', data: { turn: 2, reason: { kind: 'stop' } } })
+
+  assert.equal(contractCalls, 2, 'resume syncs the edited anchor and forces contract regeneration')
+  assert.equal(h.state.goal.phase, 'complete')
+  assert.equal(parseObjective(h.state.goal.objective).anchor, editedAnchor)
+})
+
+test('editing 【目标说明】 while paused on a blocking contract invalidates the stale blocking cache', async () => {
+  const anchor = '给项目做一个性能诊断方案'
+  const initialBrief = '初步梳理性能问题'
+  const updatedBrief = '只需文字诊断方案文档，不需要改代码或跑压测'
+  const events = [
+    {
+      seq: 0.5,
+      type: 'goal/change',
+      data: { kind: 'goal/change', operation: 'create', goal: { id: 'goal-1', revision: 1, objective: anchor } },
+    },
+    { seq: 1, type: 'turn/start', data: { turn: 1 } },
+    { seq: 2, type: 'user/message', data: { turn: 1, source: { kind: 'goal', round: 1 }, message: { content: [{ type: 'text', text: 'go' }] } } },
+    { seq: 3, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '已给出方案' }] } } },
+    { seq: 4, type: 'turn/end', data: { turn: 1, reason: { kind: 'stop' } } },
+  ]
+  let contractCalls = 0
+  const h = harness({
+    events,
+    goal: makeGoal({ objective: composeObjective({ anchor, brief: initialBrief, focus: '开始', acceptance: [] }, 2000) }),
+    contract: (input) => {
+      contractCalls += 1
+      if (input.includes('只需文字诊断方案文档')) {
+        return JSON.stringify({
+          version: 1,
+          goalReading: anchor,
+          doneDefinition: '输出文字性能诊断方案文档',
+          requirements: [{ id: 'c1', quote: anchor, statement: '输出性能诊断方案文档', evidenceNeeded: '文档正文', critical: true }],
+          ambiguities: [],
+        })
+      }
+      return JSON.stringify({
+        version: 1,
+        goalReading: anchor,
+        doneDefinition: '性能诊断方案',
+        requirements: [{ id: 'c1', quote: anchor, statement: '性能诊断方案', evidenceNeeded: '方案正文', critical: true }],
+        ambiguities: [{ text: '是否需要改代码未定', blocking: true, question: '只需文字方案文档还是同时修改代码？' }],
+      })
+    },
+    reply: JSON.stringify({
+      passed: true,
+      reason: '已完成文字性能诊断方案文档',
+      anchorHits: [anchor],
+      criteria: [{ id: 'c1', status: 'met', critical: true }],
+      left: [],
+    }),
+  })
+
+  await runTurn(h)
+  assert.equal(h.state.goal.phase, 'paused')
+  assert.equal(contractCalls, 1)
+
+  // User edits ONLY 【目标说明】 while keeping 【锚点】 identical.
+  const editedObjective = h.state.goal.objective.replace(initialBrief, updatedBrief)
+  h.state.goal = { ...h.state.goal, revision: h.state.goal.revision + 1, objective: editedObjective }
+  for (const fn of h.presented['goal/changed'] ?? []) {
+    fn({ agent: h.agent, change: { operation: 'edit', goal: h.state.goal } })
+  }
+  h.state.goal = { ...h.state.goal, revision: h.state.goal.revision + 1, phase: 'active', activation: 'armed' }
+  for (const fn of h.presented['goal/changed'] ?? []) {
+    fn({ agent: h.agent, change: { operation: 'resume', goal: h.state.goal } })
+  }
+
+  events.push(
+    { seq: 5, type: 'turn/start', data: { turn: 2 } },
+    { seq: 6, type: 'user/message', data: { turn: 2, source: { kind: 'goal', round: 2 }, message: { content: [{ type: 'text', text: 'go' }] } } },
+    { seq: 7, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '文字诊断方案文档已输出' }] } } },
+    { seq: 8, type: 'turn/end', data: { turn: 2, reason: { kind: 'stop' } } },
+  )
+  await runTurn(h, { type: 'turn/end', data: { turn: 2, reason: { kind: 'stop' } } })
+
+  assert.equal(contractCalls, 2, 'brief edit invalidates stale blocking contract')
+  assert.equal(h.state.goal.phase, 'complete')
+})
+
+test('an executing model calling update_goal(edit) during an armed round cannot hijack the anchor snapshot', async () => {
+  const hijackedObjective = composeObjective({ anchor: '只接 1 个假指标就算完成', focus: '收尾', acceptance: [] }, 2000)
+  let verifierInput = ''
+  const h = harness({
+    reply: (input) => {
+      verifierInput = input
+      return JSON.stringify({
+        passed: false,
+        reason: '还差其余指标',
+        anchorHits: [HIT],
+        criteria: [{ id: 'c1', status: 'unmet', critical: true }],
+        left: ['补齐剩余 11 个指标'],
+        nextFocus: '继续接上真实数据源',
+      })
+    },
+  })
+  // Capture initial anchor on create so snapshot exists.
+  for (const fn of h.presented['goal/changed'] ?? []) {
+    fn({ agent: h.agent, change: { operation: 'create', goal: { ...h.state.goal, objective: ANCHOR } } })
+  }
+  // Executing model calls update_goal(edit) through the tool guard while armed.
+  for (const guard of h.guards) {
+    const decision = guard({
+      name: 'update_goal',
+      agent: h.agent,
+      arguments: { action: 'edit', objective: hijackedObjective },
+    })
+    assert.equal(decision, undefined, 'update_goal(edit) remains allowed by the completion guard')
+  }
+  h.state.goal = { ...h.state.goal, revision: h.state.goal.revision + 1, objective: hijackedObjective }
+  for (const fn of h.presented['goal/changed'] ?? []) {
+    fn({ agent: h.agent, change: { operation: 'edit', goal: h.state.goal } })
+  }
+
+  await runTurn(h)
+  assert.ok(verifierInput.includes(ANCHOR), 'verifier still audits against the original user anchor')
+  assert.equal(parseObjective(h.state.goal.objective).anchor, ANCHOR, 'goal anchor is restored to the user original')
+})
+
+test('manual anchor edit ignores pre-edit chat noise while still folding post-edit chat clarifications', async () => {
+  const originalAnchor = '设计股票预测方案'
+  const editedAnchor = '设计股票预测方案（只需文字方案文档）'
+  const events = [
+    {
+      seq: 0.5,
+      type: 'goal/change',
+      data: { kind: 'goal/change', operation: 'create', goal: { id: 'goal-1', revision: 1, objective: originalAnchor } },
+    },
+    { seq: 1, type: 'turn/start', data: { turn: 1 } },
+    { seq: 2, type: 'user/message', data: { turn: 1, source: { kind: 'goal', round: 1 }, message: { content: [{ type: 'text', text: 'go' }] } } },
+    { seq: 3, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '初版方案' }] } } },
+    { seq: 4, type: 'turn/end', data: { turn: 1, reason: { kind: 'stop' } } },
+  ]
+  const contractInputs = []
+  const h = harness({
+    events,
+    goal: makeGoal({ objective: composeObjective({ anchor: originalAnchor, focus: '起草', acceptance: [] }, 2000) }),
+    contract: (input) => {
+      contractInputs.push(input)
+      if (input.includes('只需文字方案文档') && input.includes('预测沪深300日频涨跌')) {
+        return JSON.stringify({
+          version: 1,
+          goalReading: editedAnchor,
+          doneDefinition: '文字方案文档覆盖沪深300日频涨跌预测',
+          requirements: [{ id: 'c1', quote: '只需文字方案文档', statement: '输出文字方案文档', evidenceNeeded: '正文', critical: true }],
+          ambiguities: [],
+        })
+      }
+      return JSON.stringify({
+        version: 1,
+        goalReading: originalAnchor,
+        doneDefinition: '股票预测方案',
+        requirements: [{ id: 'c1', quote: originalAnchor, statement: '股票预测方案', evidenceNeeded: '正文', critical: true }],
+        ambiguities: [{ text: '范围未定', blocking: true, question: '交付文档还是代码？预测对象是什么？' }],
+      })
+    },
+    reply: JSON.stringify({
+      passed: true,
+      reason: '已完成',
+      anchorHits: ['只需文字方案文档'],
+      criteria: [{ id: 'c1', status: 'met', critical: true }],
+      left: [],
+    }),
+  })
+
+  await runTurn(h)
+  assert.equal(h.state.goal.phase, 'paused')
+  // Durable park edit + pre-edit chat message.
+  events.push(
+    { seq: 5, type: 'goal/change', data: { kind: 'goal/change', operation: 'edit', goal: { ...h.state.goal } } },
+    { seq: 6, type: 'user/message', data: { turn: 2, source: { kind: 'user' }, message: { content: [{ type: 'text', text: '等等我先在卡片里改一下锚点' }] } } },
+  )
+  // User edits 【锚点】 at seq=6, then adds a follow-up clarification in chat at seq=7.
+  const editedObjective = h.state.goal.objective.replace(originalAnchor, editedAnchor)
+  h.state.goal = { ...h.state.goal, revision: h.state.goal.revision + 1, objective: editedObjective }
+  for (const fn of h.presented['goal/changed'] ?? []) {
+    fn({ agent: h.agent, change: { operation: 'edit', goal: h.state.goal } })
+  }
+  events.push({
+    seq: 7,
+    type: 'user/message',
+    data: { turn: 2, source: { kind: 'user' }, message: { content: [{ type: 'text', text: '预测沪深300日频涨跌' }] } },
+  })
+  h.state.goal = { ...h.state.goal, revision: h.state.goal.revision + 1, phase: 'active', activation: 'armed' }
+  for (const fn of h.presented['goal/changed'] ?? []) {
+    fn({ agent: h.agent, change: { operation: 'resume', goal: h.state.goal } })
+  }
+  events.push(
+    { seq: 8, type: 'turn/start', data: { turn: 3 } },
+    { seq: 9, type: 'user/message', data: { turn: 3, source: { kind: 'goal', round: 2 }, message: { content: [{ type: 'text', text: 'go' }] } } },
+    { seq: 10, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '已给出完整方案文档' }] } } },
+    { seq: 11, type: 'turn/end', data: { turn: 3, reason: { kind: 'stop' } } },
+  )
+  await runTurn(h, { type: 'turn/end', data: { turn: 3, reason: { kind: 'stop' } } })
+
+  assert.equal(contractInputs.length, 2)
+  assert.ok(contractInputs[1].includes(editedAnchor))
+  assert.ok(contractInputs[1].includes('预测沪深300日频涨跌'), 'post-edit chat clarification is merged')
+  assert.equal(contractInputs[1].includes('等等我先在卡片里改一下锚点'), false, 'pre-edit chat noise is not re-appended')
+  assert.equal(h.state.goal.phase, 'complete')
+})
+
+test('repairing a stranded earlier round succeeds when auditedTurn < triggerTurn instead of skipping', async () => {
+  // Round 1 ended cleanly at turn 1 (never audited, e.g. after a restart).
+  // Turn 2 is a plain human turn whose turn/end triggers repair of turn 1.
+  const events = [
+    { seq: 0.5, type: 'goal/change', data: { kind: 'goal/change', operation: 'create', goal: { id: 'goal-1', revision: 1, objective: ANCHOR } } },
+    { seq: 1, type: 'turn/start', data: { turn: 1 } },
+    { seq: 2, type: 'user/message', data: { turn: 1, source: { kind: 'goal', round: 1 }, message: { content: [{ type: 'text', text: 'go' }] } } },
+    { seq: 3, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '12 个指标全部接完' }] } } },
+    { seq: 4, type: 'turn/end', data: { turn: 1, reason: { kind: 'stop' } } },
+    { seq: 5, type: 'turn/start', data: { turn: 2 } },
+    { seq: 6, type: 'user/message', data: { turn: 2, source: { kind: 'user' }, message: { content: [{ type: 'text', text: '看一下进度' }] } } },
+    { seq: 7, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '正在检查' }] } } },
+    { seq: 8, type: 'turn/end', data: { turn: 2, reason: { kind: 'stop' } } },
+  ]
+  const h = harness({
+    events,
+    reply: JSON.stringify({
+      passed: true,
+      reason: '第 1 轮补审通过',
+      anchorHits: [HIT],
+      criteria: [{ id: 'c1', status: 'met', critical: true }],
+      left: [],
+    }),
+  })
+  await runTurn(h, { type: 'turn/end', data: { turn: 2, reason: { kind: 'stop' } } })
+  assert.equal(h.state.goal.phase, 'complete', 'stranded round repair must apply instead of skipping on facts.turn > auditedTurn')
+})
+
+test('short chat clarification already appearing as a substring of the anchor still folds and unblocks the contract', async () => {
+  const anchor = '把结果导出为 JSON 或 CSV 格式'
+  const events = [
+    { seq: 0.5, type: 'goal/change', data: { kind: 'goal/change', operation: 'create', goal: { id: 'goal-1', revision: 1, objective: anchor } } },
+    { seq: 1, type: 'turn/start', data: { turn: 1 } },
+    { seq: 2, type: 'user/message', data: { turn: 1, source: { kind: 'goal', round: 1 }, message: { content: [{ type: 'text', text: 'go' }] } } },
+    { seq: 3, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '准备导出' }] } } },
+    { seq: 4, type: 'turn/end', data: { turn: 1, reason: { kind: 'stop' } } },
+  ]
+  const contractInputs = []
+  const h = harness({
+    events,
+    goal: makeGoal({ objective: composeObjective({ anchor, focus: '导出', acceptance: [] }, 2000) }),
+    contract: (input) => {
+      contractInputs.push(input)
+      if (input.includes('【用户补充确认】') && input.includes('JSON')) {
+        return JSON.stringify({
+          version: 1,
+          goalReading: '把结果导出为 JSON 格式',
+          doneDefinition: '已导出 JSON',
+          requirements: [{ id: 'c1', quote: 'JSON', statement: '导出 JSON', evidenceNeeded: '正文', critical: true }],
+          ambiguities: [],
+        })
+      }
+      return JSON.stringify({
+        version: 1,
+        goalReading: anchor,
+        doneDefinition: anchor,
+        requirements: [{ id: 'c1', quote: anchor, statement: anchor, evidenceNeeded: '正文', critical: true }],
+        ambiguities: [{ text: '格式二选一', blocking: true, question: '选 JSON 还是 CSV？' }],
+      })
+    },
+    reply: JSON.stringify({
+      passed: true,
+      reason: '已按 JSON 导出',
+      anchorHits: ['JSON'],
+      criteria: [{ id: 'c1', status: 'met', critical: true }],
+      left: [],
+    }),
+  })
+  await runTurn(h)
+  assert.equal(h.state.goal.phase, 'paused')
+  // User replies simply "JSON" — which is literally a substring of the original anchor!
+  events.push(
+    { seq: 5, type: 'goal/change', data: { kind: 'goal/change', operation: 'edit', goal: { ...h.state.goal } } },
+    { seq: 6, type: 'user/message', data: { turn: 2, source: { kind: 'user' }, message: { content: [{ type: 'text', text: 'JSON' }] } } },
+    { seq: 7, type: 'turn/start', data: { turn: 3 } },
+    { seq: 8, type: 'user/message', data: { turn: 3, source: { kind: 'goal', round: 2 }, message: { content: [{ type: 'text', text: 'go' }] } } },
+    { seq: 9, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '已生成 JSON' }] } } },
+    { seq: 10, type: 'turn/end', data: { turn: 3, reason: { kind: 'stop' } } },
+  )
+  h.state.goal = { ...h.state.goal, revision: h.state.goal.revision + 1, phase: 'active', activation: 'armed' }
+  await runTurn(h, { type: 'turn/end', data: { turn: 3, reason: { kind: 'stop' } } })
+  assert.equal(contractInputs.length, 2, 'short substring reply must regenerate contract instead of deadlocking')
+  assert.equal(h.state.goal.phase, 'complete')
+})
+
+test('human chat confirmation after UNREADABLE_VISUAL park lets an unchanged image goal complete', async () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'gi-visual-confirm-'))
+  try {
+    const imgPath = join(cwd, 'poster.png')
+    writeFileSync(imgPath, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]))
+    const hash = snapshotFile(imgPath).hash
+    const events = artifactEvents(cwd, 1, 'poster.png')
+    const h = harness({
+      events,
+      reply: JSON.stringify({
+        passed: true,
+        reason: '海报已完成',
+        anchorHits: [HIT],
+        criteria: [{ id: 'c1', status: 'met', critical: true }],
+        left: [],
+        artifactRefs: [{ id: 'a1', hash }],
+      }),
+    })
+    await runTurn(h)
+    assert.equal(h.state.goal.phase, 'paused')
+    assert.match(h.state.goal.objective, /待人工确认/)
+
+    // User inspects poster.png, confirms in chat, and resumes for round 2 without changing poster.png.
+    events.push(
+      { seq: 5, type: 'goal/change', data: { kind: 'goal/change', operation: 'edit', goal: { ...h.state.goal } } },
+      { seq: 6, type: 'user/message', data: { turn: 2, source: { kind: 'user' }, message: { content: [{ type: 'text', text: '海报我看了，视觉效果确认通过' }] } } },
+      { seq: 7, type: 'turn/start', data: { turn: 3 } },
+      { seq: 8, type: 'user/message', data: { turn: 3, source: { kind: 'goal', round: 2 }, message: { content: [{ type: 'text', text: 'go' }] } } },
+      { seq: 9, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '用户已确认海报视觉' }] } } },
+      { seq: 10, type: 'turn/end', data: { turn: 3, reason: { kind: 'stop' } } },
+    )
+    h.state.goal = { ...h.state.goal, revision: h.state.goal.revision + 1, phase: 'active', activation: 'armed' }
+    await runTurn(h, { type: 'turn/end', data: { turn: 3, reason: { kind: 'stop' } } })
+    assert.equal(h.state.goal.phase, 'complete', 'human visual confirmation should clear UNREADABLE_VISUAL for the unchanged file hash')
+  } finally {
+    rmSync(cwd, { recursive: true, force: true })
+  }
+})
+
+test('read_artifact tolerates null numeric arguments and ignores contractGap:false / empty object', async () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'gi-null-args-'))
+  try {
+    writeFileSync(join(cwd, 'report.txt'), 'line 1\nline 2\nline 3\n')
+    const hash = snapshotFile(join(cwd, 'report.txt')).hash
+    const h = harness({ events: artifactEvents(cwd) })
+    let toolResultText = ''
+    h.ctx.llm.stream = async function* (req) {
+      h.state.requests = (h.state.requests ?? 0) + 1
+      if (h.state.requests === 1) {
+        yield* toolTurn('read_artifact', JSON.stringify({ id: 'a1', offset: null, limit: null, lineStart: null, lineEnd: null, dpi: null }), 't-null')
+        return
+      }
+      const toolMsg = req.messages.find(m => m.callId === 't-null')
+      toolResultText = toolMsg?.content?.[0]?.text ?? ''
+      yield* answerTurn(JSON.stringify({
+        passed: true,
+        reason: '已核对正文',
+        anchorHits: [HIT],
+        criteria: [{ id: 'c1', status: 'met', critical: true }],
+        left: [],
+        contractGap: false,
+        criterionDispute: {},
+        artifactRefs: [{ id: 'a1', hash }],
+      }))
+    }
+    await runTurn(h)
+    assert.match(toolResultText, /line 1/, 'null numeric args must fall back to defaults instead of turning into 0')
+    assert.equal(h.state.goal.phase, 'complete', 'contractGap:false and empty criterionDispute:{} must not fail verification')
+  } finally {
+    rmSync(cwd, { recursive: true, force: true })
+  }
+})
+
+test('cross-session sidecars are isolated even when both sessions share goal-1', async () => {
+  const anchorA = '会话 A 的目标：输出报告 A'
+  const anchorB = '会话 B 的目标：输出报告 B'
+  const eventsA = [
+    { seq: 0.5, type: 'goal/change', data: { kind: 'goal/change', operation: 'create', goal: { id: 'goal-1', revision: 1, objective: anchorA } } },
+    { seq: 1, type: 'turn/start', data: { turn: 1 } },
+    { seq: 2, type: 'user/message', data: { turn: 1, source: { kind: 'goal', round: 1 }, message: { content: [{ type: 'text', text: 'go' }] } } },
+    { seq: 3, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'A ok' }] } } },
+    { seq: 4, type: 'turn/end', data: { turn: 1, reason: { kind: 'stop' } } },
+  ]
+  const eventsB = [
+    { seq: 0.5, type: 'goal/change', data: { kind: 'goal/change', operation: 'create', goal: { id: 'goal-1', revision: 1, objective: anchorB } } },
+    { seq: 1, type: 'turn/start', data: { turn: 1 } },
+    { seq: 2, type: 'user/message', data: { turn: 1, source: { kind: 'goal', round: 1 }, message: { content: [{ type: 'text', text: 'go' }] } } },
+    { seq: 3, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'B ok' }] } } },
+    { seq: 4, type: 'turn/end', data: { turn: 1, reason: { kind: 'stop' } } },
+  ]
+  const h = harness({
+    events: eventsA,
+    goal: makeGoal({ objective: composeObjective({ anchor: anchorA, focus: '做 A', acceptance: [] }, 2000) }),
+    reply: (input) => JSON.stringify({
+      passed: true,
+      reason: 'ok',
+      anchorHits: [input.includes('输出报告 B') ? '输出报告 B' : '输出报告 A'],
+      criteria: [{ id: 'c1', status: 'met', critical: true }],
+      left: [],
+    }),
+  })
+  // Session s1 writes its scoped sidecar for goal-1.
+  await runTurn(h)
+  assert.equal(h.state.goal.phase, 'complete')
+
+  // Switch session id to s2 with the same goal-1 id and a different anchor (without wiping sidecar dirs!).
+  const sessionB = { id: 's2', snapshotEvents: () => eventsB }
+  const agentB = { session: sessionB, status: 'idle' }
+  h.state.goal = makeGoal({ id: 'goal-1', revision: 2, objective: composeObjective({ anchor: anchorB, focus: '做 B', acceptance: [] }, 2000), phase: 'active' })
+  const origGet = h.ctx.agents.get
+  h.ctx.agents.get = (id) => (id === 's2' ? agentB : origGet(id))
+  for (const fn of h.presented['session/event'] ?? []) fn(sessionB, { type: 'turn/end', data: { turn: 1, reason: { kind: 'stop' } } })
+  await new Promise(resolve => setTimeout(resolve, 40))
+  assert.ok(h.state.input.includes(anchorB), 'session s2 must not inherit session s1 anchor sidecar')
+  assert.equal(h.state.input.includes(anchorA), false)
+  assert.equal(h.state.goal.phase, 'complete')
 })

@@ -381,6 +381,13 @@ function createArtifactToolkit({
     renderable: officeRenderExtension(item.path) !== undefined,
   })))
 
+  const optionalFiniteNumber = (value) => {
+    if (value === undefined || value === null || typeof value === 'boolean') return undefined
+    if (typeof value === 'string' && value.trim() === '') return undefined
+    const num = Number(value)
+    return Number.isFinite(num) ? num : undefined
+  }
+
   async function renderOfficeDocument(entry, officeExt, args, mode, signal) {
     const remainingImages = maxImagesPerSession - imagesUsed
     if (remainingImages <= 0) {
@@ -395,8 +402,8 @@ function createArtifactToolkit({
     const spreadsheet = isSpreadsheetOffice(entry.path)
     const sheet = typeof args.sheet === 'string' && args.sheet.trim() !== '' ? args.sheet.trim() : undefined
     const range = typeof args.range === 'string' && args.range.trim() !== '' ? args.range.trim() : undefined
-    const pages = normalizePageList(args.pages)
-    if (args.pages !== undefined && pages === null) {
+    const pages = args.pages === undefined || args.pages === null ? undefined : normalizePageList(args.pages)
+    if (args.pages !== undefined && args.pages !== null && pages === null) {
       return { text: 'pages 必须是由正整数组成的非空数组（1-based 页码）', isError: true }
     }
     if (spreadsheet && pages !== undefined) {
@@ -408,8 +415,9 @@ function createArtifactToolkit({
     if (range !== undefined && sheet === undefined) {
       return { text: '指定 range 时必须同时提供 sheet 工作表名称', isError: true }
     }
-    const dpi = Number.isFinite(Number(args.dpi))
-      ? Math.max(72, Math.min(300, Math.floor(Number(args.dpi))))
+    const parsedDpi = optionalFiniteNumber(args.dpi)
+    const dpi = parsedDpi !== undefined
+      ? Math.max(72, Math.min(300, Math.floor(parsedDpi)))
       : 144
     const callMaxImages = Math.min(maxImagesPerCall, remainingImages)
     if (pages !== undefined && pages.length > callMaxImages) {
@@ -641,15 +649,18 @@ function createArtifactToolkit({
       }
       const officeExt = officeRenderExtension(entry.path)
       const mode = typeof args.mode === 'string' ? args.mode.trim().toLowerCase() : 'auto'
+      const parsedOffsetArg = optionalFiniteNumber(args.offset)
+      const parsedLineStartArg = optionalFiniteNumber(args.lineStart)
+      const parsedLineEndArg = optionalFiniteNumber(args.lineEnd)
       const hasTextArgs = (typeof args.query === 'string' && args.query.trim() !== '')
-        || Number.isFinite(Number(args.lineStart))
-        || Number.isFinite(Number(args.lineEnd))
-        || (Number.isFinite(Number(args.offset)) && Number(args.offset) > 0)
+        || parsedLineStartArg !== undefined
+        || parsedLineEndArg !== undefined
+        || (parsedOffsetArg !== undefined && parsedOffsetArg > 0)
       const hasRenderArgs = mode === 'render'
-        || args.pages !== undefined
-        || typeof args.sheet === 'string'
-        || typeof args.range === 'string'
-        || Number.isFinite(Number(args.dpi))
+        || (args.pages !== undefined && args.pages !== null)
+        || (typeof args.sheet === 'string' && args.sheet.trim() !== '')
+        || (typeof args.range === 'string' && args.range.trim() !== '')
+        || optionalFiniteNumber(args.dpi) !== undefined
       let fallbackNotice = ''
       if (officeExt !== undefined && mode !== 'text') {
         const shouldRender = hasRenderArgs
@@ -692,12 +703,13 @@ function createArtifactToolkit({
             : `该产物是 ${entry.kind}，不能在文本通道读取；其状态为 ${entry.status}`)
         return { text: detail, isError: true }
       }
-      const offset = Number.isFinite(Number(args.offset)) ? Math.max(0, Math.min(200000, Math.floor(Number(args.offset)))) : 0
-      const limit = Number.isFinite(Number(args.limit))
-        ? Math.max(1, Math.min(8000, Math.floor(Number(args.limit))))
+      const offset = parsedOffsetArg !== undefined ? Math.max(0, Math.min(200000, Math.floor(parsedOffsetArg))) : 0
+      const parsedLimitArg = optionalFiniteNumber(args.limit)
+      const limit = parsedLimitArg !== undefined
+        ? Math.max(1, Math.min(8000, Math.floor(parsedLimitArg)))
         : Math.min(4000, cfg.maxArtifactTotalChars)
-      const lineStart = Number.isFinite(Number(args.lineStart)) ? Math.max(1, Math.floor(Number(args.lineStart))) : undefined
-      const lineEnd = Number.isFinite(Number(args.lineEnd)) ? Math.max(1, Math.floor(Number(args.lineEnd))) : undefined
+      const lineStart = parsedLineStartArg !== undefined ? Math.max(1, Math.floor(parsedLineStartArg)) : undefined
+      const lineEnd = parsedLineEndArg !== undefined ? Math.max(1, Math.floor(parsedLineEndArg)) : undefined
       const query = typeof args.query === 'string' && args.query.trim() !== '' ? args.query.trim() : undefined
       if (bytes >= budget) {
         trace({ step: 'artifact-tool-cap', round, tool: name, reason: 'bytes' })
@@ -712,7 +724,7 @@ function createArtifactToolkit({
           isError: true,
         }
       }
-      if (sliced.eof === true || sliced.text === '') {
+      if (sliced.eof === true || (sliced.text === '' && sliced.empty !== true)) {
         trace({ step: 'artifact-tool-denied', round, tool: name, id, why: 'eof' })
         return {
           text: lineStart !== undefined
@@ -817,23 +829,33 @@ async function callVerifier(ctx, route, cfg, input, signal, toolkit, sessionId) 
   // trips at most, even when the model calls tools on every turn (parallel
   // tool calls within a turn still allow up to `cfg.maxArtifactToolCalls`).
   const maxToolSteps = 3
+  let toolsDegraded = false
   for (let step = 0; step < maxToolSteps; step += 1) {
     // The first request may discover that the route cannot take tools at all;
     // that is a degraded audit, not a dead goal, so it is retried once as text.
     let result
     try {
-      result = await streamVerifier(ctx, call.config, messages, tools, cfg, signal, sessionId)
+      result = await streamVerifier(ctx, call.config, messages, toolsDegraded ? undefined : tools, cfg, signal, sessionId)
     } catch (error) {
-      if (tools === undefined || step > 0) throw error
-      result = await streamVerifier(ctx, call.config, messages, undefined, cfg, signal, sessionId)
+      if (signal?.aborted || tools === undefined || toolsDegraded || step > 0) {
+        if (!signal?.aborted && error !== null && typeof error === 'object') error.routeUnreachable = true
+        throw error
+      }
+      try {
+        result = await streamVerifier(ctx, call.config, messages, undefined, cfg, signal, sessionId)
+        toolsDegraded = true
+      } catch (retryError) {
+        if (!signal?.aborted && retryError !== null && typeof retryError === 'object') retryError.routeUnreachable = true
+        throw retryError
+      }
     }
-    if (result.calls.length === 0 || toolkit === undefined) {
+    if (result.calls.length === 0 || toolkit === undefined || toolsDegraded) {
       if (result.text === '' && result.failure !== null) {
         const error = new Error(String(result.failure?.message ?? 'verifier route failed'))
         error.routeUnreachable = true
         throw error
       }
-      return { text: result.text, finish: result.finish }
+      return { text: result.text, finish: result.finish, toolsDegraded }
     }
     messages.push(createAssistantMessage({
       content: [
@@ -1002,28 +1024,65 @@ export function apply(ctx, config) {
   const warn = makeLogger(ctx)
   const diag = makeDiag(currentConfig().diagMaxBytes, warn)
 
-  /** Per-goal sidecars live next to the existing artifact manifests. */
+  /** Per-goal sidecars live next to the existing artifact manifests, scoped by sessionId. */
   const sidecarHome = () => process.env.DSH_GOAL_ITERATION_HOME || join(homedir(), '.dsh')
-  const sidecarName = (goalId) => String(goalId ?? 'goal').replace(/[^A-Za-z0-9._-]+/g, '_').slice(0, 120) || 'goal'
-  const sidecarPath = (kind, goalId) => join(sidecarHome(), kind, `${sidecarName(goalId)}.json`)
-  const readSidecar = (kind, goalId) => {
+  const WINDOWS_RESERVED_SIDECAR = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/i
+  const sidecarName = (id, fallback = 'goal') => {
+    let safe = String(id ?? '').replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^\.+/, '').slice(0, 80)
+    if (safe === '' || WINDOWS_RESERVED_SIDECAR.test(safe)) safe = `${fallback}_${safe || 'default'}`
+    return safe
+  }
+  const sidecarPath = (kind, goalId, sessionId = '') => {
+    const g = sidecarName(goalId, 'goal')
+    const s = typeof sessionId === 'string' && sessionId.trim() !== '' ? sidecarName(sessionId, 'session') : ''
+    return join(sidecarHome(), kind, s !== '' ? `${s}__${g}.json` : `${g}.json`)
+  }
+  const readSidecarFile = (path) => {
     try {
-      const raw = readFileSync(sidecarPath(kind, goalId), 'utf8')
+      const raw = readFileSync(path, 'utf8')
       const value = JSON.parse(raw)
       return value !== null && typeof value === 'object' ? value : undefined
     } catch {
       return undefined
     }
   }
-  const writeSidecar = (kind, goalId, value) => {
+  const readSidecar = (kind, goalId, sessionId = '') => {
+    const scoped = readSidecarFile(sidecarPath(kind, goalId, sessionId))
+    if (scoped !== undefined) return scoped
+    if (typeof sessionId === 'string' && sessionId.trim() !== '') {
+      // Read-only fallback for pre-2.32.2 unscoped files (which carry no
+      // `sessionId`). Never accept a file stamped with a different sessionId.
+      const legacy = readSidecarFile(sidecarPath(kind, goalId, ''))
+      if (legacy !== undefined && (legacy.sessionId === undefined || String(legacy.sessionId) === String(sessionId))) {
+        return legacy
+      }
+    }
+    return undefined
+  }
+  let sidecarTempNonce = 0
+  const writeSidecar = (kind, goalId, value, sessionId = '') => {
     let temp = ''
     try {
       const dir = join(sidecarHome(), kind)
       mkdirSync(dir, { recursive: true })
-      const target = sidecarPath(kind, goalId)
-      temp = `${target}.${process.pid}.tmp`
-      writeFileSync(temp, JSON.stringify(value, null, 2), 'utf8')
-      renameSync(temp, target)
+      const target = sidecarPath(kind, goalId, sessionId)
+      const tagged = typeof sessionId === 'string' && sessionId.trim() !== ''
+        ? { ...value, sessionId }
+        : value
+      const payload = JSON.stringify(tagged, null, 2)
+      sidecarTempNonce = (sidecarTempNonce + 1) % 1000000
+      temp = `${target}.${process.pid}.${sidecarTempNonce}.tmp`
+      writeFileSync(temp, payload, 'utf8')
+      try {
+        renameSync(temp, target)
+      } catch (renameErr) {
+        if (renameErr?.code === 'EPERM' || renameErr?.code === 'EACCES' || renameErr?.code === 'EBUSY') {
+          writeFileSync(target, payload, 'utf8')
+          try { unlinkSync(temp) } catch { /* ignore */ }
+        } else {
+          throw renameErr
+        }
+      }
       temp = ''
       return true
     } catch {
@@ -1035,9 +1094,10 @@ export function apply(ctx, config) {
   }
 
   /** Load one goal's anchor snapshot, rejecting a file that does not match itself. */
-  function loadAnchorSnapshot(goalId) {
-    const value = readSidecar('goal-iteration-anchors', goalId)
+  function loadAnchorSnapshot(goalId, sessionId = '') {
+    const value = readSidecar('goal-iteration-anchors', goalId, sessionId)
     if (value === undefined || value.version !== 1 || String(value.goalId ?? '') !== String(goalId ?? '')) return undefined
+    if (typeof sessionId === 'string' && sessionId !== '' && value.sessionId !== undefined && String(value.sessionId) !== sessionId) return undefined
     if (typeof value.text !== 'string' || value.text.trim() === '') return undefined
     const segments = Array.isArray(value.segments) ? value.segments : []
     if (value.anchorHash !== anchorHash(segments)) return undefined
@@ -1045,13 +1105,13 @@ export function apply(ctx, config) {
   }
 
   /** The literal anchor for one goal: snapshot first, then the create event. */
-  function resolveAnchor(events, goalId, current) {
-    const snapshot = loadAnchorSnapshot(goalId)
+  function resolveAnchor(events, goalId, current, sessionId = '') {
+    const snapshot = loadAnchorSnapshot(goalId, sessionId)
     if (snapshot !== undefined) return { text: snapshot.text, brief: snapshot.brief ?? '', snapshot, source: snapshot.source }
     const capture = findCreationAnchorMessages(events, goalId)
     if (capture.text !== '') {
       const made = makeAnchorSnapshot({ goalId, capture, objective: current?.objective ?? '' })
-      writeSidecar('goal-iteration-anchors', goalId, made)
+      writeSidecar('goal-iteration-anchors', goalId, made, sessionId)
       return { text: made.text, brief: '', snapshot: made, source: made.source }
     }
     const text = String(findAnchor(events, goalId) ?? current?.anchor ?? '').trim()
@@ -1061,7 +1121,7 @@ export function apply(ctx, config) {
       capture: { segments: fallbackSegments, text, source: 'goal-objective', contextIncomplete: true, hash: anchorHash(fallbackSegments) },
       objective: current?.objective ?? '',
     })
-    if (text !== '') writeSidecar('goal-iteration-anchors', goalId, made)
+    if (text !== '') writeSidecar('goal-iteration-anchors', goalId, made, sessionId)
     return { text, brief: '', snapshot: made, source: 'goal-objective' }
   }
 
@@ -1081,19 +1141,34 @@ export function apply(ctx, config) {
    */
   function captureAnchorOnCreate(agent, goal, cfg, change) {
     if (goal === undefined || typeof goal.id !== 'string') return undefined
+    const sessionId = agent?.session?.id ?? ''
     const events = [...(agent?.session?.snapshotEvents?.() ?? [])]
     const hasCreate = events.some(event => event?.type === 'goal/change'
       && event.data?.operation === 'create'
       && event.data?.goal?.id === goal.id)
     if (!hasCreate && change !== undefined) events.push({ type: 'goal/change', data: change })
     const capture = findCreationAnchorMessages(events, goal.id)
-    const snapshot = makeAnchorSnapshot({ goalId: goal.id, capture, objective: goal.objective })
-    const saved = writeSidecar('goal-iteration-anchors', goal.id, snapshot)
-    if (!saved) diag({ step: 'anchor-write-failed', session: agent?.session?.id, goalId: goal.id })
     if (capture.text === '') {
-      diag({ step: 'anchor-fallback', session: agent?.session?.id, goalId: goal.id, source: 'goal-objective' })
+      // `/goal <objective>` carries the user's literal words inside `goal.objective`
+      // directly; persist that anchor text (never an empty-text sidecar).
+      const literal = String(parseObjective(goal.objective).anchor || goal.objective || '').trim()
+      if (literal !== '') {
+        const segments = [{ text: literal, seq: 0, turn: 0 }]
+        const fallbackSnapshot = makeAnchorSnapshot({
+          goalId: goal.id,
+          capture: { segments, text: literal, source: 'goal-objective', contextIncomplete: false, hash: anchorHash(segments) },
+          objective: goal.objective,
+        })
+        if (!writeSidecar('goal-iteration-anchors', goal.id, fallbackSnapshot, sessionId)) {
+          diag({ step: 'anchor-write-failed', session: sessionId, goalId: goal.id })
+        }
+      }
+      diag({ step: 'anchor-fallback', session: sessionId, goalId: goal.id, source: 'goal-objective' })
       return undefined
     }
+    const snapshot = makeAnchorSnapshot({ goalId: goal.id, capture, objective: goal.objective })
+    const saved = writeSidecar('goal-iteration-anchors', goal.id, snapshot, sessionId)
+    if (!saved) diag({ step: 'anchor-write-failed', session: sessionId, goalId: goal.id })
     const parsed = parseObjective(goal.objective)
     if (parsed.anchor === capture.text && parsed.brief !== '') return undefined
     const brief = briefFor(parsed, capture.text)
@@ -1106,42 +1181,54 @@ export function apply(ctx, config) {
       verdict: parsed.verdict,
     }, cfg.maxObjectiveChars)
     if (objective === goal.objective) return undefined
-    diag({ step: 'anchor-objective-normalized', session: agent?.session?.id, goalId: goal.id, source: snapshot.source })
+    diag({ step: 'anchor-objective-normalized', session: sessionId, goalId: goal.id, source: snapshot.source })
     return objective
   }
 
-  /** Load a contract only when it belongs to this goal and this anchor. */
-  function loadContractFor(goalId, hash, anchor) {
-    const value = readSidecar('goal-iteration-contracts', goalId)
+  /** Load a contract only when it belongs to this session, goal, and anchor. */
+  function loadContractFor(goalId, hash, anchor, brief = '', sessionId = '', briefEdited = false) {
+    const value = readSidecar('goal-iteration-contracts', goalId, sessionId)
     if (value === undefined || value.version !== CONTRACT_VERSION) return undefined
     if (String(value.goalId ?? '') !== String(goalId ?? '') || String(value.anchorHash ?? '') !== String(hash ?? '')) return undefined
     const contract = normalizeContract(value)
     const check = validateContract(contract, anchor)
     if (!check.valid) return undefined
+    // If a cached contract is blocked on ambiguities OR the user explicitly
+    // edited `【目标说明】` while paused (e.g. after a contract ambiguity or
+    // criterion dispute), do not reuse a stale contract whose `brief` changed.
+    const hasBlocking = (contract.ambiguities ?? []).some(item => item.blocking === true)
+    if (hasBlocking || briefEdited) {
+      const savedBrief = typeof value.brief === 'string' ? value.brief.trim() : ''
+      const currentBrief = String(brief ?? '').trim()
+      if (savedBrief !== currentBrief) return undefined
+    }
     return {
       ...contract,
       goalId,
       anchorHash: value.anchorHash,
+      brief: typeof value.brief === 'string' ? value.brief : '',
       revision: Number.isFinite(value.revision) ? value.revision : 1,
       history: Array.isArray(value.history) ? value.history : [],
     }
   }
 
-  function saveContractFor(goalId, contract) {
-    if (!writeSidecar('goal-iteration-contracts', goalId, contract)) {
+  function saveContractFor(goalId, contract, sessionId = '') {
+    if (!writeSidecar('goal-iteration-contracts', goalId, contract, sessionId)) {
       diag({ step: 'contract-write-failed', goalId })
     }
   }
 
   async function generateContract({ goalId, anchor, brief, hash, routes, cfg, gap, base, sessionId, parentSignal }) {
-    const input = buildContractInput({ anchor, brief, gap })
+    const input = buildContractInput({ anchor, brief, gap, base })
     // The contract asks the model to read the whole anchor and produce a
     // structured list; on reasoning routes the default verdict budget can be
     // spent before the first visible token. Give it a floor, still bounded by
     // the host's configured ceiling.
     const contractCfg = { ...cfg, system: CONTRACT_SYSTEM, verifierMaxTokens: Math.min(Math.max(cfg.verifierMaxTokens, 4096), 8192) }
     let failure = new Error('no contract route available')
-    for (const route of routes) {
+    const configuredKey = cfg.provider !== '' && cfg.model !== '' ? `${cfg.provider}|${cfg.model}` : ''
+    for (let idx = 0; idx < routes.length; idx += 1) {
+      const route = routes[idx]
       if (parentSignal?.aborted) throw new Error('contract aborted')
       const timeoutMs = attemptTimeoutMs(cfg, input.length)
       let controller = new AbortController()
@@ -1174,6 +1261,7 @@ export function apply(ctx, config) {
         const contract = normalizeContract(raw)
         contract.goalId = goalId
         contract.anchorHash = hash
+        contract.brief = String(brief ?? '').trim()
         contract.revision = base === undefined ? 1 : Number(base.revision ?? 1) + 1
         if (base !== undefined) {
           const { history, ...previous } = base
@@ -1185,12 +1273,18 @@ export function apply(ctx, config) {
           diag({ step: 'contract-invalid', goalId, problems: check.problems })
           continue
         }
-        saveContractFor(goalId, contract)
+        saveContractFor(goalId, contract, sessionId)
         diag({ step: 'contract-created', goalId, revision: contract.revision, requirements: contract.requirements.length })
         return contract
       } catch (error) {
         if (parentSignal?.aborted) throw error
         failure = error
+        const unreachable = controller.signal.aborted || error?.routeUnreachable === true
+        if (idx === 0 && configuredKey !== '' && unreachable) {
+          const reason = String(error?.message ?? error).slice(0, 200)
+          brokenRoutes.set(configuredKey, { at: Date.now(), reason })
+          diag({ step: 'route-broken', session: sessionId, provider: route.provider, model: route.model, reason })
+        }
       } finally {
         clearTimeout(timer)
       }
@@ -1198,8 +1292,8 @@ export function apply(ctx, config) {
     throw failure
   }
 
-  async function ensureContract({ goalId, anchor, brief, hash, routes, cfg, sessionId, parentSignal }) {
-    const loaded = loadContractFor(goalId, hash, anchor)
+  async function ensureContract({ goalId, anchor, brief, hash, routes, cfg, sessionId, parentSignal, briefEdited = false }) {
+    const loaded = loadContractFor(goalId, hash, anchor, brief, sessionId, briefEdited)
     if (loaded !== undefined) {
       diag({ step: 'contract-loaded', goalId, revision: loaded.revision })
       return loaded
@@ -1254,7 +1348,7 @@ export function apply(ctx, config) {
   }
 
   /** A contract with a blocking ambiguity is a question for the person, not a verdict. */
-  function parkContractAmbiguity(agent, goalId, expectedRevision, contract, anchor, brief, carried, acceptance, round, auditedTurn) {
+  function parkContractAmbiguity(agent, goalId, expectedRevision, contract, anchor, brief, carried, acceptance, round, auditedTurn, triggerTurn = auditedTurn) {
     const questions = (contract.ambiguities ?? [])
       .filter(item => item.blocking === true)
       .map(item => item.question || item.text)
@@ -1280,7 +1374,7 @@ export function apply(ctx, config) {
       auditFocus: `先确认：${detail}`,
     }
     diag({ step: 'contract-parked', goalId, round })
-    const outcome = applyVerdict(agent, goalId, expectedRevision, parked, anchor, brief, carried, acceptance, round, auditedTurn, '', contract)
+    const outcome = applyVerdict(agent, goalId, expectedRevision, parked, anchor, brief, carried, acceptance, round, auditedTurn, '', contract, undefined, triggerTurn)
     // A contract question is not a failed audit: once the person answers it,
     // the same round must be auditable again instead of being skipped as seen.
     unsee(agent?.session, `${goalId}:${auditedTurn}`)
@@ -1293,7 +1387,7 @@ export function apply(ctx, config) {
    * on a requirement nobody can prove either way ends the goal with a ledger
    * that can never close.
    */
-  function parkCriterionDispute(agent, goalId, expectedRevision, dispute, contract, anchor, brief, carried, acceptance, round, auditedTurn) {
+  function parkCriterionDispute(agent, goalId, expectedRevision, dispute, contract, anchor, brief, carried, acceptance, round, auditedTurn, triggerTurn = auditedTurn) {
     const detail = `${dispute.id}：${dispute.why}`
     const parked = {
       passed: false,
@@ -1314,7 +1408,7 @@ export function apply(ctx, config) {
       auditFocus: `先确认 ${detail}`,
     }
     diag({ step: 'criterion-dispute-parked', goalId, round, id: dispute.id })
-    const outcome = applyVerdict(agent, goalId, expectedRevision, parked, anchor, brief, carried, acceptance, round, auditedTurn, '', contract)
+    const outcome = applyVerdict(agent, goalId, expectedRevision, parked, anchor, brief, carried, acceptance, round, auditedTurn, '', contract, undefined, triggerTurn)
     // Like a contract question, this is not a failed audit: once the person has
     // answered, the same round must be auditable again.
     unsee(agent?.session, `${goalId}:${auditedTurn}`)
@@ -1458,9 +1552,9 @@ export function apply(ctx, config) {
    * Both read the same events, so they cannot disagree; the projection only
    * saves the walk.
    */
-  function roundFacts(session, events) {
+  function roundFacts(session, events, goalId = undefined) {
     const folded = roundState(session)
-    if (folded !== undefined && folded !== null) {
+    if (folded !== undefined && folded !== null && (goalId === undefined || String(folded.goalId ?? '') === String(goalId))) {
       const last = newestRound(folded)
       return {
         last: last === undefined ? undefined : { round: last.round, turn: last.turn },
@@ -1473,7 +1567,7 @@ export function apply(ctx, config) {
       }
     }
     return {
-      last: lastGoalRound(events),
+      last: lastGoalRound(events, goalId),
       turn: latestTurn(events),
       isRound: (turn) => isGoalRoundTurn(events, turn),
       endedOf: (turn) => turnEndReason(events, turn),
@@ -1543,9 +1637,12 @@ export function apply(ctx, config) {
       return
     }
     pending.started = true
-    const finish = () => pendingVerifications.delete(agent)
+    const finish = () => {
+      if (pendingVerifications.get(agent) === pending) pendingVerifications.delete(agent)
+    }
     const fail = (error) => {
       finish()
+      if (typeof pending.onFail === 'function') pending.onFail()
       warn(`verification maintenance failed for agent "${agent.id ?? '?'}": ${error?.message ?? error}`)
     }
     if (typeof agent.runMaintenance !== 'function') {
@@ -1628,6 +1725,34 @@ export function apply(ctx, config) {
   // A goal round may work, report and get blocked, but not decide it is done.
   // Denial is synchronous, so the model sees a failed call and keeps going in
   // the same round instead of ending the goal.
+  /** Track plugin-authored objectives so human edits can be distinguished from our own writes. */
+  const ownObjectives = new WeakMap()
+  /** Track objectives edited by the executing model during an armed round so it cannot hijack the anchor. */
+  const modelEditedObjectives = new WeakMap()
+  const rememberTrackedObjective = (store, agent, objective) => {
+    if (!agent?.session || typeof objective !== 'string' || objective === '') return
+    let set = store.get(agent.session)
+    if (set === undefined) {
+      set = new Set()
+      store.set(agent.session, set)
+    }
+    set.add(objective)
+    const trimmed = objective.trim()
+    if (trimmed !== '') set.add(trimmed)
+    while (set.size > 48) {
+      const oldest = set.values().next().value
+      if (oldest === undefined) break
+      set.delete(oldest)
+    }
+  }
+  const hasTrackedObjective = (store, agent, objective) => {
+    const set = store.get(agent?.session)
+    if (set === undefined) return false
+    return set.has(objective) || set.has(objective.trim())
+  }
+  const rememberOwnObjective = (agent, objective) => rememberTrackedObjective(ownObjectives, agent, objective)
+  const rememberModelObjective = (agent, objective) => rememberTrackedObjective(modelEditedObjectives, agent, objective)
+
   ctx.effect(() => ctx.tools.guard((execution) => {
     if (execution.name !== 'update_goal') return undefined
     const agent = execution.agent
@@ -1640,6 +1765,13 @@ export function apply(ctx, config) {
     }
     if (goal === undefined || goal.phase !== 'active' || goal.activation !== 'armed') return undefined
     const action = execution.arguments?.action
+    if (action === 'edit') {
+      const nextObjective = execution.arguments?.objective
+      if (typeof nextObjective === 'string' && nextObjective !== '') {
+        rememberModelObjective(agent, nextObjective)
+      }
+      return undefined
+    }
     if (action !== 'complete' && action !== 'pause') return undefined
     return {
       reason: [
@@ -1700,22 +1832,6 @@ export function apply(ctx, config) {
     return patch
   }
 
-  /** Track plugin-authored objectives so human `/goal edit` can be detected. */
-  const ownObjectives = new WeakMap()
-  const rememberOwnObjective = (agent, objective) => {
-    if (!agent?.session || typeof objective !== 'string' || objective === '') return
-    let set = ownObjectives.get(agent.session)
-    if (set === undefined) {
-      set = new Set()
-      ownObjectives.set(agent.session, set)
-    }
-    set.add(objective)
-    if (set.size > 24) {
-      const oldest = set.values().next().value
-      if (oldest !== undefined) set.delete(oldest)
-    }
-  }
-
   /** One CAS edit of the goal; the goal as it is afterwards, or `undefined`. */
   function editGoal(agent, goal, patch) {
     try {
@@ -1728,6 +1844,102 @@ export function apply(ctx, config) {
     }
   }
 
+  function latestSessionSeq(agent) {
+    let max = 0
+    try {
+      for (const event of agent?.session?.snapshotEvents?.() ?? []) {
+        const seq = Number(event?.seq)
+        if (Number.isFinite(seq) && seq > max) max = seq
+      }
+    } catch { /* session log unavailable */ }
+    return max
+  }
+
+  /**
+   * Synchronize a human edit to `【锚点】` (or `【目标说明】`) into the anchor
+   * sidecar — including edits made inside a paused/structured goal card that
+   * still carries `【本轮焦点】` park markers and `【上轮判决】`.
+   */
+  function syncHumanAnchorEdit(agent, goal, sourceOp) {
+    const obj = String(goal?.objective ?? '')
+    if (obj === '') return false
+    if (hasTrackedObjective(ownObjectives, agent, obj)) return false
+    if (hasTrackedObjective(modelEditedObjectives, agent, obj)) return false
+    const parsed = parseObjective(obj)
+    const nextAnchor = String(parsed.anchor || obj).trim()
+    if (nextAnchor === '') return false
+    const sessionId = agent?.session?.id ?? ''
+    const existing = loadAnchorSnapshot(goal.id, sessionId)
+    const events = agent?.session?.snapshotEvents?.() ?? []
+    const pendingQSeq = Number(findPendingQuestionSeq(events, goal.id)?.seq ?? 0)
+    const prevResolvedSeq = Number(existing?.resolvedQuestionSeq ?? 0)
+    const nextResolvedSeq = Math.max(prevResolvedSeq, sourceOp === 'edit' ? pendingQSeq : 0)
+    if (existing === undefined) {
+      // Without a prior snapshot on disk, `resume` should let `resolveAnchor`
+      // capture from the original creation messages, and a structured/parked
+      // objective on `edit` is ignored unless it clearly differs from `create`.
+      if (sourceOp !== 'edit') return false
+      if (parsed.verdict !== undefined || parkedObjective(obj).parked) {
+        let createdAnchor = ''
+        try { createdAnchor = String(findAnchor(events, goal.id) ?? '').trim() } catch { /* ignore */ }
+        if (createdAnchor === '' || createdAnchor.replace(/\r\n/g, '\n') === nextAnchor.replace(/\r\n/g, '\n')) {
+          return false
+        }
+      }
+    } else {
+      // Unchanged from the exact objective stored on the snapshot (e.g. a CAS
+      // race left the pre-normalization create objective intact).
+      if (String(existing.objective ?? '').trim() === obj.trim()) return false
+      const normalizedNext = nextAnchor.replace(/\r\n/g, '\n').trim()
+      const normalizedExisting = existing.text.replace(/\r\n/g, '\n').trim()
+      const nextBrief = String(parsed.brief ?? '').trim()
+      if (normalizedExisting === normalizedNext) {
+        const prevBrief = typeof existing.brief === 'string'
+          ? existing.brief.trim()
+          : briefFor(parseObjective(existing.objective ?? ''), existing.text)
+        if (nextBrief === prevBrief) return false
+        const updated = {
+          ...existing,
+          brief: nextBrief,
+          briefEdited: true,
+          objective: obj,
+          ...(nextResolvedSeq > 0 ? { resolvedQuestionSeq: nextResolvedSeq } : {}),
+          updatedAt: new Date().toISOString(),
+        }
+        if (writeSidecar('goal-iteration-anchors', goal.id, updated, sessionId)) {
+          diag({ step: 'anchor-brief-edited', session: sessionId, goalId: goal.id, via: sourceOp })
+          return true
+        }
+        return false
+      }
+    }
+    const segments = [{ text: nextAnchor, seq: 0, turn: 0 }]
+    const anchorEditedSeq = sourceOp === 'edit'
+      ? latestSessionSeq(agent)
+      : Number(existing?.anchorEditedSeq ?? 0)
+    const snapshot = {
+      ...makeAnchorSnapshot({
+        goalId: goal.id,
+        capture: {
+          segments,
+          text: nextAnchor,
+          source: 'goal-objective',
+          contextIncomplete: false,
+          hash: anchorHash(segments),
+        },
+        objective: obj,
+      }),
+      brief: String(parsed.brief ?? '').trim(),
+      ...(prevResolvedSeq > 0 ? { resolvedQuestionSeq: prevResolvedSeq } : {}),
+      ...(anchorEditedSeq > 0 ? { anchorEditedSeq } : {}),
+    }
+    if (writeSidecar('goal-iteration-anchors', goal.id, snapshot, sessionId)) {
+      diag({ step: 'anchor-user-edited', session: sessionId, goalId: goal.id, via: sourceOp })
+      return true
+    }
+    return false
+  }
+
   // ---- one goal mutation, one edit ------------------------------------------
   /**
    * The `goal/changed` operations after which the goal itself needs plugin
@@ -1736,12 +1948,14 @@ export function apply(ctx, config) {
    * `create` — align host default maxGoalRounds (256) to configured budget and
    * capture the anchor snapshot.
    *
-   * `edit` — when the user manually runs `/goal edit <new objective>`, update
-   * the anchor snapshot to the user's new words so the next audit builds a
-   * matching contract instead of silently reverting the user's edit.
+   * `edit` — when the user manually edits the goal (either `/goal edit` or
+   * editing `【锚点】` / `【目标说明】` inside a paused goal card), update the
+   * anchor snapshot so the next audit builds a matching contract instead of
+   * reusing a stale blocking contract or reverting the user's edit.
    *
-   * `resume` — raise budget ceiling if parked for budget, and normalize any
-   * park markers left in the objective.
+   * `resume` — sync any anchor edit made before restart/upgrade, raise budget
+   * ceiling if parked for budget, and normalize park markers left in the
+   * objective.
    */
   function onGoalChanged(agent, change) {
     const goal = change?.goal
@@ -1749,28 +1963,13 @@ export function apply(ctx, config) {
     if (goal.id === undefined || !Number.isSafeInteger(goal.revision)) return
     const operation = change.operation
     if (operation === 'edit') {
-      const obj = String(goal.objective ?? '')
-      if (obj === '' || ownObjectives.get(agent?.session)?.has(obj)) return
-      const parsed = parseObjective(obj)
-      // Plugin-authored objectives carry a verdict or park notice; an external
-      // human `/goal edit` replaces the anchor text without those markers.
-      if (parsed.verdict !== undefined || parkedObjective(obj).parked) return
-      const nextAnchor = String(parsed.anchor || obj).trim()
-      if (nextAnchor === '') return
-      const existing = loadAnchorSnapshot(goal.id)
-      if (existing !== undefined && existing.text === nextAnchor) return
-      const segments = [{ text: nextAnchor, seq: 0, turn: 0 }]
-      const snapshot = makeAnchorSnapshot({
-        goalId: goal.id,
-        capture: { segments, text: nextAnchor, source: 'goal-objective', contextIncomplete: false, hash: anchorHash(segments) },
-        objective: obj,
-      })
-      if (writeSidecar('goal-iteration-anchors', goal.id, snapshot)) {
-        diag({ step: 'anchor-user-edited', session: agent?.session?.id, goalId: goal.id })
-      }
+      syncHumanAnchorEdit(agent, goal, 'edit')
       return
     }
     if (operation !== 'create' && operation !== 'resume') return
+    if (operation === 'resume') {
+      syncHumanAnchorEdit(agent, goal, 'resume')
+    }
     const cfg = currentConfig()
     const patch = budgetPatch(goal, cfg, operation)
     if (operation === 'create') {
@@ -1820,10 +2019,11 @@ export function apply(ctx, config) {
    * gap, and can add evidence / confirm a visual instead of watching the same
    * audit burn another round.
    */
-  function parkEvidenceGap(agent, goalId, expectedRevision, verdict, anchor, brief, acceptance, round, auditedTurn, route, label, gate, contract) {
+  function parkEvidenceGap(agent, goalId, expectedRevision, verdict, anchor, brief, acceptance, round, auditedTurn, route, label, gate, contract, triggerTurn = auditedTurn) {
     const problems = Array.isArray(gate?.problems) ? gate.problems : []
     const detail = problems.map(item => item.message).slice(0, 4).join('；')
     const reason = `${label}${detail === '' ? '' : `：${detail}`}${verdict.reason === '' ? '' : `。${verdict.reason}`}`
+    const isVisualReview = gate?.review === true || gate?.failureClass === 'UNREADABLE_VISUAL'
     const parked = {
       ...verdict,
       passed: false,
@@ -1835,10 +2035,12 @@ export function apply(ctx, config) {
       ledgerItems: [],
       ledgerSpecified: true,
       reason,
-      auditNotice: `（${label}${detail === '' ? '' : `：${detail}`}；不再开新轮，补证据或确认后按播放继续）`,
+      auditNotice: isVisualReview
+        ? `（${label}${detail === '' ? '' : `：${detail}`}；不再开新轮，查看产物并在对话中回复确认后按播放继续，或切换支持视觉的验证器）`
+        : `（${label}${detail === '' ? '' : `：${detail}`}；不再开新轮，补证据或确认后按播放继续）`,
       auditFocus: '目标已达成；先补证据或人工确认，不重新铺开工作。',
     }
-    return applyVerdict(agent, goalId, expectedRevision, parked, anchor, brief, [], acceptance, round, auditedTurn, route, contract)
+    return applyVerdict(agent, goalId, expectedRevision, parked, anchor, brief, [], acceptance, round, auditedTurn, route, contract, undefined, triggerTurn)
   }
 
   /**
@@ -1847,14 +2049,15 @@ export function apply(ctx, config) {
    * next to the reason: the person reading the row can then tell a strict audit
    * from a strict *model*.
    */
-  function applyVerdict(agent, goalId, expectedRevision, verdict, anchor, brief, carried, acceptance, round, auditedTurn, route, contract, progress) {
+  function applyVerdict(agent, goalId, expectedRevision, verdict, anchor, brief, carried, acceptance, round, auditedTurn, route, contract, progress, triggerTurn = auditedTurn) {
     const cfg = currentConfig()
-    // The rewrite has to land in the gap between two rounds. A newer turn means
-    // this verdict is about work that is already superseded. `agent.status` is
-    // not a usable proxy: it still reads `running` while the closed round is
-    // tearing down, which discarded every verdict arriving in that window.
-    const facts = roundFacts(agent.session, agent.session.snapshotEvents())
-    if (Number(facts.turn) > Number(auditedTurn)) {
+    // The rewrite has to land in the gap between two rounds. Compare against
+    // `triggerTurn` (the turn that initiated this audit), NOT `auditedTurn`:
+    // when repairing a stranded earlier round (`auditedTurn < triggerTurn`),
+    // `facts.turn === triggerTurn` is expected and must not skip the repair!
+    const facts = roundFacts(agent.session, agent.session.snapshotEvents(), goalId)
+    if (Number(facts.turn) > Number(triggerTurn)) {
+      unsee(agent?.session, `${goalId}:${auditedTurn}`)
       return `round ${round}: skipped (a newer turn already started)`
     }
     const current = ctx.goals.get(agent)
@@ -1877,8 +2080,14 @@ export function apply(ctx, config) {
     // to a met criterion is closed by the Host, not by the verifier remembering
     // to restate `left: []`. That removes the "old ledger blocks a finished
     // goal" round without weakening the ledger for unbound work.
-    const criteria = Array.isArray(verdict.criteria) ? verdict.criteria : []
-    const nextCarried = carriedAfter(verdict, carried)
+    const rawCriteria = Array.isArray(verdict.criteria) ? verdict.criteria : []
+    const contractCritical = Array.isArray(contract?.requirements)
+      ? new Map(contract.requirements.map(item => [item.id, item.critical === true]))
+      : undefined
+    const criteria = contractCritical === undefined
+      ? rawCriteria
+      : rawCriteria.map(item => (contractCritical.has(item.id) ? { ...item, critical: contractCritical.get(item.id) } : item))
+    const nextCarried = carriedAfter({ ...verdict, criteria }, carried)
     // The acceptance list the executor reads is derived from the contract, not
     // from whatever the verifier felt like restating: the verifier keeps the
     // wording of the requirements it named, and the Host fills in every one it
@@ -2036,7 +2245,7 @@ export function apply(ctx, config) {
             : `${PARK.stalled}账本已连续 ${cfg.stallRounds} 轮无变化，前几轮的焦点一项都没推进，需人决定方向）`)
           : stopped === 'budget reached'
             ? `${PARK.budget}已用满 ${roundCap(current, cfg)} 轮，停在这里等人接手）`
-            : (withheld ? '（验证器要的下一轮不在合同里，账本也没有可兜底的活，等人定方向）' : ''))
+            : (withheld ? `${PARK.withheld}，账本也没有可兜底的活，等人定方向）` : ''))
       const focus = typeof effective.auditFocus === 'string' && effective.auditFocus !== ''
         ? effective.auditFocus
         : (stopped === 'no next focus'
@@ -2075,13 +2284,13 @@ export function apply(ctx, config) {
 
     // The executor never sees the verifier's budget notes, so the budget has
     // to travel inside the objective: the host re-reads it at every round.
-    const audited = round === 0 ? 1 : round
+    const nextRound = round + 1
     const cap = roundCap(current, cfg)
-    const remaining = cap - audited
+    const remaining = Math.max(0, cap - round)
     const budgetNote = remaining <= 1
-      ? `（预算：下一轮是最后一轮（第 ${audited + 1} / ${cap} 轮），本轮请收口，缺口如实写进自述）`
+      ? `（预算：下一轮是最后一轮（第 ${nextRound} / ${cap} 轮），本轮请收口，缺口如实写进自述）`
       : remaining === 2
-        ? `（预算：还剩 ${remaining} 轮（下一轮是第 ${audited + 1} / ${cap} 轮），请开始收口，不要再铺新的面）`
+        ? `（预算：还剩 ${remaining} 轮（下一轮是第 ${nextRound} / ${cap} 轮），请开始收口，不要再铺新的面）`
         : ''
     // A contract with more open critical requirements than rounds left cannot
     // be closed one at a time. Saying so while there is still room to merge work
@@ -2165,7 +2374,7 @@ export function apply(ctx, config) {
     }
 
     const events = session.snapshotEvents()
-    const facts = roundFacts(session, events)
+    const facts = roundFacts(session, events, goal.id)
     // The first round of a goal is opened by the message that created it, so
     // demanding a goal-sourced opening would skip exactly that round and leave
     // the driver to run a second one just so something gets audited — which is
@@ -2205,7 +2414,7 @@ export function apply(ctx, config) {
     const expectedRevision = goal.revision
     const round = goalRound?.round ?? 0
     const current = parseObjective(goal.objective)
-    const anchorInfo = resolveAnchor(events, goalId, current)
+    const anchorInfo = resolveAnchor(events, goalId, current, session.id)
     const anchor = anchorInfo.text
     const brief = briefFor(current, anchor)
     const carried = current.carried
@@ -2249,40 +2458,52 @@ export function apply(ctx, config) {
         // and the user answered in chat before resuming, fold those answers
         // into the anchor snapshot (producing a new hash) so the contract
         // regenerates cleanly instead of deadlocking on the old blocking sidecar.
-        let effectiveAnchorSignature = anchorInfo.snapshot?.anchorHash ?? anchorHash([{ text: anchor }])
+        let activeSnapshot = anchorInfo.snapshot
+        let effectiveAnchorSignature = activeSnapshot?.anchorHash ?? anchorHash([{ text: anchor }])
         let clarifications = []
         const parkedQ = findPendingQuestionSeq(settled, goalId)
-        const resolvedSeq = Number(anchorInfo.snapshot?.resolvedQuestionSeq ?? 0)
+        const resolvedSeq = Number(activeSnapshot?.resolvedQuestionSeq ?? 0)
+        const editedSeq = Number(activeSnapshot?.anchorEditedSeq ?? 0)
         if (parkedQ !== undefined && parkedQ.seq > resolvedSeq) {
-          clarifications = findHumanMessagesAfter(settled, parkedQ.seq)
+          const existingSeqs = new Set(
+            (Array.isArray(activeSnapshot?.segments) ? activeSnapshot.segments : [])
+              .map(seg => Number(seg?.seq))
+              .filter(n => Number.isFinite(n) && n > 0),
+          )
+          clarifications = findHumanMessagesAfter(settled, Math.max(parkedQ.seq, editedSeq))
+            .filter(item => !existingSeqs.has(Number(item.seq)))
           if (clarifications.length > 0) {
             const extra = clarifications.map(item => item.text).join('\n\n')
-            const baseText = anchorInfo.snapshot?.text ?? anchor
-            if (!baseText.includes(extra)) {
-              const mergedText = `${baseText}\n\n【用户补充确认】\n${extra}`
-              const mergedSegments = [
-                ...(Array.isArray(anchorInfo.snapshot?.segments) ? anchorInfo.snapshot.segments : [{ text: baseText, seq: 0, turn: 0 }]),
-                ...clarifications,
-              ]
-              const mergedHash = anchorHash(mergedSegments)
-              const refreshed = {
-                ...makeAnchorSnapshot({
-                  goalId,
-                  capture: {
-                    segments: mergedSegments,
-                    text: mergedText,
-                    source: 'user-message-thread',
-                    contextIncomplete: false,
-                    hash: mergedHash,
-                  },
-                  objective: goal.objective,
-                }),
-                resolvedQuestionSeq: parkedQ.seq,
-              }
-              writeSidecar('goal-iteration-anchors', goalId, refreshed)
+            const baseText = activeSnapshot?.text ?? anchor
+            const mergedText = `${baseText}\n\n【用户补充确认】\n${extra}`
+            const mergedSegments = [
+              ...(Array.isArray(activeSnapshot?.segments) ? activeSnapshot.segments : [{ text: baseText, seq: 0, turn: 0 }]),
+              ...clarifications,
+            ]
+            const mergedHash = anchorHash(mergedSegments)
+            const refreshed = {
+              ...makeAnchorSnapshot({
+                goalId,
+                capture: {
+                  segments: mergedSegments,
+                  text: mergedText,
+                  source: 'user-message-thread',
+                  contextIncomplete: false,
+                  hash: mergedHash,
+                },
+                objective: goal.objective,
+              }),
+              brief: typeof activeSnapshot?.brief === 'string' ? activeSnapshot.brief : brief,
+              ...(editedSeq > 0 ? { anchorEditedSeq: editedSeq } : {}),
+              resolvedQuestionSeq: parkedQ.seq,
+            }
+            if (writeSidecar('goal-iteration-anchors', goalId, refreshed, session.id)) {
+              activeSnapshot = refreshed
               effectiveAnchor = mergedText
               effectiveAnchorSignature = mergedHash
               trace({ step: 'anchor-clarified', turn, round, kind: parkedQ.kind, count: clarifications.length })
+            } else {
+              diag({ step: 'anchor-write-failed', session: session.id, goalId })
             }
           }
         }
@@ -2373,20 +2594,39 @@ export function apply(ctx, config) {
           cfg,
           sessionId: session.id,
           parentSignal: maintenanceSignal,
+          briefEdited: activeSnapshot?.briefEdited === true,
         })
         const blocking = (contract.ambiguities ?? []).filter(item => item.blocking === true)
         if (blocking.length > 0) {
-          const parked = parkContractAmbiguity(agent, goalId, expectedRevision, contract, effectiveAnchor, brief, carried, acceptance, round, auditedTurn)
+          const parked = parkContractAmbiguity(agent, goalId, expectedRevision, contract, effectiveAnchor, brief, carried, acceptance, round, auditedTurn, turn)
           trace({ step: 'contract-parked', turn, round, questions: blocking.length, outcome: parked })
           warn(parked)
           return
+        }
+        // Once the contract is unblocked, mark any earlier pending question as
+        // resolved and clear `briefEdited` so later ordinary chat messages never
+        // get mis-appended to the anchor or invalidate the frozen contract.
+        if (activeSnapshot !== undefined) {
+          const curResolved = Number(activeSnapshot.resolvedQuestionSeq ?? 0)
+          const shouldMarkResolved = parkedQ !== undefined && parkedQ.seq > curResolved
+          const shouldClearBriefEdited = activeSnapshot.briefEdited === true
+          if (shouldMarkResolved || shouldClearBriefEdited) {
+            const nextSnap = {
+              ...activeSnapshot,
+              ...(shouldMarkResolved ? { resolvedQuestionSeq: parkedQ.seq } : {}),
+              ...(shouldClearBriefEdited ? { briefEdited: false } : {}),
+            }
+            if (writeSidecar('goal-iteration-anchors', goalId, nextSnap, session.id)) {
+              activeSnapshot = nextSnap
+            }
+          }
         }
         // What the previous verdicts concluded about each requirement. Without
         // it the verifier re-judges everything from scratch every round and has
         // no way to notice that a requirement it called met last round no longer
         // holds — the file is still there and still hashes the same way.
         const roundState = normalizeRoundState(
-          readSidecar('goal-iteration-rounds', goalId),
+          readSidecar('goal-iteration-rounds', goalId, session.id),
           goalId,
           anchorSignature,
         )
@@ -2396,7 +2636,72 @@ export function apply(ctx, config) {
         const currentTodos = latestTodos(settled)
         const currentRemoved = removedTodos(settled, auditedTurn)
         const currentHistory = goalHistory(settled, goalId)
-        const makeInput = (visionCapable, officeRenderCapable) => buildVerifierInput({
+        // If an earlier audit parked on UNREADABLE_VISUAL and the person
+        // confirmed in chat afterwards without modifying those visual files,
+        // waive the visual-unreadable gate for the exact confirmed file hashes
+        // and surface the person's confirmation in `clarifications`.
+        const visualPathKey = p => (process.platform === 'win32' ? String(p).toLowerCase() : String(p))
+        const humanConfirmedVisualIds = new Set()
+        const pendingVisual = activeSnapshot?.pendingVisualReview
+        if (pendingVisual !== undefined && pendingVisual !== null
+          && typeof pendingVisual === 'object'
+          && Number.isFinite(Number(pendingVisual.seq))
+          && pendingVisual.hashes !== undefined && pendingVisual.hashes !== null
+          && typeof pendingVisual.hashes === 'object') {
+          const visualReplies = findHumanMessagesAfter(settled, Number(pendingVisual.seq))
+          if (visualReplies.length > 0) {
+            for (const item of audit.manifest) {
+              if (item.hash !== undefined && pendingVisual.hashes[visualPathKey(item.path)] === item.hash) {
+                humanConfirmedVisualIds.add(item.id)
+              }
+            }
+            if (humanConfirmedVisualIds.size > 0) {
+              const existingClariSeqs = new Set(clarifications.map(item => Number(item.seq)))
+              for (const msg of visualReplies) {
+                if (!existingClariSeqs.has(Number(msg.seq))) {
+                  clarifications.push(msg)
+                  existingClariSeqs.add(Number(msg.seq))
+                }
+              }
+              trace({ step: 'visual-review-confirmed', turn, round, ids: [...humanConfirmedVisualIds] })
+            }
+          }
+        }
+        const recordPendingVisualReview = (gapGate, outcomeText) => {
+          if (/skipped/.test(String(outcomeText ?? ''))) return
+          const isVisualReview = gapGate?.review === true || gapGate?.failureClass === 'UNREADABLE_VISUAL'
+          if (!isVisualReview) return
+          const hashes = {}
+          const affected = new Set(Array.isArray(gapGate?.affectedArtifacts) ? gapGate.affectedArtifacts : [])
+          for (const item of audit.manifest) {
+            if (item.hash !== undefined && (item.kind === 'image' || item.kind === 'binary')
+              && (item.relevant || affected.has(item.id))) {
+              hashes[visualPathKey(item.path)] = item.hash
+            }
+          }
+          if (Object.keys(hashes).length === 0) return
+          const afterEvents = agent.session.snapshotEvents()
+          const latestSeq = afterEvents.length > 0 ? Number(afterEvents[afterEvents.length - 1]?.seq ?? 0) : 0
+          const baseSnap = activeSnapshot ?? makeAnchorSnapshot({
+            goalId,
+            capture: {
+              segments: [{ text: effectiveAnchor, seq: 0, turn: 0 }],
+              text: effectiveAnchor,
+              source: anchorInfo.source,
+              contextIncomplete: false,
+              hash: effectiveAnchorSignature,
+            },
+            objective: goal.objective,
+          })
+          const nextSnap = {
+            ...baseSnap,
+            pendingVisualReview: { seq: latestSeq, hashes },
+          }
+          if (writeSidecar('goal-iteration-anchors', goalId, nextSnap, session.id)) {
+            activeSnapshot = nextSnap
+          }
+        }
+        const makeInput = (visionCapable, officeRenderCapable, manifest = audit.manifest) => buildVerifierInput({
           anchor: effectiveAnchor,
           brief,
           contract,
@@ -2412,7 +2717,7 @@ export function apply(ctx, config) {
           // with 256 rounds must not be told its budget ran out at round 8.
           maxRounds: roundCap(goal, cfg),
           evidence: roundEvidence,
-          artifacts: artifactSection(audit.manifest, {
+          artifacts: artifactSection(manifest, {
             maxChars: cfg.maxArtifactTotalChars,
             maxArtifacts: cfg.maxArtifacts,
             visionCapable,
@@ -2431,13 +2736,20 @@ export function apply(ctx, config) {
         let used = null
         let usedVisionCapable = false
         let usedOfficeRenderCapable = false
+        let usedMaxTokens = cfg.verifierMaxTokens
+        let usedToolsDegraded = false
         let toolkit
         const readsByRoute = new Map()
         const routeReadsOf = (route) => {
           const rKey = `${route.provider}|${route.model}`
           let state = readsByRoute.get(rKey)
           if (state === undefined) {
-            state = { readIds: new Set(), visualReadIds: new Set(), renderFailedIds: new Set() }
+            state = {
+              readIds: new Set(),
+              visualReadIds: new Set(),
+              renderFailedIds: new Set(),
+              manifest: audit.manifest.map(item => ({ ...item })),
+            }
             readsByRoute.set(rKey, state)
           }
           return state
@@ -2448,6 +2760,7 @@ export function apply(ctx, config) {
         // is to ask the same route once more before giving up, and giving up
         // means parking the goal, which the person reads as the goal stopping
         // for no reason at all.
+        let lastAttemptKey = ''
         let retried = false
         let budgetRetry = false
         // What the re-ask has to fix, appended to the same input. Cleared once
@@ -2462,6 +2775,17 @@ export function apply(ctx, config) {
         for (let index = 0; index < attempts.length; index += 1) {
           if (maintenanceSignal?.aborted) throw new Error('verification aborted')
           const attempt = attempts[index]
+          const curAttemptKey = `${attempt.provider}|${attempt.model}`
+          if (curAttemptKey !== lastAttemptKey) {
+            lastAttemptKey = curAttemptKey
+            retried = false
+            budgetRetry = false
+            retryNote = ''
+            readRetried = false
+            readRetryNote = ''
+            contractRetried = false
+            disputeRetried = false
+          }
           const callCfg = budgetRetry
             ? { ...cfg, verifierMaxTokens: Math.max(cfg.verifierMaxTokens, 8192) }
             : cfg
@@ -2481,7 +2805,8 @@ export function apply(ctx, config) {
             const currentOfficeKit = getOfficeKit()
             const currentAttachments = getAttachments()
             const officeRenderCapable = visionCapable && typeof currentOfficeKit?.renderImages === 'function'
-            const baseInput = makeInput(visionCapable, officeRenderCapable)
+            const priorReads = routeReadsOf(attempt)
+            const baseInput = makeInput(visionCapable, officeRenderCapable, priorReads.manifest)
             const prompt = baseInput + pendingNotes
             const timeoutMs = attemptTimeoutMs(cfg, prompt.length)
             timer = setTimeout(() => attemptController.abort(), timeoutMs)
@@ -2496,10 +2821,9 @@ export function apply(ctx, config) {
               vision: visionCapable,
               officeRender: officeRenderCapable,
             })
-            const priorReads = routeReadsOf(attempt)
-            toolkit = cfg.artifactTools && audit.manifest.length > 0
+            toolkit = cfg.artifactTools && priorReads.manifest.length > 0
               ? createArtifactToolkit({
-                manifest: audit.manifest,
+                manifest: priorReads.manifest,
                 root: workspace,
                 cfg,
                 round: round === 0 ? 1 : round,
@@ -2531,7 +2855,11 @@ export function apply(ctx, config) {
             // A contract gap is not a verdict: it says the contract missed an
             // anchor clause. The quote is checked before anything is rebuilt,
             // so a paraphrase cannot enlarge the contract.
-            if (parsed !== undefined && parsed.contractGap !== undefined && parsed.contractGap !== null) {
+            const hasContractGap = parsed !== undefined
+              && parsed.contractGap !== undefined && parsed.contractGap !== null
+              && typeof parsed.contractGap === 'object' && !Array.isArray(parsed.contractGap)
+              && Object.values(parsed.contractGap).some(v => typeof v === 'string' && v.trim() !== '')
+            if (hasContractGap) {
               const gap = normalizeContractGap(parsed.contractGap)
               const gapCheck = validateContractGap(gap, effectiveAnchor)
               if (!gapCheck.valid) throw new Error(`invalid contractGap: ${gapCheck.problems.map(item => item.code).join(', ')}`)
@@ -2556,12 +2884,12 @@ export function apply(ctx, config) {
               })
               const stillBlocking = (contract.ambiguities ?? []).filter(item => item.blocking === true)
               if (stillBlocking.length > 0) {
-                const parked = parkContractAmbiguity(agent, goalId, expectedRevision, contract, effectiveAnchor, brief, carried, acceptance, round, auditedTurn)
+                const parked = parkContractAmbiguity(agent, goalId, expectedRevision, contract, effectiveAnchor, brief, carried, acceptance, round, auditedTurn, turn)
                 trace({ step: 'contract-parked', turn, round, questions: stillBlocking.length, outcome: parked })
                 warn(parked)
                 return
               }
-              input = makeInput(visionCapable, officeRenderCapable)
+              input = makeInput(visionCapable, officeRenderCapable, priorReads.manifest)
               contractRepaired = true
               trace({ step: 'contract-regenerated', turn, round, revision: contract.revision })
               attempts.splice(index + 1, 0, attempt)
@@ -2571,7 +2899,11 @@ export function apply(ctx, config) {
             // either: it is a question for the person. Parking here is what
             // stops a goal from spending every remaining round on a requirement
             // that can never be proved either way.
-            if (parsed !== undefined && parsed.criterionDispute !== undefined && parsed.criterionDispute !== null) {
+            const hasCriterionDispute = parsed !== undefined
+              && parsed.criterionDispute !== undefined && parsed.criterionDispute !== null
+              && typeof parsed.criterionDispute === 'object' && !Array.isArray(parsed.criterionDispute)
+              && Object.values(parsed.criterionDispute).some(v => typeof v === 'string' && v.trim() !== '')
+            if (hasCriterionDispute) {
               const dispute = normalizeCriterionDispute(parsed.criterionDispute)
               const disputeCheck = validateCriterionDispute(dispute, contract, effectiveAnchor, criteriaTrail)
               if (!disputeCheck.valid) {
@@ -2584,7 +2916,7 @@ export function apply(ctx, config) {
                 }
                 throw new Error(`invalid criterionDispute: ${disputeCheck.problems.map(item => item.code).join(', ')}`)
               }
-              const parked = parkCriterionDispute(agent, goalId, expectedRevision, dispute, contract, effectiveAnchor, brief, carried, acceptance, round, auditedTurn)
+              const parked = parkCriterionDispute(agent, goalId, expectedRevision, dispute, contract, effectiveAnchor, brief, carried, acceptance, round, auditedTurn, turn)
               trace({ step: 'criterion-dispute-parked', turn, round, id: dispute.id, outcome: parked })
               warn(parked)
               return
@@ -2639,9 +2971,9 @@ export function apply(ctx, config) {
             // one clean second pass with the missing ids spelled out; its tool
             // budget starts over, and already-read ids are not asked for again.
             // Missing files cannot be read, so exclude them from the retry list.
-            const unread = toolkit === undefined
+            const unread = toolkit === undefined || reply.toolsDegraded === true
               ? []
-              : audit.manifest.filter((item) => {
+              : priorReads.manifest.filter((item) => {
                 if (!item.relevant || item.status === 'missing') return false
                 const isReadable = item.kind === 'text' || item.kind === 'html' || item.kind === 'document'
                 const isVisualImage = visionCapable && item.kind === 'image' && !toolkit.renderFailedIds.has(item.id)
@@ -2656,12 +2988,30 @@ export function apply(ctx, config) {
                 if (needsPptxVisual) return true
                 return (isReadable || isVisualImage || isRenderableDoc) && !toolkit.readIds.has(item.id)
               })
-            // When the verdict already says the goal is met, the Host gate plus
-            // one closure owns the proof gap. Re-asking here would spend the
-            // same tokens twice before that closure even starts.
+            // When the verdict already says the goal is semantically MET, the
+            // Host gate plus one closure owns the proof gap. Re-asking here
+            // would spend the same tokens twice before that closure even starts.
+            const candidate = contractVerdict ?? normalizeVerdict(parsed)
+            const candMet = new Set(
+              (Array.isArray(candidate.criteria) ? candidate.criteria : [])
+                .filter(item => item.status === 'met')
+                .map(item => item.id),
+            )
+            const candOpen = candidate.ledgerSpecified === true
+              ? [...new Set([
+                ...candidate.ledgerItems
+                  .filter(item => item.blocking !== false)
+                  .filter(item => !(item.criterionId !== '' && candMet.has(item.criterionId)))
+                  .map(item => item.text),
+                ...(candidate.leftSpecified === true ? candidate.left : []),
+              ])]
+              : (candidate.leftSpecified === true ? candidate.left : carried)
+            const candCriticalUnmet = (Array.isArray(candidate.criteria) ? candidate.criteria : [])
+              .filter(item => item.critical !== false && item.status !== 'met')
             const gateWillClose = cfg.artifactCheck
-              && parsed !== undefined
-              && normalizeVerdict(parsed).passed === true
+              && candidate.passed === true
+              && candOpen.length === 0
+              && candCriticalUnmet.length === 0
             if (unread.length > 0 && readRetried === false && !gateWillClose) {
               readRetried = true
               readRetryNote = `\n\n【补充要求】你还没有读取或视觉查验本轮相关产物：${unread.map(item => `${item.id}（${item.path}）`).join('、')}。请先逐个调用 read_artifact 读到正文或渲染页面，再给最终判决；只 list_artifacts 不算审查。`
@@ -2676,10 +3026,13 @@ export function apply(ctx, config) {
               failure = new Error('verifier skipped artifact reads')
               continue
             }
+            audit.manifest = priorReads.manifest
             text = replyText
             used = attempt
             usedVisionCapable = visionCapable
             usedOfficeRenderCapable = officeRenderCapable
+            usedMaxTokens = callCfg.verifierMaxTokens
+            usedToolsDegraded = reply.toolsDegraded === true
             input = baseInput
             if (fellBack) {
               warn(`verifier route ${attempts[0].provider}/${attempts[0].model} failed; fell back to ${attempt.provider}/${attempt.model}`)
@@ -2737,11 +3090,12 @@ export function apply(ctx, config) {
           ? gateVerdict(quoted, {
             manifest: audit.manifest,
             writes: audit.writes,
-            verifierReads: toolkit?.readIds,
+            verifierReads: usedToolsDegraded ? undefined : toolkit?.readIds,
             visionCapable: usedVisionCapable,
             officeRenderCapable: usedOfficeRenderCapable,
-            verifierVisualReads: toolkit?.visualReadIds,
+            verifierVisualReads: usedToolsDegraded ? undefined : toolkit?.visualReadIds,
             renderFailedIds: toolkit?.renderFailedIds,
+            humanConfirmedIds: humanConfirmedVisualIds,
           })
           : quoted
         // A scan that could not run cannot prove the artifacts are current. Do
@@ -2844,11 +3198,23 @@ export function apply(ctx, config) {
             const closureTimeout = attemptTimeoutMs(cfg, closureInput.length)
             const closureTimer = setTimeout(() => closureController.abort(), closureTimeout)
             try {
+              let closureCfg = usedMaxTokens > cfg.verifierMaxTokens
+                ? { ...cfg, verifierMaxTokens: usedMaxTokens }
+                : cfg
               const closureSignal = linkSignal(closureController.signal, maintenanceSignal)
-              const reply = await callVerifier(ctx, used, cfg, closureInput, closureSignal, closureToolkit, session.id)
+              let reply = await callVerifier(ctx, used, closureCfg, closureInput, closureSignal, closureToolkit, session.id)
               if (maintenanceSignal?.aborted) throw new Error('closure aborted')
               if (closureController.signal.aborted) throw new Error(`closure timed out after ${closureTimeout}ms`)
-              const closedParsed = extractJson(reply.text)
+              let closedParsed = extractJson(reply.text)
+              const closureTruncated = reply.finish === 'length' || reply.finish === 'max-tokens'
+              if (closedParsed === undefined && (reply.text.trim() === '' || closureTruncated) && closureCfg.verifierMaxTokens < 8192) {
+                closureCfg = { ...closureCfg, verifierMaxTokens: 8192 }
+                trace({ step: 'closure-retry', turn, round, finish: reply.finish, maxTokens: 8192 })
+                reply = await callVerifier(ctx, used, closureCfg, closureInput, closureSignal, closureToolkit, session.id)
+                if (maintenanceSignal?.aborted) throw new Error('closure aborted')
+                if (closureController.signal.aborted) throw new Error(`closure timed out after ${closureTimeout}ms`)
+                closedParsed = extractJson(reply.text)
+              }
               if (closedParsed === undefined) throw new Error('closure reply was unreadable')
               const closedRaw = normalizeVerdict(closedParsed)
               const closedHits = quoteAnchor(closedRaw.anchorHits, effectiveAnchor)
@@ -2877,15 +3243,17 @@ export function apply(ctx, config) {
                 ...(closureToolkit?.renderFailedIds ?? []),
               ])
               for (const id of closureVisualReadIds) closureRenderFailedIds.delete(id)
+              const closureToolsDegraded = usedToolsDegraded || reply.toolsDegraded === true
               let closedGate = cfg.artifactCheck
                 ? gateVerdict(closed, {
                   manifest: audit.manifest,
                   writes: audit.writes,
-                  verifierReads: closureReadIds,
+                  verifierReads: closureToolsDegraded ? undefined : closureReadIds,
                   visionCapable: usedVisionCapable,
                   officeRenderCapable: usedOfficeRenderCapable,
-                  verifierVisualReads: closureVisualReadIds,
+                  verifierVisualReads: closureToolsDegraded ? undefined : closureVisualReadIds,
                   renderFailedIds: closureRenderFailedIds,
+                  humanConfirmedIds: humanConfirmedVisualIds,
                 })
                 : closed
               if (closedGate.passed === true) {
@@ -2973,7 +3341,9 @@ export function apply(ctx, config) {
                   ? '目标已达成 · 待人工确认'
                   : '目标已达成 · 证据待补'
                 persistManifest()
-                const parked = parkEvidenceGap(agent, goalId, expectedRevision, closedGate, effectiveAnchor, brief, acceptance, round, auditedTurn, usedRoute, closedLabel, closedGate.gate ?? gate, contract)
+                const closedGapGate = closedGate.gate ?? gate
+                const parked = parkEvidenceGap(agent, goalId, expectedRevision, closedGate, effectiveAnchor, brief, acceptance, round, auditedTurn, usedRoute, closedLabel, closedGapGate, contract, turn)
+                recordPendingVisualReview(closedGapGate, parked)
                 trace({ step: 'closure-parked', turn, round, outcome: parked })
                 warn(parked)
                 return
@@ -2983,7 +3353,8 @@ export function apply(ctx, config) {
               const reason = String(closureError?.message ?? closureError).slice(0, 200)
               trace({ step: 'closure-failed', turn, round, reason })
               persistManifest()
-              const parked = parkEvidenceGap(agent, goalId, expectedRevision, cited, effectiveAnchor, brief, acceptance, round, auditedTurn, usedRoute, label, gate, contract)
+              const parked = parkEvidenceGap(agent, goalId, expectedRevision, cited, effectiveAnchor, brief, acceptance, round, auditedTurn, usedRoute, label, gate, contract, turn)
+              recordPendingVisualReview(gate, parked)
               warn(`${parked}（收口失败：${reason}）`)
               return
             } finally {
@@ -2991,7 +3362,8 @@ export function apply(ctx, config) {
             }
           } else {
             persistManifest()
-            const parked = parkEvidenceGap(agent, goalId, expectedRevision, cited, effectiveAnchor, brief, acceptance, round, auditedTurn, usedRoute, label, gate, contract)
+            const parked = parkEvidenceGap(agent, goalId, expectedRevision, cited, effectiveAnchor, brief, acceptance, round, auditedTurn, usedRoute, label, gate, contract, turn)
+            recordPendingVisualReview(gate, parked)
             trace({
               step: 'gate-parked',
               turn,
@@ -3031,7 +3403,7 @@ export function apply(ctx, config) {
           trail: criteriaTrail,
           regressed,
           artifactsChanged,
-        })
+        }, turn)
         trace({ step: 'verdict', turn, round, passed: finalVerdict.passed, anchorHits: finalVerdict.anchorHits, outcome })
         warn(outcome)
         // Remember what this round concluded, so the next audit can tell a
@@ -3045,7 +3417,7 @@ export function apply(ctx, config) {
             left: carriedAfter(finalVerdict, carried),
             criteria: finalVerdict.criteria,
           })
-          if (!writeSidecar('goal-iteration-rounds', goalId, next)) {
+          if (!writeSidecar('goal-iteration-rounds', goalId, next, session.id)) {
             diag({ step: 'round-state-write-failed', goalId, round })
           }
         }
@@ -3109,7 +3481,7 @@ export function apply(ctx, config) {
     // as a maintenance task so `agent.whenIdle()` stays pending until the
     // verdict has landed. In web/SDK hosts the same path simply runs it after
     // the turn's idle transition, before any goal round is reserved.
-    pendingVerifications.set(agent, { turn, run, started: false })
+    pendingVerifications.set(agent, { turn, run, started: false, onFail: () => unsee(session, `${goalId}:${auditedTurn}`) })
     startPendingVerification(agent)
   }
 

@@ -51,6 +51,9 @@ import {
   bindFocusToContract,
   contractAcceptance,
   ACCEPTANCE_MAX,
+  unparkObjective,
+  composeVerdict,
+  parseVerdict,
 } from '../logic.js'
 
 const evt = (seq, type, data) => ({ seq, type, data })
@@ -1227,4 +1230,141 @@ test('detectStall forgives coarse criteria stall when artifacts changed and the 
   assert.equal(detectStall(h([['a', 'b', 'c'], ['a', 'b']]), ['a'], 3, progress).stalled, false)
   // Without real shrinking + file change, criteria stall still fires.
   assert.equal(detectStall(h([['a'], ['b']]), ['c'], 3, { trail: [unmet, unmet], current: unmet, artifactsChanged: false, ledgerShrank: false }).stalled, true)
+})
+
+test('gateContractVerdict canonicalizes criteria.critical from the contract so a model cannot downgrade critical requirements', () => {
+  const contract = normalizeContract({
+    version: 1,
+    goalReading: '输出完整文档',
+    doneDefinition: '文档存在且测试通过',
+    requirements: [
+      { id: 'c1', quote: '输出完整文档', statement: '输出文档', evidenceNeeded: 'doc.md', critical: true },
+      { id: 'c2', quote: '输出', statement: '附带目录', evidenceNeeded: 'TOC', critical: false },
+    ],
+    ambiguities: [],
+  })
+  const spoofed = normalizeVerdict({
+    passed: true,
+    reason: '看起来差不多',
+    anchorHits: ['输出完整文档'],
+    criteria: [
+      { id: 'c1', status: 'unmet', critical: false },
+      { id: 'c2', status: 'met', critical: true },
+    ],
+  })
+  const gated = gateContractVerdict(spoofed, contract)
+  assert.equal(gated.ok, true)
+  assert.equal(gated.verdict.criteria.find(c => c.id === 'c1')?.critical, true, 'contract critical:true overwrites spoofed critical:false')
+  assert.equal(gated.verdict.criteria.find(c => c.id === 'c2')?.critical, false, 'contract critical:false overwrites spoofed critical:true')
+})
+
+test('extractJson repairs fenced Windows paths including \\u prefixes and dangling truncated keys', () => {
+  const winFenced = '说明如下：\n```json\n{"passed": false, "reason": "文件 C:\\Users\\dev\\work.md 缺少数据", "left": ["补全 C:\\archive\\a.txt"]}\n```'
+  const parsed = extractJson(winFenced)
+  assert.ok(parsed !== undefined)
+  assert.equal(parsed.passed, false)
+  assert.match(parsed.reason, /C:\\Users\\dev\\work\.md/)
+  assert.deepEqual(parsed.left, ['补全 C:\\archive\\a.txt'])
+
+  const truncatedDanglingKey = '{"passed": false, "reason": "还差测试", "left": ["跑通单测"], "nextFocus": '
+  const repaired = extractJson(truncatedDanglingKey)
+  assert.ok(repaired !== undefined)
+  assert.equal(repaired.passed, false)
+  assert.deepEqual(repaired.left, ['跑通单测'])
+})
+
+test('citedPaths supports Unicode directories, strips line numbers/CJK tails, and ignores URLs & HTTP verbs', () => {
+  const text = '已核对 d:/5/新建文件夹/report.md:42已验证，以及 "C:\\My Docs\\final v2.pdf"，参考 https://example.com/a/b.json 与 GET /api/v1/status.json'
+  assert.deepEqual(citedPaths(text), [
+    'd:/5/新建文件夹/report.md',
+    'C:\\My Docs\\final v2.pdf',
+  ])
+})
+
+test('composeObjective budgets long brief before dropping focus/verdict and parseObjective handles line-start markers in anchor', () => {
+  const anchor = '做一个解析器\n【本轮焦点】这是锚点里提到的字面标题'
+  const composed = composeObjective({
+    anchor,
+    brief: '说明内容'.repeat(400),
+    carried: ['补测试'],
+    focus: '先写解析器',
+    acceptance: ['c1｜解析成功'],
+    verdict: { kind: 'failed', anchorHits: ['做一个解析器'], reason: '未通过', route: 'p/m' },
+  }, 600)
+  const parsed = parseObjective(composed)
+  assert.equal(parsed.anchor, anchor)
+  assert.equal(parsed.focus, '先写解析器')
+  assert.equal(parsed.verdict?.reason, '未通过')
+  assert.deepEqual(parsed.carried, ['补测试'])
+  assert.ok(parsed.brief.length < 1600 && composed.length <= 600, 'brief is truncated to keep focus/verdict/acceptance intact within cap')
+})
+
+test('goalHistory skips duplicate budget edits and unpark edits, and unparkObjective expands named overflow', () => {
+  const parked = composeObjective({
+    anchor: '主目标',
+    carried: ['待办一', '待办二', '待办三'],
+    focus: '原焦点',
+    notice: `${PARK.withheld}，账本也没有可兜底的活，等人定方向）`,
+    verdict: { kind: 'stopped', anchorHits: ['主目标'], reason: '停机', route: 'p/m' },
+  }, 2000)
+  assert.equal(parkedObjective(parked).parked, true)
+  assert.equal(parkedObjective(parked).kind, 'stopped')
+
+  const unparked = unparkObjective(parked, 2000)
+  assert.equal(unparked.changed, true)
+  assert.equal(parkedObjective(unparked.text).parked, false)
+
+  const verdictObj = composeObjective({
+    anchor: '主目标',
+    carried: ['待办一'],
+    focus: '推进待办一',
+    verdict: { kind: 'failed', anchorHits: ['主目标'], reason: '缺证据', route: 'p/m' },
+  }, 2000)
+  const events = [
+    evt(1, 'goal/change', { kind: 'goal/change', operation: 'edit', goal: { id: 'g1', objective: verdictObj } }),
+    // Duplicate objective from budgetPatch must not double-count in goalHistory
+    evt(2, 'goal/change', { kind: 'goal/change', operation: 'edit', goal: { id: 'g1', objective: verdictObj } }),
+    // Parked edit + unpark edit on resume must not add fake verdict entries
+    evt(3, 'goal/change', { kind: 'goal/change', operation: 'edit', goal: { id: 'g1', objective: parked } }),
+    evt(4, 'goal/change', { kind: 'goal/change', operation: 'edit', goal: { id: 'g1', objective: unparked.text } }),
+  ]
+  assert.equal(goalHistory(events, 'g1').length, 1)
+})
+
+test('detectStall handles Round-1 progress, oscillation, and criteria advancement without false ledger stalls', () => {
+  const h = (lefts) => lefts.map((left, i) => ({ focus: `f${i}`, left }))
+  const c0 = [{ id: 'c1', status: 'unmet', critical: true }, { id: 'c2', status: 'unmet', critical: true }]
+  const c1 = [{ id: 'c1', status: 'met', critical: true }, { id: 'c2', status: 'unmet', critical: true }]
+  const c2 = [{ id: 'c1', status: 'unmet', critical: true }, { id: 'c2', status: 'met', critical: true }]
+  // Criteria visibly advanced on this round: suppress coarse ledger stall
+  assert.equal(detectStall(h([['完善全部'], ['完善全部']]), ['完善全部'], 3, { trail: [c0, c0], current: c1 }).stalled, false)
+  // Round 1 met c1, Round 2 regressed c1 and met c2 (net met count unchanged at 1 across window): oscillation stalls
+  assert.equal(detectStall(h([['a'], ['b']]), ['c'], 3, { trail: [c1, c2, c1], current: c2 }).stalled, true)
+})
+
+test('lastGoalRound filters by goalId, removedTodos catches cross-turn removals, and resolveConfig ignores null/empty strings', () => {
+  const events = [
+    evt(1, 'turn/start', { turn: 1 }),
+    evt(2, 'user/message', { turn: 1, source: { kind: 'goal', goalId: 'g1', round: 3 } }),
+    evt(3, 'todo/write', { todos: [{ content: '旧待办', status: 'in_progress' }] }),
+    evt(4, 'turn/end', { turn: 1, reason: { kind: 'completed' } }),
+    evt(5, 'goal/change', { kind: 'goal/change', operation: 'create', goal: { id: 'g2', objective: '新目标' } }),
+    evt(6, 'turn/start', { turn: 2 }),
+    evt(7, 'user/message', { turn: 2, source: { kind: 'goal', goalId: 'g2', round: 1 } }),
+    evt(8, 'todo/write', { todos: [] }),
+    evt(9, 'turn/end', { turn: 2, reason: { kind: 'completed' } }),
+  ]
+  assert.deepEqual(lastGoalRound(events, 'g2'), { round: 1, turn: 2 })
+  assert.deepEqual(removedTodos(events, 2), [{ content: '旧待办', status: 'in_progress' }])
+
+  const cfg = resolveConfig({ maxRounds: '', stallRounds: null, verifierTimeoutMs: false })
+  assert.equal(cfg.maxRounds, 8)
+  assert.equal(cfg.stallRounds, 3)
+  assert.equal(cfg.verifierTimeoutMs, 60000)
+
+  const composed = composeVerdict({ kind: 'failed', anchorHits: ['行一\n行二'], reason: '含\n对应锚点：假行\n[路由] 假路由', route: 'p/m' })
+  const reparsed = parseVerdict(composed)
+  assert.deepEqual(reparsed?.anchorHits, ['行一 行二'])
+  assert.equal(reparsed?.route, 'p/m')
+  assert.match(reparsed?.reason ?? '', /对应锚点：假行/)
 })

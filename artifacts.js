@@ -15,11 +15,11 @@
 
 import { createHash } from 'node:crypto'
 import {
-  closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, statSync, unlinkSync,
+  closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, statSync, unlinkSync,
   writeFileSync,
 } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { inflateRawSync } from 'node:zlib'
 
 /** Tools that produce or change a file, when the profile does not override them. */
@@ -77,20 +77,13 @@ function isReadCommand(command) {
   return readers.test(text)
 }
 
-/**
- * A command that names its output path in the command itself. Shell writes are
- * opaque when the script hides the path, but the common PowerShell writers do
- * name it; those files are observation candidates even when stdout says only
- * "written". They still need a read-back before they can support a verdict.
- */
 function isWriteCommand(command) {
   const text = String(command ?? '').toLowerCase()
-  const at = '(?:^|&&|\\|\\||;|\\n)'
+  const at = '(?:^|&&|\\|\\||\\||;|\\n)'
   const writers = new RegExp(`${at}\\s*(?:set-content|add-content|out-file|new-item|copy-item|move-item|rename-item|tee|touch|mkdir|md|ni|sc|ac|cp|mv|ren)\\b`)
   return writers.test(text)
 }
 
-/** A command that intentionally deletes or renames a file. */
 function isDeleteCommand(command) {
   const text = String(command ?? '').toLowerCase()
   const at = '(?:^|&&|\\|\\||;|\\n)'
@@ -190,7 +183,7 @@ export function sniffImageMediaType(data) {
  */
 export function isVerificationCommand(command) {
   const text = String(command ?? '').toLowerCase()
-  const at = '(?:^|&&|\\|\\||;)'
+  const at = '(?:^|&&|\\|\\||;|\\n)'
   const runners = [
     new RegExp(`${at}\\s*(?:npm|pnpm|yarn)\\s+(?:run\\s+)?(?:test|build|lint|typecheck|check|verify|render|screenshot)\\b`),
     new RegExp(`${at}\\s*(?:(?:npx|pnpm|yarn)\\s+)?(?:tsc|vitest|jest|pytest|playwright|vite\\s+build|webpack|make|gradle|mvn)\\b`),
@@ -235,16 +228,50 @@ export function isIgnoredPath(path, root) {
   return parts.some(part => IGNORED_SEGMENT.has(part.toLowerCase()))
 }
 
+/**
+ * Resolve a path through symlinks/junctions/Windows 8.3 short names even when
+ * the leaf does not exist yet (or is a dangling symlink), walking upward to
+ * the nearest existing ancestor before rejoining the non-existent suffix.
+ */
+function resolveRealish(target) {
+  const resolved = resolve(target)
+  try {
+    if (existsSync(resolved)) return realpathSync(resolved)
+  } catch { /* fall through to ancestor resolution */ }
+  // Reject dangling symlinks cleanly by resolving their parent + checking lstat.
+  try {
+    const lst = lstatSync(resolved)
+    if (lst.isSymbolicLink()) return realpathSync(resolved) // throws ENOENT for dangling link
+  } catch (err) {
+    if (err?.code && err.code !== 'ENOENT') return ''
+  }
+  const suffix = []
+  let cur = resolved
+  while (true) {
+    const parent = dirname(cur)
+    if (parent === cur) return resolved
+    suffix.unshift(basename(cur))
+    cur = parent
+    try {
+      if (existsSync(cur)) {
+        const realAncestor = realpathSync(cur)
+        return resolve(realAncestor, ...suffix)
+      }
+    } catch { /* keep walking up */ }
+  }
+}
+
 /** Whether a path is inside `root`; case-insensitive on Windows. */
 export function withinRoot(root, path) {
   const resolvedRoot = resolve(root)
-  let resolvedPath = resolve(path)
-  // An existing symlink is resolved so a link cannot escape the workspace.
+  const resolvedPath = resolveRealish(path)
+  if (resolvedPath === '') return false
+  // Dangling symlinks inside `root` whose target cannot be resolved are refused.
   try {
-    if (existsSync(resolvedPath)) resolvedPath = realpathSync(resolvedPath)
-  } catch { /* keep the lexical path */ }
-  let realRoot = resolvedRoot
-  try { realRoot = realpathSync(resolvedRoot) } catch { /* root may not exist yet */ }
+    const lst = lstatSync(resolve(path))
+    if (lst.isSymbolicLink() && !existsSync(resolve(path))) return false
+  } catch { /* non-existent path is fine */ }
+  const realRoot = resolveRealish(resolvedRoot) || resolvedRoot
   const rel = relative(realRoot, resolvedPath)
   if (rel === '') return true
   if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return false
@@ -307,7 +334,7 @@ function commandOf(args) {
 }
 
 /** Paths a tool call names, including patch headers and path arrays. */
-function pathsOfCall(name, args) {
+function pathsOfCall(name, args, { excludeDeletes = false } = {}) {
   const value = parseArgs(args)
   const out = []
   for (const field of PATH_FIELDS) {
@@ -326,17 +353,40 @@ function pathsOfCall(name, args) {
     }
   }
   // apply_patch carries its targets in the patch body, not in a path field.
-  // A ordinary `write` may also carry a `content` string; scanning that for
+  // An ordinary `write` may also carry a `content` string; scanning that for
   // patch headers would invent files the tool never touched.
   const patchParts = name === 'apply_patch'
     ? [value.patch, value.input, value.diff, value.content]
     : [value.patch, value.diff]
   const patch = patchParts.filter(item => typeof item === 'string').join('\n')
-  for (const match of patch.matchAll(/^\*\*\* (?:Add|Update|Delete) File:\s*(.+)$/gm)) {
-    out.push(match[1].trim())
-  }
-  for (const match of patch.matchAll(/^\*\*\* Move to:\s*(.+)$/gm)) {
-    out.push(match[1].trim())
+  if (excludeDeletes) {
+    const lines = patch.split('\n')
+    for (let i = 0; i < lines.length; i += 1) {
+      const addMatch = /^\*\*\* Add File:\s*(.+)$/.exec(lines[i])
+      if (addMatch) { out.push(addMatch[1].trim()); continue }
+      const updMatch = /^\*\*\* Update File:\s*(.+)$/.exec(lines[i])
+      if (updMatch) {
+        const nextLine = lines[i + 1] ?? ''
+        const moveMatch = /^\*\*\* Move to:\s*(.+)$/.exec(nextLine)
+        if (moveMatch) {
+          // Moving `old` -> `new` writes `new` and deletes `old`.
+          out.push(moveMatch[1].trim())
+          i += 1
+        } else {
+          out.push(updMatch[1].trim())
+        }
+        continue
+      }
+      const movMatch = /^\*\*\* Move to:\s*(.+)$/.exec(lines[i])
+      if (movMatch) out.push(movMatch[1].trim())
+    }
+  } else {
+    for (const match of patch.matchAll(/^\*\*\* (?:Add|Update|Delete) File:\s*(.+)$/gm)) {
+      out.push(match[1].trim())
+    }
+    for (const match of patch.matchAll(/^\*\*\* Move to:\s*(.+)$/gm)) {
+      out.push(match[1].trim())
+    }
   }
   return [...new Set(out.filter(Boolean))]
 }
@@ -350,11 +400,13 @@ export function collectWrites(events, turn, root, opts = {}) {
   const writeTools = new Set((opts.writeTools ?? DEFAULT_WRITE_TOOLS).map(item => item.toLowerCase()))
   const calls = turnCalls(events, turn)
   if (calls.length === 0) return []
+  const results = turnResults(events, turn)
   const out = []
   for (const call of calls) {
     if (!writeTools.has(call.name)) continue
     if (isStrReplaceView(call.name, call.arguments)) continue
-    for (const raw of pathsOfCall(call.name, call.arguments)) {
+    if (isFailedToolResult(results.get(call.callId))) continue
+    for (const raw of pathsOfCall(call.name, call.arguments, { excludeDeletes: true })) {
       const path = resolveArtifactPath(root, raw)
       if (path === '') continue
       // Untrackable by design: a secret, a cache/build directory, or a path
@@ -403,10 +455,23 @@ function collectDeletes(events, turn, root, opts = {}) {
       }
     } else if (shellTools.has(call.name) && message !== undefined && message !== null) {
       const command = commandOf(call.arguments)
-      if (!isDeleteCommand(command)) continue
-      for (const raw of pathsInCommand(command)) {
-        const path = resolveArtifactPath(root, raw)
-        if (path !== '') deleted.add(pathKey(path))
+      let cwd = root
+      for (const segment of splitShellSegments(command)) {
+        const nextCwd = advanceSegmentCwd(segment, cwd)
+        if (nextCwd !== undefined) { cwd = nextCwd; continue }
+        if (!isDeleteCommand(segment)) continue
+        const tokens = tokenizeShellSegment(segment)
+        const verb = (tokens[0] ?? '').toLowerCase()
+        // For `mv`/`Move-Item`/`Rename-Item`, only the source path(s) are removed,
+        // never the destination path (last positional argument).
+        const isMove = verb === 'mv' || verb === 'move-item' || verb === 'rename-item' || verb === 'ren'
+        const rawTargets = isMove
+          ? tokens.slice(1).filter(tok => !tok.startsWith('-')).slice(0, -1)
+          : pathsInCommand(segment)
+        for (const raw of rawTargets) {
+          const path = resolveArtifactPath(cwd, raw)
+          if (path !== '') deleted.add(pathKey(path))
+        }
       }
     }
   }
@@ -451,22 +516,33 @@ function turnEnd(events, turn) {
 function pathsInCommand(command) {
   const raw = String(command ?? '')
   const out = []
+  const occupied = []
+  const overlaps = (start, end) => occupied.some(([a, b]) => start < b && end > a)
   // Quoted arguments first: a workspace path may contain spaces, and the
   // unquoted patterns below stop at the first space.
-  for (const match of raw.matchAll(/["']([^"']+)["']/g)) out.push(match[1])
+  for (const match of raw.matchAll(/["']([^"']+)["']/g)) {
+    out.push(match[1])
+    occupied.push([match.index, match.index + match[0].length])
+  }
   const patterns = [
     /(?<!\w)[A-Za-z]:[\\/][^\s"'`<>|，。；、）】()（）\[\]{}「」『』“”‘’：？！]+/g,
-    /(?<![\w:/])\/(?:[^\s"'`<>|，。；、）】()（）\[\]{}「」『』“”‘’：？！]+\/)*[^\s"'`<>|，。；、）】()（）\[\]{}「」『』“”‘’：？！]+/g,
-    /(?<![\p{L}\p{N}:/])\.{0,2}[\p{L}\p{N}_.-]+[\\/][^\s"'`<>|，。；、）】()（）\[\]{}「」『』“”‘’：？！]+/gu,
-    /(?<![\w:/])\.{1,2}[\\/][^\s"'`<>|，。；、）】()（）\[\]{}「」『』“”‘’：？！]+/g,
+    /(?<![\w:/\\])\/(?:[^\s"'`<>|，。；、）】()（）\[\]{}「」『』“”‘’：？！]+\/)*[^\s"'`<>|，。；、）】()（）\[\]{}「」『』“”‘’：？！]+/g,
+    /(?<![\p{L}\p{N}:/\\])\.{0,2}[\p{L}\p{N}_.-]+[\\/][^\s"'`<>|，。；、）】()（）\[\]{}「」『』“”‘’：？！]+/gu,
+    /(?<![\w:/\\])\.{1,2}[\\/][^\s"'`<>|，。；、）】()（）\[\]{}「」『』“”‘’：？！]+/g,
     // A bare relative filename has no separator, so the patterns above miss
     // `Set-Content -Path b1.txt` or `Saved: 榴见-产品手册.pptx`. Only extensions
     // we can recognize as files are taken; a flag or a value like `budget-one`
     // never matches. Unicode letters allow Chinese/CJK filenames.
-    /(?<![\p{L}\p{N}:/.-])[\p{L}\p{N}_.-]+\.(?:txt|md|markdown|json|jsonl|csv|tsv|html?|css|js|mjs|cjs|ts|tsx|jsx|py|ps1|sh|ya?ml|toml|ini|log|xml|sql|docx|xlsx|pptx|doc|xls|ppt|odt|ods|odp|pdf|png|jpe?g|webp|gif|svg)(?=$|[\s"'`;,)\]。，；：、）】」』”’])/giu,
+    /(?<![\p{L}\p{N}:/\\.-])[\p{L}\p{N}_.-]+\.(?:txt|md|markdown|json|jsonl|csv|tsv|html?|css|js|mjs|cjs|ts|tsx|jsx|py|ps1|sh|ya?ml|toml|ini|log|xml|sql|docx|xlsx|pptx|doc|xls|ppt|odt|ods|odp|pdf|png|jpe?g|webp|gif|svg)(?=$|[\s"'`;,)\]。，；：、）】」』”’])/giu,
   ]
   for (const pattern of patterns) {
-    for (const match of raw.matchAll(pattern)) out.push(match[0].replace(/[.,;:]+$/, ''))
+    for (const match of raw.matchAll(pattern)) {
+      const start = match.index
+      const end = start + match[0].length
+      if (overlaps(start, end)) continue
+      occupied.push([start, end])
+      out.push(match[0].replace(/[.,;:]+$/, ''))
+    }
   }
   return [...new Set(out)]
 }
@@ -492,7 +568,17 @@ function splitShellSegments(command) {
     const ch = text[i]
     if (quote !== '') {
       cur += ch
-      if (ch === quote && text[i - 1] !== '\\') quote = ''
+      // Single quotes never interpret `\` as an escape in POSIX or PowerShell
+      // (crucial for Windows trailing backslashes like `'D:\work\'`).
+      if (ch === quote) {
+        if (quote === "'") {
+          quote = ''
+        } else {
+          let slashes = 0
+          for (let k = i - 1; k >= 0 && text[k] === '\\'; k -= 1) slashes += 1
+          if (slashes % 2 === 0) quote = ''
+        }
+      }
       continue
     }
     if (ch === '"' || ch === "'") {
@@ -682,6 +768,18 @@ export function executedScriptsInCommand(command, root = undefined) {
   return [...new Set(out.filter(Boolean))]
 }
 
+/** If `segment` is a `cd`/`Set-Location`/`pushd` command, return the resolved new cwd. */
+function advanceSegmentCwd(segment, cwd) {
+  const tokens = tokenizeShellSegment(segment)
+  if (tokens.length < 2) return undefined
+  const firstLower = tokens[0].toLowerCase()
+  if (firstLower !== 'cd' && firstLower !== 'set-location' && firstLower !== 'sl' && firstLower !== 'pushd') return undefined
+  let dirIdx = 1
+  if (tokens[dirIdx]?.toLowerCase() === '/d' || tokens[dirIdx]?.toLowerCase() === '-path') dirIdx += 1
+  if (dirIdx >= tokens.length || cwd === undefined) return cwd
+  return resolveArtifactPath(cwd, tokens[dirIdx]) || cwd
+}
+
 /**
  * Read-backs of one turn: explicit read-tool calls, shell commands that
  * actually read or verify a path, and successful executions of a script file
@@ -707,9 +805,20 @@ export function collectReadbacks(events, turn, root, opts = {}) {
       // A command with no result did not finish; a non-zero exit failed.
       if (!isSucceededShellResult(message)) continue
       const command = commandOf(call.arguments)
-      if (isReadCommand(command)) {
-        const named = [...pathsOfCall(call.name, call.arguments), ...pathsInCommand(command)]
-        for (const raw of named) {
+      let cwd = root
+      let anyReadSegment = false
+      for (const segment of splitShellSegments(command)) {
+        const nextCwd = advanceSegmentCwd(segment, cwd)
+        if (nextCwd !== undefined) { cwd = nextCwd; continue }
+        if (!isReadCommand(segment)) continue
+        anyReadSegment = true
+        for (const raw of pathsInCommand(segment)) {
+          const path = resolveArtifactPath(cwd, raw)
+          if (path !== '') out.push({ path, tool: call.name, seq: call.seq, kind: 'command', command })
+        }
+      }
+      if (anyReadSegment) {
+        for (const raw of pathsOfCall(call.name, call.arguments)) {
           const path = resolveArtifactPath(root, raw)
           if (path !== '') out.push({ path, tool: call.name, seq: call.seq, kind: 'command', command })
         }
@@ -764,7 +873,16 @@ export function collectObserved(events, turn, root, opts = {}) {
       // command. Treat that path as observed, not as a write: the pass gate
       // must still see a read-back before it can certify the file.
       const command = commandOf(call.arguments)
-      if (isWriteCommand(command)) raw.push(...pathsInCommand(command))
+      let cwd = root
+      for (const segment of splitShellSegments(command)) {
+        const nextCwd = advanceSegmentCwd(segment, cwd)
+        if (nextCwd !== undefined) { cwd = nextCwd; continue }
+        if (isWriteCommand(segment)) {
+          for (const item of pathsInCommand(segment)) {
+            record(resolveArtifactPath(cwd, item), call.seq, false)
+          }
+        }
+      }
     }
     for (const item of raw) record(item, call.seq, presentTools.has(call.name))
   }
@@ -817,7 +935,7 @@ export function collectChecks(events, turn, opts = {}) {
       seq: call.seq,
     })
   }
-  return out.slice(-8)
+  return opts.uncapped === true ? out : out.slice(-8)
 }
 
 function textOfMessage(message) {
@@ -877,6 +995,17 @@ export function snapshotFile(path) {
   }
 }
 
+/** Slice a string to `maxChars` without splitting a UTF-16 surrogate pair. */
+function safeSlice(text, maxChars) {
+  if (text.length <= maxChars) return text
+  let end = Math.max(0, maxChars)
+  if (end > 0) {
+    const code = text.charCodeAt(end - 1)
+    if (code >= 0xd800 && code <= 0xdbff) end -= 1
+  }
+  return text.slice(0, end)
+}
+
 /** Bounded text read; returns `{ text, truncated }` or undefined. */
 export function readText(path, maxChars = 4000) {
   let fd
@@ -888,10 +1017,15 @@ export function readText(path, maxChars = 4000) {
     const bytes = Math.min(stat.size, Math.max(1, maxChars) * 4)
     fd = openSync(path, 'r')
     const buffer = Buffer.allocUnsafe(bytes)
-    const read = readSync(fd, buffer, 0, bytes, 0)
-    let text = buffer.subarray(0, read).toString('utf8')
-    const truncated = stat.size > read || text.length > maxChars
-    if (text.length > maxChars) text = text.slice(0, maxChars)
+    let total = 0
+    while (total < bytes) {
+      const n = readSync(fd, buffer, total, bytes - total, total)
+      if (n <= 0) break
+      total += n
+    }
+    let text = buffer.subarray(0, total).toString('utf8')
+    const truncated = stat.size > total || text.length > maxChars
+    if (text.length > maxChars) text = safeSlice(text, maxChars)
     return { text, truncated, size: stat.size }
   } catch {
     return undefined
@@ -902,22 +1036,14 @@ export function readText(path, maxChars = 4000) {
   }
 }
 
-/** Decode common XML character entities (decoding `&amp;` last to avoid double-unescaping). */
+/** Decode XML character entities in a single pass (prevents double-unescaping `&#38;lt;`). */
 function decodeXmlEntities(text) {
-  return String(text ?? '')
-    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => {
-      const cp = Number.parseInt(hex, 16)
-      return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : ''
-    })
-    .replace(/&#(\d+);/g, (_, dec) => {
-      const cp = Number.parseInt(dec, 10)
-      return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : ''
-    })
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;|&#39;/g, "'")
-    .replace(/&amp;/g, '&')
+  const NAMED = { lt: '<', gt: '>', quot: '"', apos: "'", amp: '&' }
+  return String(text ?? '').replace(/&(?:#x([0-9a-fA-F]+)|#(\d+)|(lt|gt|quot|apos|amp));/g, (match, hex, dec, named) => {
+    if (named !== undefined) return NAMED[named] ?? match
+    const cp = hex !== undefined ? Number.parseInt(hex, 16) : Number.parseInt(dec, 10)
+    return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : ''
+  })
 }
 
 /**
@@ -944,7 +1070,10 @@ function readZipEntries(path, predicate, {
     let eocd = -1
     const floor = Math.max(0, buffer.length - 22 - 65535)
     for (let i = buffer.length - 22; i >= floor; i -= 1) {
-      if (buffer.readUInt32LE(i) === 0x06054b50) { eocd = i; break }
+      if (buffer.readUInt32LE(i) === 0x06054b50 && i + 22 + buffer.readUInt16LE(i + 20) === buffer.length) {
+        eocd = i
+        break
+      }
     }
     if (eocd < 0) return undefined
     const entries = buffer.readUInt16LE(eocd + 10)
@@ -953,6 +1082,7 @@ function readZipEntries(path, predicate, {
     let cursor = cdOffset
     let totalBytes = 0
     const out = new Map()
+    const skipped = new Set()
     const limit = Math.min(entries, maxEntries)
     for (let index = 0; index < limit; index += 1) {
       if (cursor + 46 > buffer.length || buffer.readUInt32LE(cursor) !== 0x02014b50) return undefined
@@ -965,35 +1095,53 @@ function readZipEntries(path, predicate, {
       const localOffset = buffer.readUInt32LE(cursor + 42)
       const nameEnd = cursor + 46 + nameLength
       if (nameEnd > buffer.length) return undefined
-      const name = buffer.subarray(cursor + 46, nameEnd).toString('utf8').replace(/\\/g, '/')
+      const rawName = buffer.subarray(cursor + 46, nameEnd).toString('utf8').replace(/\\/g, '/').replace(/^(?:\.\/|\/)+/, '')
       cursor = nameEnd + extraLength + commentLength
-      if (!predicate(name)) continue
-      if (compressedSize === 0xffffffff || localOffset === 0xffffffff) continue
-      if (uncompressedSize > maxEntryBytes || totalBytes + uncompressedSize > maxTotalBytes) continue
-      if (localOffset + 30 > buffer.length || buffer.readUInt32LE(localOffset) !== 0x04034b50) continue
+      if (!predicate(rawName)) continue
+      if (compressedSize === 0xffffffff || localOffset === 0xffffffff) { skipped.add(rawName.toLowerCase()); continue }
+      const remainingTotal = maxTotalBytes - totalBytes
+      const budget = Math.min(maxEntryBytes, remainingTotal)
+      if (budget <= 0 || uncompressedSize > budget) { skipped.add(rawName.toLowerCase()); continue }
+      if (localOffset + 30 > buffer.length || buffer.readUInt32LE(localOffset) !== 0x04034b50) { skipped.add(rawName.toLowerCase()); continue }
       const localNameLen = buffer.readUInt16LE(localOffset + 26)
       const localExtraLen = buffer.readUInt16LE(localOffset + 28)
       const dataStart = localOffset + 30 + localNameLen + localExtraLen
       const dataEnd = dataStart + compressedSize
-      if (dataEnd > buffer.length) continue
+      if (dataEnd > buffer.length) { skipped.add(rawName.toLowerCase()); continue }
       const raw = buffer.subarray(dataStart, dataEnd)
       let decoded
-      if (method === 0) {
-        if (raw.length > maxEntryBytes) continue
-        decoded = raw
-      } else if (method === 8) {
-        decoded = inflateRawSync(raw, { maxOutputLength: maxEntryBytes })
-      } else {
+      try {
+        if (method === 0) {
+          if (raw.length > budget) { skipped.add(rawName.toLowerCase()); continue }
+          decoded = raw
+        } else if (method === 8) {
+          decoded = inflateRawSync(raw, { maxOutputLength: budget })
+        } else {
+          skipped.add(rawName.toLowerCase())
+          continue
+        }
+      } catch {
+        skipped.add(rawName.toLowerCase())
         continue
       }
       totalBytes += decoded.length
       if (totalBytes > maxTotalBytes) break
-      out.set(name, decoded.toString('utf8'))
+      out.set(rawName, decoded.toString('utf8'))
     }
-    return { entries: out, size: buffer.length }
+    return { entries: out, skipped, size: buffer.length }
   } catch {
     return undefined
   }
+}
+
+/** Case-insensitive lookup helper over ZIP entries. */
+function getZipEntry(entries, target) {
+  if (entries.has(target)) return entries.get(target)
+  const lower = target.toLowerCase()
+  for (const [k, v] of entries) {
+    if (k.toLowerCase() === lower) return v
+  }
+  return undefined
 }
 
 /** Parse `<Relationship Id="..." Target="..."/>` pairs from an OOXML `.rels` file. */
@@ -1001,9 +1149,11 @@ function parseXmlRels(xml) {
   const map = new Map()
   for (const match of String(xml ?? '').matchAll(/<Relationship\b([^>]+)\/?\s*>/g)) {
     const attrs = match[1]
-    const id = /\bId="([^"]+)"/.exec(attrs)?.[1]
-    const target = /\bTarget="([^"]+)"/.exec(attrs)?.[1]
-    if (id && target) map.set(id, target)
+    const id = /\bId=(?:"([^"]+)"|'([^']+)')/.exec(attrs)
+    const target = /\bTarget=(?:"([^"]+)"|'([^']+)')/.exec(attrs)
+    const idVal = id?.[1] ?? id?.[2]
+    const targetVal = target?.[1] ?? target?.[2]
+    if (idVal && targetVal) map.set(idVal, targetVal)
   }
   return map
 }
@@ -1029,32 +1179,38 @@ function resolveOoxmlTarget(baseDir, target) {
  * every Word deliverable as "unreadable".
  */
 function readDocxText(path, maxChars = 4000) {
-  const zip = readZipEntries(path, name => name === 'word/document.xml')
-  const xml = zip?.entries.get('word/document.xml')
+  const zip = readZipEntries(path, name => name.toLowerCase() === 'word/document.xml')
+  const xml = zip === undefined ? undefined : getZipEntry(zip.entries, 'word/document.xml')
   if (xml === undefined) return undefined
-  const text = decodeXmlEntities(
-    xml
-      .replace(/<w:tab[^>]*\/>/g, '\t')
-      .replace(/<w:(?:br|cr)[^>]*\/>/g, '\n')
-      .replace(/<\/w:p>/g, '\n')
-      .replace(/<[^>]+>/g, ''),
-  )
+  // Exclude tracked deletions (`<w:del>`/`<w:delText>`), field codes (`<w:instrText>`),
+  // and drawing coordinate metadata (`<wp:posOffset>` inside `<w:drawing>`).
+  const cleaned = xml
+    .replace(/<w:del\b[\s\S]*?<\/w:del>/g, '')
+    .replace(/<w:delText\b[\s\S]*?<\/w:delText>/g, '')
+    .replace(/<w:instrText\b[\s\S]*?<\/w:instrText>/g, '')
+    .replace(/<w:drawing\b[\s\S]*?<\/w:drawing>/g, '')
+    .replace(/<w:tab\b[^>]*\/?>(?:<\/w:tab>)?/g, '\t')
+    .replace(/<w:(?:br|cr)\b[^>]*\/?>(?:<\/w:(?:br|cr)>)?/g, '\n')
+    .replace(/<\/w:tc>/g, '\t')
+    .replace(/<\/w:p>/g, '\n')
+    .replace(/<[^>]+>/g, '')
+  const text = decodeXmlEntities(cleaned)
+    .replace(/[ \t]+\n/g, '\n')
     .replace(/\n{3,}/g, '\n\n')
     .trim()
   const truncated = text.length > maxChars
-  return { text: truncated ? text.slice(0, maxChars) : text, truncated, size: zip.size }
+  return { text: truncated ? safeSlice(text, maxChars) : text, truncated, size: zip.size }
 }
 
-/** Extract paragraphs from a DrawingML slide or notes XML (`<a:p>` -> `<a:t>`). */
+/** Extract paragraphs from a DrawingML slide or notes XML (`<a:p>` -> `<a:t>` / `<a:br>` / `<a:tab>`). */
 function extractDrawingMlText(xml) {
   const lines = []
   for (const para of String(xml ?? '').matchAll(/<a:p(?:\s[^>]*)?(?<!\/)>([\s\S]*?)<\/a:p>/g)) {
-    const body = para[1]
-      .replace(/<a:tab[^>]*\/>/g, '\t')
-      .replace(/<a:br[^>]*\/>/g, '\n')
     let buf = ''
-    for (const run of body.matchAll(/<a:t(?:\s[^>]*)?(?<!\/)>([\s\S]*?)<\/a:t>/g)) {
-      buf += decodeXmlEntities(run[1])
+    for (const token of para[1].matchAll(/<a:t(?:\s[^>]*)?(?<!\/)>([\s\S]*?)<\/a:t>|(<a:br\b[^>]*\/?>(?:<\/a:br>)?)|(<a:tab\b[^>]*\/?>(?:<\/a:tab>)?)/g)) {
+      if (token[1] !== undefined) buf += decodeXmlEntities(token[1])
+      else if (token[2] !== undefined) buf += '\n'
+      else if (token[3] !== undefined) buf += '\t'
     }
     const cleaned = buf.replace(/[ \t]+\n/g, '\n').trim()
     if (cleaned !== '') lines.push(cleaned)
@@ -1145,20 +1301,28 @@ function readPptxText(path, maxChars = 4000) {
 function readXlsxText(path, maxChars = 4000) {
   const zip = readZipEntries(
     path,
-    name => name === 'xl/workbook.xml'
-      || name === 'xl/_rels/workbook.xml.rels'
-      || name === 'xl/sharedStrings.xml'
-      || /^xl\/worksheets\/sheet\d+\.xml$/.test(name),
+    name => {
+      const lower = name.toLowerCase()
+      return lower === 'xl/workbook.xml'
+        || lower === 'xl/_rels/workbook.xml.rels'
+        || lower === 'xl/sharedstrings.xml'
+        || /^xl\/worksheets\/[^/]+\.xml$/.test(lower)
+    },
   )
   if (zip === undefined) return undefined
-  const wbXml = zip.entries.get('xl/workbook.xml') ?? ''
-  const wbRels = parseXmlRels(zip.entries.get('xl/_rels/workbook.xml.rels') ?? '')
+  const wbXml = getZipEntry(zip.entries, 'xl/workbook.xml') ?? ''
+  const wbRels = parseXmlRels(getZipEntry(zip.entries, 'xl/_rels/workbook.xml.rels') ?? '')
   const sharedStrings = []
-  const ssXml = zip.entries.get('xl/sharedStrings.xml')
+  const ssXml = getZipEntry(zip.entries, 'xl/sharedStrings.xml')
+  const sharedStringsSkipped = ssXml === undefined && zip.skipped?.has('xl/sharedstrings.xml') === true
   if (ssXml !== undefined) {
-    for (const si of ssXml.matchAll(/<si(?:\s[^>]*)?(?<!\/)>([\s\S]*?)<\/si>/g)) {
+    // Match both self-closing `<si/>` (preserving 0-based index alignment) and
+    // `<si>...</si>`, stripping CJK phonetic `<rPh>` runs before extracting `<t>`.
+    for (const si of ssXml.matchAll(/<si\b[^>]*\/>|<si(?:\s[^>]*)?(?<!\/)>([\s\S]*?)<\/si>/g)) {
+      if (si[1] === undefined) { sharedStrings.push(''); continue }
+      const body = si[1].replace(/<rPh\b[\s\S]*?<\/rPh>/g, '')
       let val = ''
-      for (const t of si[1].matchAll(/<t(?:\s[^>]*)?(?<!\/)>([\s\S]*?)<\/t>/g)) {
+      for (const t of body.matchAll(/<t(?:\s[^>]*)?(?<!\/)>([\s\S]*?)<\/t>/g)) {
         val += decodeXmlEntities(t[1])
       }
       sharedStrings.push(val)
@@ -1168,32 +1332,34 @@ function readXlsxText(path, maxChars = 4000) {
   const seen = new Set()
   for (const match of wbXml.matchAll(/<sheet\b([^>]+)\/?>/g)) {
     const attrs = match[1]
-    const name = decodeXmlEntities(/\bname="([^"]+)"/.exec(attrs)?.[1] ?? '')
-    const rId = /\br:id="([^"]+)"/.exec(attrs)?.[1]
+    const name = decodeXmlEntities(/\bname=(?:"([^"]+)"|'([^']+)')/.exec(attrs)?.[1] ?? /\bname='([^']+)'/.exec(attrs)?.[1] ?? '')
+    const rId = /\br:id=(?:"([^"]+)"|'([^']+)')/.exec(attrs)?.[1] ?? /\br:id='([^']+)'/.exec(attrs)?.[1]
     const target = rId ? wbRels.get(rId) : undefined
     if (!target) continue
     const full = resolveOoxmlTarget('xl/', target)
-    if (zip.entries.has(full) && !seen.has(full)) {
-      seen.add(full)
+    const key = full.toLowerCase()
+    if (getZipEntry(zip.entries, full) !== undefined && !seen.has(key)) {
+      seen.add(key)
       sheets.push({ name: name || basename(full), path: full })
     }
   }
   const fallbackSheets = [...zip.entries.keys()]
-    .filter(name => /^xl\/worksheets\/sheet\d+\.xml$/.test(name) && !seen.has(name))
-    .sort((a, b) => Number(a.match(/sheet(\d+)\.xml$/)?.[1] ?? 0) - Number(b.match(/sheet(\d+)\.xml$/)?.[1] ?? 0))
+    .filter(name => /^xl\/worksheets\/[^/]+\.xml$/i.test(name) && !seen.has(name.toLowerCase()))
+    .sort((a, b) => Number(a.match(/(\d+)\.xml$/i)?.[1] ?? 0) - Number(b.match(/(\d+)\.xml$/i)?.[1] ?? 0))
   for (const full of fallbackSheets) {
     sheets.push({ name: basename(full, '.xml'), path: full })
   }
   if (sheets.length === 0) return undefined
 
   const lines = [`【XLSX 概览】共 ${sheets.length} 个工作表：${sheets.map(s => s.name).join('、')}`]
-  let used = lines[0].length
+  if (sharedStringsSkipped) lines.push('（注意：sharedStrings.xml 超出单条目上限，部分共享字符串单元格无法展开）')
+  let used = lines.join('\n').length
   let hitCap = false
   for (const sheet of sheets) {
     const header = `\n--- Sheet: ${sheet.name} ---`
     lines.push(header)
     used += header.length + 1
-    const xml = zip.entries.get(sheet.path) ?? ''
+    const xml = getZipEntry(zip.entries, sheet.path) ?? ''
     let rowCount = 0
     for (const rowMatch of xml.matchAll(/<row(?:\s([^>]*))?(?<!\/)>([\s\S]*?)<\/row>/g)) {
       const rowNum = /\br="(\d+)"/.exec(rowMatch[1] ?? '')?.[1] ?? String(rowCount + 1)
@@ -1205,15 +1371,16 @@ function readXlsxText(path, maxChars = 4000) {
         const type = /\bt="([^"]+)"/.exec(attrs)?.[1] ?? ''
         let value = ''
         if (type === 's') {
-          const idx = Number(/<v>([^<]*)<\/v>/.exec(inner)?.[1])
+          const idx = Number(/<v(?:\s[^>]*)?>([^<]*)<\/v>/.exec(inner)?.[1])
           value = Number.isInteger(idx) && idx >= 0 && idx < sharedStrings.length ? sharedStrings[idx] : ''
         } else if (type === 'inlineStr') {
-          for (const t of inner.matchAll(/<t(?:\s[^>]*)?(?<!\/)>([\s\S]*?)<\/t>/g)) value += decodeXmlEntities(t[1])
+          const inlineBody = inner.replace(/<rPh\b[\s\S]*?<\/rPh>/g, '')
+          for (const t of inlineBody.matchAll(/<t(?:\s[^>]*)?(?<!\/)>([\s\S]*?)<\/t>/g)) value += decodeXmlEntities(t[1])
         } else if (type === 'b') {
-          const raw = /<v>([^<]*)<\/v>/.exec(inner)?.[1]
+          const raw = /<v(?:\s[^>]*)?>([^<]*)<\/v>/.exec(inner)?.[1]
           value = raw === '1' ? 'TRUE' : (raw === '0' ? 'FALSE' : '')
         } else {
-          const raw = /<v>([^<]*)<\/v>/.exec(inner)?.[1]
+          const raw = /<v(?:\s[^>]*)?>([^<]*)<\/v>/.exec(inner)?.[1]
           if (raw !== undefined) value = decodeXmlEntities(raw)
           else {
             const formula = /<f[^>]*>([^<]*)<\/f>/.exec(inner)?.[1]
@@ -1233,13 +1400,13 @@ function readXlsxText(path, maxChars = 4000) {
         break
       }
     }
-    if (rowCount === 0) lines.push('（空工作表）')
+    if (rowCount === 0) lines.push(sharedStringsSkipped ? '（共享字符串表过大，无法展开单元格）' : '（空工作表）')
     if (hitCap) break
   }
   const text = lines.join('\n')
   const truncated = hitCap || text.length > maxChars
   return {
-    text: text.length > maxChars ? text.slice(0, maxChars) : text,
+    text: text.length > maxChars ? safeSlice(text, maxChars) : text,
     truncated,
     size: zip.size,
     pageCount: sheets.length,
@@ -1262,7 +1429,7 @@ export function readArtifactText(path, maxChars = 4000) {
  */
 export function readArtifactSlice(path, { offset = 0, limit = 4000, lineStart, lineEnd, query } = {}) {
   const hasQuery = typeof query === 'string' && query.trim() !== ''
-  const hasLines = Number.isFinite(Number(lineStart)) && Number(lineStart) >= 1
+  const hasLines = lineStart !== undefined && lineStart !== null && lineStart !== '' && Number.isFinite(Number(lineStart)) && Number(lineStart) >= 1
   if (hasQuery || hasLines) {
     const full = readArtifactText(path, 200000)
     if (full === undefined) return undefined
@@ -1288,19 +1455,20 @@ export function readArtifactSlice(path, { offset = 0, limit = 4000, lineStart, l
       }
       const joined = out.join('\n')
       return {
-        text: joined.length > limit ? joined.slice(0, limit) : joined,
+        text: joined.length > limit ? safeSlice(joined, limit) : joined,
         truncated: full.truncated || joined.length > limit,
         mode: 'query',
       }
     }
     const startIdx = Math.max(0, Math.floor(Number(lineStart)) - 1)
-    const endIdx = Number.isFinite(Number(lineEnd)) && Number(lineEnd) >= Number(lineStart)
+    const hasEnd = lineEnd !== undefined && lineEnd !== null && lineEnd !== '' && Number.isFinite(Number(lineEnd)) && Number(lineEnd) >= Number(lineStart)
+    const endIdx = hasEnd
       ? Math.min(lines.length, Math.floor(Number(lineEnd)))
       : Math.min(lines.length, startIdx + 120)
     if (startIdx >= lines.length) return { text: '', truncated: false, mode: 'lines', eof: true, totalLines: lines.length }
     const joined = lines.slice(startIdx, endIdx).map((line, i) => `${startIdx + i + 1}: ${line}`).join('\n')
     return {
-      text: joined.length > limit ? joined.slice(0, limit) : joined,
+      text: joined.length > limit ? safeSlice(joined, limit) : joined,
       truncated: full.truncated || endIdx < lines.length || joined.length > limit,
       mode: 'lines',
       totalLines: lines.length,
@@ -1308,6 +1476,9 @@ export function readArtifactSlice(path, { offset = 0, limit = 4000, lineStart, l
   }
   const text = readArtifactText(path, offset + limit)
   if (text === undefined) return undefined
+  if (text.text === '' && offset === 0) {
+    return { text: '（空文件，0 字符）', truncated: false, mode: 'offset', empty: true, eof: false }
+  }
   const raw = text.text.slice(offset, offset + limit)
   if (raw === '') return { text: '', truncated: false, mode: 'offset', eof: true }
   return {
@@ -1353,18 +1524,63 @@ export function scanArtifacts({ events, turn, root, previous, anchor, carried, f
     readSeq.set(key, Math.max(readSeq.get(key) ?? -1, item.seq ?? -1))
   }
   const prior = new Map((Array.isArray(previous) ? previous : []).map(item => [pathKey(item.path), item]))
-  const checks = collectChecks(events, turn, { ...opts, round: round ?? turn })
+  // Compute successful verification checks over ALL shell commands of this turn
+  // before capping the displayed `checks` list to the last 8.
+  const allChecks = collectChecks(events, turn, { ...opts, round: round ?? turn, uncapped: true })
+  const checks = allChecks.slice(-8)
   // A successful test/build/render command verifies the files the round
   // touched even when the command never names each one. It must run *after*
   // that write: a test that ran before the edit says nothing about the edit.
-  const successfulChecks = checks.filter(item => item.ok === true && isVerificationCommand(item.command))
+  const successfulChecks = allChecks.filter(item => item.ok === true && isVerificationCommand(item.command))
   const context = [anchor, focus, ...(Array.isArray(carried) ? carried : [])].filter(Boolean).join('\n').toLowerCase()
-  const namesPath = (text, path) => text !== ''
-    && (text.includes(path.toLowerCase()) || text.includes(basename(path).toLowerCase()))
+  const escapeRegex = (str) => str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const namesPath = (text, path) => {
+    if (text === '') return false
+    const fullLower = path.toLowerCase()
+    if (text.includes(fullLower)) return true
+    const base = basename(path).toLowerCase()
+    if (base === '') return false
+    // Require token/path boundaries around the basename so `t.md` doesn't match `report.md`.
+    const pattern = new RegExp(`(?:^|[\\s"'` + '`' + `/\\\\（(【\\[「『“‘，。；：、])${escapeRegex(base)}(?=$|[\\s"'` + '`' + `）)】\\]」』”’，。；：、!?,])`, 'i')
+    return pattern.test(text)
+  }
   const forceRefresh = opts.forceRefresh === true
+
+  // Allocate monotonically increasing unique `aN` IDs so deleting an earlier
+  // artifact never collides with a retained higher ID (e.g. duplicate `a2`).
+  // Only count prior entries that belong to this workspace root (entries from
+  // a different cwd are ignored below and must not shift IDs in a new workspace).
+  const usedIds = new Set()
+  let maxIdNum = 0
+  for (const item of prior.values()) {
+    if (typeof item?.path !== 'string' || item.path === '') continue
+    if (isSecretPath(item.path) || isIgnoredPath(item.path, root) || !withinRoot(root, item.path)) continue
+    if (typeof item?.id === 'string' && item.id !== '') {
+      usedIds.add(item.id)
+      const match = /^a(\d+)$/.exec(item.id)
+      if (match) maxIdNum = Math.max(maxIdNum, Number(match[1]))
+    }
+  }
+  const assignedIds = new Set()
+  const allocateId = (preferred) => {
+    if (typeof preferred === 'string' && preferred !== '' && !assignedIds.has(preferred)) {
+      assignedIds.add(preferred)
+      usedIds.add(preferred)
+      return preferred
+    }
+    let nextId
+    do {
+      maxIdNum += 1
+      nextId = `a${maxIdNum}`
+    } while (usedIds.has(nextId) || assignedIds.has(nextId))
+    usedIds.add(nextId)
+    assignedIds.add(nextId)
+    return nextId
+  }
 
   const paths = new Set([...prior.keys(), ...written, ...observedByPath.keys()])
   const manifest = []
+  const omittedDeletedKeys = new Set()
   for (const key of paths) {
     const old = prior.get(key)
     const path = old?.path
@@ -1380,6 +1596,7 @@ export function scanArtifacts({ events, turn, root, previous, anchor, carried, f
     // tool call) that was never presented and is not named by the anchor/ledger
     // should not permanently lock the goal in `ARTIFACT_MISSING`.
     if (stat === undefined && deletedByTool.has(key) && old?.presented !== true && !namesPath(context, path)) {
+      omittedDeletedKeys.add(key)
       continue
     }
     const kind = classifyArtifact(path)
@@ -1387,11 +1604,11 @@ export function scanArtifacts({ events, turn, root, previous, anchor, carried, f
     // result, and a file going stale after its round is exactly the regression
     // this audit exists to catch. Current focus only adds new relevance.
     const relevant = old?.relevant === true || written.has(key) || wsChanged.has(key) || seen?.presented === true || namesPath(context, path)
-    // The last (and penultimate) round refreshes every relevant text/HTML/OOXML
-    // (DOCX/PPTX/XLSX) artifact, not just the change set: a file nothing
-    // touched this round is exactly the one a stale audit would otherwise trust
-    // on old evidence.
-    const forcedRead = forceRefresh && relevant && (kind === 'text' || kind === 'html' || kind === 'document')
+    // The last (and penultimate) round refreshes untouched prior relevant
+    // text/HTML/OOXML artifacts (never brand-new unread writes from this round).
+    const forcedRead = forceRefresh && write === undefined && !wsChanged.has(key)
+      && old !== undefined && stat?.hash !== undefined && old.hash === stat.hash
+      && relevant && (kind === 'text' || kind === 'html' || kind === 'document')
       && readArtifactText(path, 1) !== undefined
     // A read *before* the write says nothing about the bytes the write left.
     // Without a write, any read this round is a valid read-back.
@@ -1407,16 +1624,20 @@ export function scanArtifacts({ events, turn, root, previous, anchor, carried, f
     else if (old === undefined || old.hash === undefined) status = readThis ? 'fresh' : 'unchecked'
     else if (readThis) status = 'fresh'
     else if (old.hash !== stat.hash) status = 'stale'
+    else if (old.status === 'stale' || old.status === 'unchecked') status = old.status
     else status = 'fresh'
+    const readback = (status === 'stale' || status === 'missing' || status === 'unchecked')
+      ? false
+      : (readThis || commandVerified || (write === undefined && !wsChanged.has(key) && old?.readback === true))
     manifest.push({
-      id: old?.id ?? `a${manifest.length + 1}`,
+      id: allocateId(old?.id),
       path,
       kind,
       round: (write?.seq !== undefined || wsChanged.has(key)) ? (round ?? turn) : (old?.round ?? round ?? turn),
       hash: stat?.hash,
       size: stat?.size,
       checkKind: readThis ? 'read' : ((write !== undefined || wsChanged.has(key)) ? (commandVerified ? 'command' : 'write') : (old?.checkKind ?? 'none')),
-      readback: readThis || commandVerified || (write === undefined && !wsChanged.has(key) && old?.readback === true),
+      readback,
       presented: old?.presented === true || seen?.presented === true,
       status,
       relevant,
@@ -1424,7 +1645,8 @@ export function scanArtifacts({ events, turn, root, previous, anchor, carried, f
   }
 
   manifest.sort((a, b) => (a.relevant === b.relevant ? a.path.localeCompare(b.path) : a.relevant ? -1 : 1))
-  return { manifest: capManifest(manifest, opts.maxArtifacts ?? 24, written), writes, checks }
+  const effectiveWrites = writes.filter(item => !omittedDeletedKeys.has(pathKey(item.path)))
+  return { manifest: capManifest(manifest, opts.maxArtifacts ?? 24, written), writes: effectiveWrites, checks }
 }
 
 function capManifest(manifest, max, priorityPaths) {
@@ -1461,8 +1683,11 @@ export function artifactSection(manifest, {
     : (visionCapable
       ? '当前磁盘上的状态，不是上一轮的口头结论；支持 read_artifact 读取文本/文档及视觉查验图片'
       : '当前磁盘上的状态，不是上一轮的口头结论；stale/missing/unreadable/unchecked 不能算完成')
-  const lines = [`【产物现状】（${headerHint}）`]
-  let used = 0
+  const headerLine = `【产物现状】（${headerHint}）`
+  // Two-pass layout: reserve 1-line metadata headers for all artifacts first so
+  // greedy excerpts on early items never evict later relevant artifact entries.
+  const rows = []
+  let metaTotal = headerLine.length + 1
   for (const item of list) {
     const officeExt = officeRenderExtension(item.path)
     let hint = ''
@@ -1478,17 +1703,26 @@ export function artifactSection(manifest, {
     const head = `- ${item.id} ${item.kind} [${item.status}] ${item.path}`
     const meta = `(hash ${String(item.hash ?? 'none')}${item.size !== undefined ? `, ${item.size}B` : ''}, 第 ${item.round} 轮${item.readback ? ', 已回读' : ', 未回读'}${hint})`
     const line = `${head} ${meta}`
-    if (used + line.length > maxChars) break
+    if (metaTotal + line.length + 1 > maxChars) break
+    rows.push({ item, line })
+    metaTotal += line.length + 1
+  }
+  const lines = [headerLine]
+  let remaining = Math.max(0, maxChars - metaTotal)
+  const excerptEligible = rows.filter(({ item }) => item.relevant && item.status === 'fresh' && (item.kind === 'text' || item.kind === 'html' || item.kind === 'document'))
+  let eligibleLeft = excerptEligible.length
+  for (const { item, line } of rows) {
     lines.push(line)
-    used += line.length + 1
-    if (item.relevant && item.status === 'fresh' && (item.kind === 'text' || item.kind === 'html' || item.kind === 'document') && used < maxChars) {
-      const excerpt = readArtifactText(item.path, Math.min(1200, Math.max(200, maxChars - used - 200)))
+    if (item.relevant && item.status === 'fresh' && (item.kind === 'text' || item.kind === 'html' || item.kind === 'document') && remaining > 80) {
+      const share = Math.min(1200, Math.max(200, Math.floor(remaining / Math.max(1, eligibleLeft))))
+      eligibleLeft -= 1
+      const excerpt = readArtifactText(item.path, Math.min(share, remaining - 40))
       if (excerpt !== undefined && excerpt.text.trim() !== '') {
         const body = excerpt.truncated ? `${excerpt.text}\n…[截断]` : excerpt.text
         const block = `  ${body.split('\n').slice(0, 24).join('\n  ')}`
-        if (used + block.length <= maxChars) {
+        if (block.length + 1 <= remaining) {
           lines.push(block)
-          used += block.length + 1
+          remaining -= block.length + 1
         }
       }
     }
@@ -1509,6 +1743,7 @@ export function gateVerdict(verdict, {
   officeRenderCapable = false,
   verifierVisualReads = undefined,
   renderFailedIds = undefined,
+  humanConfirmedIds = undefined,
 }) {
   if (verdict.passed !== true) return verdict
   const problems = []
@@ -1523,6 +1758,9 @@ export function gateVerdict(verdict, {
   const failedRenderSet = renderFailedIds instanceof Set
     ? renderFailedIds
     : new Set(Array.isArray(renderFailedIds) ? renderFailedIds : [])
+  const confirmedVisualSet = humanConfirmedIds instanceof Set
+    ? humanConfirmedIds
+    : new Set(Array.isArray(humanConfirmedIds) ? humanConfirmedIds : [])
   // One re-hash per path, shared by the relevance sweep and the reference check.
   const liveCache = new Map()
   const liveOf = (path) => {
@@ -1544,6 +1782,7 @@ export function gateVerdict(verdict, {
     (item.kind === 'image' && visionCapable === true && readIds.has(item.id))
     || (isRenderableBinary(item) && officeRenderCapable === true && readIds.has(item.id))
   )
+  const isHumanConfirmedVisual = item => item !== undefined && isVisual(item) && confirmedVisualSet.has(item.id)
   const visualGapMessage = (item) => {
     const name = basename(item.path)
     if (item.kind === 'image') {
@@ -1568,7 +1807,7 @@ export function gateVerdict(verdict, {
     const item = byPath.get(pathKey(write.path))
     if (item === undefined) {
       add('WRITE_NOT_TRACKED', `写入 ${basename(write.path)} 没有被纳入产物清单，无法核验`, { artifactPath: write.path })
-    } else if (item.readback !== true && !readIds.has(item.id)) {
+    } else if (item.readback !== true && !readIds.has(item.id) && !isHumanConfirmedVisual(item)) {
       add('WRITE_NO_READBACK', `写入 ${basename(write.path)} 后没有回读或验证结果`, { artifactId: item.id, artifactPath: item.path, kind: item.kind })
     }
   }
@@ -1578,7 +1817,7 @@ export function gateVerdict(verdict, {
     const live = liveOf(item.path)
     if (live === undefined || item.status === 'missing') {
       add('ARTIFACT_MISSING', `${basename(item.path)} 已不存在（missing）`, { artifactId: item.id, artifactPath: item.path, kind: item.kind })
-    } else if (live.hash === undefined || (item.status === 'unreadable' && !isVisionVerifiedVisual(item))) {
+    } else if (live.hash === undefined || (item.status === 'unreadable' && !isVisionVerifiedVisual(item) && !isHumanConfirmedVisual(item))) {
       if (item.kind === 'image' && visionCapable === true && live.hash !== undefined && !failedRenderSet.has(item.id)) {
         // Vision-capable route can inspect this image directly via read_artifact.
         add('VERIFIER_NOT_READ', `图片产物 ${item.id}（${basename(item.path)}）尚未由视觉验证器读取`, { artifactId: item.id, artifactPath: item.path, kind: item.kind })
@@ -1598,7 +1837,7 @@ export function gateVerdict(verdict, {
       if (!readIds.has(item.id)) {
         add('ARTIFACT_UNCHECKED', `${basename(item.path)} 尚未回读（unchecked）`, { artifactId: item.id, artifactPath: item.path, kind: item.kind })
       }
-    } else if (item.readback !== true && !readIds.has(item.id)) {
+    } else if (item.readback !== true && !readIds.has(item.id) && !isHumanConfirmedVisual(item)) {
       add('ARTIFACT_NO_READBACK', `${basename(item.path)} 还没有回读或验证结果`, { artifactId: item.id, artifactPath: item.path, kind: item.kind })
     }
   }
@@ -1629,7 +1868,9 @@ export function gateVerdict(verdict, {
         add('REF_UNKNOWN', `artifactRefs 引用了不存在的产物 ${ref.id}`, { artifactId: ref.id })
       } else {
         const live = liveOf(item.path)
-        if (live === undefined || live.hash === undefined) {
+        if (live === undefined) {
+          add('REF_MISSING', `${item.id} 已不存在（missing）`, { artifactId: item.id, artifactPath: item.path, kind: item.kind })
+        } else if (live.hash === undefined) {
           if (isVisual(item)) {
             add('REF_UNREADABLE_VISUAL', visualGapMessage(item), { artifactId: item.id, artifactPath: item.path, kind: item.kind })
           } else {
@@ -1637,9 +1878,13 @@ export function gateVerdict(verdict, {
           }
         } else if (!hashMatches(ref.hash, live.hash) || (item.hash !== undefined && item.hash !== live.hash)) {
           add('REF_HASH_MISMATCH', `${item.id} 的哈希与当前文件不一致`, { artifactId: item.id, artifactPath: item.path, kind: item.kind })
-        } else if (item.status !== 'fresh' && !readIds.has(item.id)) {
-          if ((item.kind === 'image' && visionCapable === true && !failedRenderSet.has(item.id))
+        } else if (item.status !== 'fresh' && !readIds.has(item.id) && !isHumanConfirmedVisual(item)) {
+          if (item.status === 'unchecked'
+            || (item.kind === 'image' && visionCapable === true && !failedRenderSet.has(item.id))
             || (isRenderableBinary(item) && officeRenderCapable === true && !failedRenderSet.has(item.id))) {
+            // `unchecked` and vision-readable artifacts are already tracked as
+            // repairable gaps (`ARTIFACT_UNCHECKED` / `VERIFIER_NOT_READ`);
+            // citing their live hash must not downgrade `repairable` to false.
             if (item.relevant) citedRelevant = true
           } else {
             add('REF_NOT_FRESH', `${item.id} 当前状态是 ${item.status}，不能据此通过`, { artifactId: item.id, artifactPath: item.path, kind: item.kind })
@@ -1718,8 +1963,12 @@ function artifactHome() {
   return process.env.DSH_GOAL_ITERATION_HOME || join(homedir(), '.dsh')
 }
 
+const WINDOWS_RESERVED_NAME = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/i
+let tempNonce = 0
+
 function manifestPath(sessionId) {
-  const safe = String(sessionId ?? 'session').replace(/[^A-Za-z0-9._-]+/g, '_').slice(0, 80)
+  let safe = String(sessionId ?? '').replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^\.+/, '').slice(0, 80)
+  if (safe === '' || WINDOWS_RESERVED_NAME.test(safe)) safe = `session_${safe || 'default'}`
   return join(artifactHome(), 'goal-iteration-artifacts', `${safe}.json`)
 }
 
@@ -1745,10 +1994,22 @@ export function saveManifest(sessionId, artifacts, goalId = '') {
     const dir = join(artifactHome(), 'goal-iteration-artifacts')
     mkdirSync(dir, { recursive: true })
     const target = manifestPath(sessionId)
-    temp = `${target}.${process.pid}.tmp`
-    const trimmed = (Array.isArray(artifacts) ? artifacts : []).slice(0, 64)
-    writeFileSync(temp, JSON.stringify({ version: 1, goalId: String(goalId ?? ''), artifacts: trimmed }, null, 2))
-    renameSync(temp, target)
+    const payload = JSON.stringify({ version: 1, goalId: String(goalId ?? ''), artifacts: (Array.isArray(artifacts) ? artifacts : []).slice(0, 64) }, null, 2)
+    tempNonce = (tempNonce + 1) % 1000000
+    temp = `${target}.${process.pid}.${tempNonce}.tmp`
+    writeFileSync(temp, payload, 'utf8')
+    try {
+      renameSync(temp, target)
+    } catch (renameErr) {
+      // On Windows, AV/indexer or concurrent readers can trigger transient
+      // EPERM/EACCES/EBUSY on atomic rename over an existing file.
+      if (renameErr?.code === 'EPERM' || renameErr?.code === 'EACCES' || renameErr?.code === 'EBUSY') {
+        writeFileSync(target, payload, 'utf8')
+        try { unlinkSync(temp) } catch { /* ignore */ }
+      } else {
+        throw renameErr
+      }
+    }
     temp = ''
   } catch {
     // The audit must not fail because the sidecar is unwritable, and a failed

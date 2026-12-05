@@ -1083,12 +1083,139 @@ test('OOXML parsers tolerate self-closing empty tags like <a:p/>, <a:t/>, <row/>
     const xlsx = join(root, 'selfclose.xlsx')
     makeZip(xlsx, [
       ['xl/sharedStrings.xml', '<sst><si/><si><t/><t>真实单元格</t></si></sst>'],
-      ['xl/worksheets/sheet1.xml', '<worksheet><sheetData><row r="1"/><row r="2"><c r="A2" t="s"><v>0</v></c><c r="B2" t="inlineStr"><is><t/><t>内联值</t></is></c></row></sheetData></worksheet>'],
+      ['xl/worksheets/sheet1.xml', '<worksheet><sheetData><row r="1"/><row r="2"><c r="A2" t="s"><v>1</v></c><c r="B2" t="inlineStr"><is><t/><t>内联值</t></is></c><c r="C2" t="s"><v>0</v></c></row></sheetData></worksheet>'],
     ])
     const xt = readArtifactText(xlsx, 1000)
     assert.ok(xt !== undefined)
     assert.ok(xt.text.includes('A2:真实单元格'))
     assert.ok(xt.text.includes('B2:内联值'))
+    assert.ok(!xt.text.includes('C2:'), 'self-closing <si/> at index 0 resolves to empty without shifting index 1')
     assert.ok(!xt.text.includes('<t>'), 'self-closing <t/> must not bleed XML tags into extracted cells')
+  } finally { done() }
+})
+
+test('scanArtifacts allocates unique monotonic IDs after deletion, preserves stale status, and drops deleted writes', () => {
+  const { root, done } = workspace()
+  try {
+    const f1 = join(root, 'a-temp.txt')
+    const f2 = join(root, 'b-keep.txt')
+    const f3 = join(root, 'c-new.txt')
+    writeFileSync(f1, 'tmp')
+    writeFileSync(f2, 'keep-v1')
+    const round1 = scanArtifacts({
+      events: [
+        { seq: 1, type: 'turn/start', data: { turn: 1 } },
+        { seq: 2, type: 'tool/call', data: { name: 'write', callId: 'w1', arguments: JSON.stringify({ path: 'a-temp.txt' }) } },
+        { seq: 3, type: 'tool/call', data: { name: 'write', callId: 'w2', arguments: JSON.stringify({ path: 'b-keep.txt' }) } },
+        { seq: 4, type: 'tool/call', data: { name: 'read', callId: 'r1', arguments: JSON.stringify({ path: 'b-keep.txt' }) } },
+        { seq: 5, type: 'turn/end', data: { turn: 1 } },
+      ],
+      turn: 1, root, previous: [], anchor: '', carried: [], focus: '', round: 1,
+    })
+    assert.deepEqual(round1.manifest.map(i => i.id).sort(), ['a1', 'a2'])
+    const keepId = round1.manifest.find(i => i.path === f2).id
+
+    // Round 2: delete a-temp.txt via apply_patch, modify b-keep.txt externally (stale), write c-new.txt + failed write d-fail.txt
+    rmSync(f1)
+    writeFileSync(f2, 'keep-v2-external')
+    writeFileSync(f3, 'new-content')
+    const round2 = scanArtifacts({
+      events: [
+        { seq: 10, type: 'turn/start', data: { turn: 2 } },
+        { seq: 11, type: 'tool/call', data: { name: 'apply_patch', callId: 'p1', arguments: JSON.stringify({ patch: '*** Delete File: a-temp.txt\n' }) } },
+        { seq: 12, type: 'tool/call', data: { name: 'write', callId: 'w3', arguments: JSON.stringify({ path: 'c-new.txt' }) } },
+        { seq: 13, type: 'tool/call', data: { name: 'write', callId: 'w4', arguments: JSON.stringify({ path: 'd-fail.txt' }) } },
+        { seq: 14, type: 'tool/result', data: { callId: 'w4', message: { toolCallId: 'w4', isError: true, content: [{ type: 'text', text: 'permission denied' }] } } },
+        { seq: 15, type: 'turn/end', data: { turn: 2 } },
+      ],
+      turn: 2, root, previous: round1.manifest, anchor: '', carried: [], focus: '', round: 2,
+    })
+    const ids = round2.manifest.map(i => i.id)
+    assert.equal(new Set(ids).size, ids.length, 'manifest IDs must never collide after deletion')
+    assert.equal(round2.manifest.find(i => i.path === f2).id, keepId)
+    assert.equal(round2.manifest.find(i => i.path === f2).status, 'stale')
+    assert.equal(round2.manifest.find(i => i.path === f2).readback, false)
+    assert.equal(round2.writes.some(w => w.path.endsWith('a-temp.txt')), false, 'apply_patch delete is never a write')
+    assert.equal(round2.writes.some(w => w.path.endsWith('d-fail.txt')), false, 'failed write call is ignored')
+
+    // Round 3: untouched stale file MUST stay stale (never laundered to fresh!)
+    const round3 = scanArtifacts({
+      events: [
+        { seq: 20, type: 'turn/start', data: { turn: 3 } },
+        { seq: 21, type: 'turn/end', data: { turn: 3 } },
+      ],
+      turn: 3, root, previous: round2.manifest, anchor: '', carried: [], focus: '', round: 3,
+    })
+    assert.equal(round3.manifest.find(i => i.path === f2).status, 'stale', 'stale status must persist across untouched rounds')
+    assert.equal(round3.manifest.find(i => i.path === f2).readback, false)
+  } finally { done() }
+})
+
+test('readArtifactSlice handles 0-byte files cleanly, and gateVerdict distinguishes REF_MISSING and humanConfirmedIds', () => {
+  const { root, done } = workspace()
+  try {
+    const empty = join(root, 'empty.txt')
+    writeFileSync(empty, '')
+    const slice = readArtifactSlice(empty, { offset: 0, limit: 4000 })
+    assert.ok(slice !== undefined)
+    assert.equal(slice.empty, true)
+    assert.equal(slice.eof, false)
+    assert.match(slice.text, /空文件/)
+
+    const deletedImg = join(root, 'gone.png')
+    const missingGate = gateVerdict(
+      { passed: true, reason: 'ok', artifactRefs: [{ id: 'a1', hash: '12345678' }] },
+      { manifest: [{ id: 'a1', path: deletedImg, kind: 'image', status: 'missing', hash: '12345678', readback: false, relevant: true }], writes: [] },
+    )
+    assert.equal(missingGate.passed, false)
+    assert.ok(missingGate.gate.problems.some(p => p.code === 'REF_MISSING'))
+    assert.equal(missingGate.gate.failureClass, 'EVIDENCE_GAP', 'deleted image is EVIDENCE_GAP, not UNREADABLE_VISUAL')
+
+    const liveImg = join(root, 'poster.png')
+    writeFileSync(liveImg, Buffer.from([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4]))
+    const imgHash = snapshotFile(liveImg).hash
+    const confirmedGate = gateVerdict(
+      { passed: true, reason: '人工已确认', artifactRefs: [{ id: 'a1', hash: imgHash }] },
+      {
+        manifest: [{ id: 'a1', path: liveImg, kind: 'image', status: 'unreadable', hash: imgHash, readback: false, relevant: true }],
+        writes: [{ path: liveImg, seq: 1 }],
+        visionCapable: false,
+        humanConfirmedIds: new Set(['a1']),
+      },
+    )
+    assert.equal(confirmedGate.passed, true, 'human-confirmed unchanged visual artifact clears gateVerdict')
+  } finally { done() }
+})
+
+test('OOXML strips DOCX deleted runs, preserves PPTX line breaks, strips XLSX phonetic ruby, and checks multiline commands', () => {
+  const { root, done } = workspace()
+  try {
+    const docx = join(root, 'tracked.docx')
+    makeZip(docx, [
+      ['word/document.xml', '<w:document><w:body><w:p><w:r><w:t>保留文字</w:t></w:r><w:del><w:r><w:delText>已删文字</w:delText></w:r></w:del></w:p></w:body></w:document>'],
+    ])
+    const dt = readArtifactText(docx, 1000)
+    assert.ok(dt.text.includes('保留文字'))
+    assert.ok(!dt.text.includes('已删文字'), 'DOCX <w:del> tracked deletions must be excluded')
+
+    const pptx = join(root, 'breaks.pptx')
+    makeZip(pptx, [
+      ['ppt/slides/slide1.xml', '<p:sld><a:p><a:r><a:t>第一行</a:t></a:r><a:br/><a:r><a:t>第二行</a:t></a:r></a:p></p:sld>'],
+    ])
+    const pt = readArtifactText(pptx, 1000)
+    assert.ok(pt.text.includes('第一行\n第二行'), 'PPTX <a:br/> must produce a newline')
+
+    const xlsx = join(root, 'ruby.xlsx')
+    makeZip(xlsx, [
+      ['xl/sharedStrings.xml', '<sst><si><t>東京</t><rPh sb="0" eb="2"><t>トウキョウ</t></rPh></si></sst>'],
+      ['xl/worksheets/sheet1.xml', '<worksheet><sheetData><row r="1"><c r="A1" t="s"><v xml:space="preserve">0</v></c></row></sheetData></worksheet>'],
+    ])
+    const xt = readArtifactText(xlsx, 1000)
+    assert.ok(xt.text.includes('A1:東京'))
+    assert.ok(!xt.text.includes('トウキョウ'), 'XLSX <rPh> phonetic ruby text must be stripped')
+
+    assert.equal(isVerificationCommand('cd sub\nnpm test'), true, 'multiline command containing verification runner is detected')
+    assert.equal(withinRoot(root, join(root, 'nonexistent', 'child.txt')), true)
+    assert.equal(withinRoot(root, join(root, '..', 'outside-new.txt')), false)
   } finally { done() }
 })

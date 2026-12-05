@@ -1,5 +1,26 @@
 # 变更记录
 
+## 2.32.2 — 暂停态锚点编辑同步、纯本色逐字提亮扫光、丝滑判决抽屉与全项目稳定性修复
+
+**这次更新后，你会看到**
+
+* **暂停中修改 `【锚点】` / `【目标说明】` 立即传递到合同与验证器。** 目标因「目标合同待确认」或「合同判据待确认」暂停后，直接在目标卡片里编辑 `【锚点】` 再点播放，锚点快照会同步更新并触发合同重生成，不再沿用旧锚点反复停机；同时区分人工编辑与执行模型运行中 `update_goal(edit)`，防执行模型在 armed 轮内劫持锚点；编辑 `【目标说明】` 也会正确失效旧的 blocking 合同缓存，且不把编辑前的闲聊噪声重新拼回锚点。
+* **纯本色逐字提亮扫光与丝滑判决抽屉。** 活跃行扫光改用单层 `background-clip: text` 逐字本色提亮（移除 `text-shadow` 蒙版光晕），`.hl` 复制层仅负责两侧细线柔光；判决面板展开/收起改用 `rAF` 同步首帧的平滑 S 曲线 Web Animations（`height: 0px ↔ scrollHeight`、`cubic-bezier(0.4, 0, 0.2, 1)`、`overflow-anchor: none`、`contain: layout style`），去除双层 Grid 嵌套重排与负 `margin-top` 反向拉扯，支持中途无缝折返与 `anim.onfinish` 精确卸载，并在 `prefers-reduced-motion: reduce` 与 `forced-colors: active` 下正常展示。
+* **全项目逻辑、产物闸门、运行时与设置页深度加固。**
+  * **核心状态机（`logic.js`）**：`gateContractVerdict` 强制用合同 `critical` 覆盖模型输出防降级绕过；重写 JSON 容错提取修复围栏内 Windows 路径（含 `\u`）与悬空键截断；`citedPaths` 支持中文/Unicode 目录、带空格引号路径与 `:line` / `#L` 行号及紧贴中文尾缀，排除 URL 与 HTTP 动词误判；`composeObjective` 在长 `brief` 下优先保留焦点、判决、验收与账本配额；`parseObjective` 独立行扫描避免锚点正文出现区段标题字样时被截断；修复停滞检测（准则推进豁免粗账本误判与震荡检测）、`goalHistory` 去噪、`lastGoalRound(events, goalId)` 隔离、跨轮 `removedTodos` 与 `resolveConfig` 空串/`null` 容错。
+  * **产物审计与闸门（`artifacts.js`）**：修复删除早期产物后 ID 重复碰撞、`apply_patch` 删除误报未跟踪写入、未回读 `stale`/`unchecked` 状态跨轮被洗白、`withinRoot` 对不存在路径/悬空符号链接的边界校验；区分已删图片（`REF_MISSING`）与不可读视觉产物；支持 `humanConfirmedIds` 放行人工确认且哈希未变的视觉产物；0 字节文件返回明确空文件提示；修复 DOCX `<w:del>` 修订残留、PPTX `<a:br/>` 换行、XLSX `<si/>` 索引错位与 `<rPh>` 假名、ZIP 解析边界与多行/管道验证命令识别。
+  * **宿主运行时（`index.js`）**：补审孤立轮次改用 `triggerTurn` 判断不再永跳过；锚点/合同/轮次 sidecar 按 `<sessionId>__<goalId>.json` 跨会话隔离（兼容旧文件只读回退）；对话澄清改按 `seq` 去重，短回复（如锚点子串 `"JSON"`）也能解锁合同；`UNREADABLE_VISUAL` 停车记录产物哈希并在用户对话确认后闭环完成；按路由隔离 `manifest` 克隆与重试标记；容错 `read_artifact` 空数值参数与 `contractGap: false` / 空对象；`toolsDegraded` 路由跳过无效重问并免于 `VERIFIER_NOT_READ` 死循环；收口通道继承 8192 预算并支持截断重试。
+  * **前端交互（`client.js`）**：落地细线扫光改用独立 `scan-land` 关键帧确保长审计后重播；`stopped`/`broken` 轮次无论是否最新轮均保持琥珀色暂停；组件实例切换 `goalId:turn` 时重置抽屉与动效状态；历史行仅渲染单层标签无隐藏残留；设置页 `maxRounds` 支持清空重输与 `1..256` 整数校验、保存成功提示不被宿主确认瞬间冲掉、选完路由后模型占位符切换为「选择模型」。
+
+**使用时注意**
+
+* 桌面端 DSH 升级后需完全退出宿主进程并重启，以加载最新 `client.js` 与 `index.js`。
+* 历史会话中未带 `sessionId` 前缀的旧 sidecar 文件仍可自动只读兼容，新写入统一按会话隔离。
+
+**验证**
+
+* 260 条测试全部通过（在 2.32.1 / 237 条基线上新增 23 组回归测试，覆盖暂停态锚点/说明编辑同步、防执行模型劫持锚点、孤立轮次补审、跨会话 sidecar 隔离、短澄清解死锁、视觉人工确认闭环、`critical` 防降级、Windows 路径 JSON 修复、中文路径引用、单调产物 ID、`stale` 持久化、OOXML 细节、WAAPI 可打断抽屉与设置页交互）；`npm run replay` 与 `npm pack --dry-run` 全部通过。
+
 ## 2.32.1 — 前端动效丝滑升级：手风琴判决抽屉、全结局交接与历史防重播
 
 **这次更新后，你会看到**
