@@ -1,5 +1,35 @@
 # 变更记录
 
+## 2.33.0 — 审判模型问答框与全量 P1/P2 修复
+
+**这次更新后，你会看到**
+
+* **验证器可以在审计中途向你提问。** 当某个疑问只有人能回答、且答案会改变本轮判决或下一轮方向时，主验证器可以调用官方问答框 `ask_user_question`；你的回答作为工具结果回到**同一轮**审计，不用等到下一轮才生效。如果锚点或合同明确说「由我确认」「等我确认」「经我同意」，而证据里还没有确认结果，验证器会**在本轮直接问**，不会只把确认清单写进下一轮焦点让执行模型去问。默认一轮最多问 2 次、单次最多等 3 分钟（`askUserMax: 0` 关闭）；跳过或超时按现有证据判决，相关条目记为 `unknown` 或留在账本（`left`）里，不会因此判通过。合同生成与闭包收口不提问；宿主没有问答服务时自动降级为不提供这个工具。
+* **完成权不再有空档，被跳过的轮末一定留下原因。** 只要目标仍是 `active`，模型调用 `update_goal` 的 `complete` / `pause` 都会被守卫拒绝——会话恢复后 `active + disarmed` 的状态也不能再无审计收工。被用户停止、token 截断或上游报错的目标轮不再静默挂着：插件写回原因与账本后暂停，点播放从原处继续。
+* **锚点不会再被自己正文里的区段标记截断。** 锚点里出现整行的 `【目标说明】` / `【上轮遗留】` / `【验收】` 等标记时（例如目标就是写一份目标文档样例），解析不再把锚点切半、把残余原话冒充成别的区段；确实无法判定区段时人工 `/goal edit` 会保留原锚点快照，而不是把截断结果写成新锚点。锚点条款引用同时收紧为「同一行、最小长度、词边界」，`100` 这样的半截不再算逐字命中。
+* **交付物清单的三个盲区都补上了。** 超过 `maxArtifacts` 时 relevant 条目全部保留，其余行转成 `archived` 并保留路径与哈希（归档批次本身封顶）；`dist/`、`build/` 等本轮真正写入或 `present` 的目录不再整体隐身；跨轮 relevant 产物被显式删除后保留 `missing` 让门禁拒绝，只有「本轮创建又本轮删除」才会移出。密钥过滤补齐 `credentials.json`、`secrets.yaml`、`.envrc`、证书/私钥族与 `.aws` / `.ssh` 等目录，diff、round evidence、产物摘录与 `read_artifact` 共用同一条过滤，密钥正文不再送进验证器。
+* **验证器更稳、更省，判决更难被截断骗过。** `finish=max-tokens` 且 JSON 由截断修补而来时不再直接采纳，账本截断会触发 8192 扩容重问；工具读取（页面渲染、问答等待）各自独立计时，健康路由不会因为读得久而熔断 10 分钟，回退失败也只记实际尝试的路由；产物哈希按 `size + mtime` 短路，大清单不再每轮全量重算；OOXML 提取先做线性预剪，畸形文档不会冻结宿主；锚点超预算改为停车提示，而不是每轮把整段锚点塞进上下文。
+* **更少有歧义的「人已确认」，以及更完整的界面与兼容性。** 视觉停车后只有明确的肯定回复（且产物哈希未变）才算人工确认，「继续 / ？」这类裸确认不再放行全部图片，`.zip` 等不可预览二进制也不再走视觉豁免；工作区文件、diff 与工具输出被验证器系统提示明确标成不可信数据（`read_artifact` 返回的文本、图像与 Office 渲染结果另加 `【不可信数据·仅作证据】` / `【数据结束】` 围栏）。同一会话创建第二个目标后，上一段目标的对话流行不再整段消失（Host 保留 `previous` 视图）；浅色主题对比度、状态 `aria-label`、`aria-controls` / Esc、`forced-colors` 焦点环与模型目录载荷形状校验一并补齐。`engines.dsh` 改为 `>=0.2.2-rc.5 <0.3.0-0 || >=0.3.0-rc.1 <0.4.0`，已在 `0.3.0-rc.2` 上核实，市场安装与升级不会再被 `incompatible-version` 拦下。
+
+* **宣传图更新到 2.33 版。** 插件市场、README 和 npm 包里的四张竖版宣传图，图内版本号与测试数换成 `v2.33.0` / 300 条，旧的 2.30 套图已撤下。
+
+**修复**
+
+* **P1-1 完成权守卫与轮末状态**：`completionLocked(goal)` 只看 `phase === 'active'`，守卫与提示段共用同一谓词；`turn/end` 的 `aborted` / `max-tokens` / `error` 三个跳过点与无法补审的修复轮统一走 `parkBrokenRound`，写 `PARK.verifier` 原因、保留焦点与账本并暂停（诊断 `round-parked`）。实测发现该 park 不能在 `session/event` 回调内同步写目标（宿主会以 `session append cannot reenter` 拒绝），已改为延迟一个宏任务并在执行前重读目标，兼容宿主已先暂停的情况；补了对应的回归测试。
+* **P1-2 / P2-12 锚点解析与引用**：`composeObjective` 为正文中出现的空区段标记写占位，保证反向扫描找到真实空区段；`parseObjective(text, { strict: true })` 要求标记按 canonical 顺序出现且每个整行标记都能被解读，否则整篇当锚点；`quoteAnchor` 改为按行匹配、ASCII 最短 4 字符（中文 2 字符）、词边界对齐。
+* **P1-3 / P2-5 / P2-6 / P2-13 清单与账本**：`capManifest` 保留全部 relevant 行，把超出的非 relevant 行转成 `archived`（路径/哈希不丢，归档批次封顶）；`IGNORED_SEGMENT` 收窄到依赖与缓存（`node_modules` / `.git` / `__pycache__` / `.cache` / `.next` / `.nuxt` 等），`dist` / `build` / `coverage` 的本轮写入不再隐身；删除只在本轮创建时移出；`normalizeVerdict` / `normalizeContract` 的安全上限统一为 100 条并显式报 `CONTRACT_TOO_MANY`，溢出计数由 composer 处理；账本短式溢出行的解包与 resume 不再缩水；清单 sidecar 写前轮转 `.bak`、解析失败回退备份；行寻址返回 `totalLinesExact: false` 表示截断文本的下界。
+* **P1-4 密钥管道**：`SECRET_NAME` 扩到复数、证书/私钥族与 `.aws` / `.ssh` / `.gnupg` / `.docker` 路径段；`collectWorkspaceDiff`、`collectRoundEvidence`、`artifactSection` 与 `read_artifact` 共用同一套 redact，命中只留 basename 与原因。
+* **P1-5 兼容区间**：`engines.dsh` 同时接受 0.2 系列与 0.3 的 RC；版本号 2.33.0。
+* **P2-1 / P2-2 判决与路由稳定性**：截断修补出的判决强制扩容或重问；每次模型调用、工具阶段与问答等待分别计时，`onToolStart` 清空 attempt 窗口、`onToolExecuted` 从零重新计时；路由熔断只记实际尝试的 key，`afterTools` 的错误不算路由坏。
+* **P2-3 / P2-4 / P2-7 / P2-8 性能与输入边界**：`snapshotFile` 先比 `size + mtime`，相同则复用旧 hash；OOXML 解析前做线性标签配平预检（`tagBalance` / `stripPairedBlocks`），不平衡的整段跳过；锚点超 `maxObjectiveChars` 直接 `parkObjectiveOverBudget`；验证器系统提示声明文件正文 / diff / 工具输出为不可信数据，`read_artifact` 的文本、图像与 Office 渲染结果用 `【不可信数据·仅作证据】` / `【数据结束】` 围栏包裹。
+* **P2-9 / P2-10 / P2-11 人工确认与浏览器半**：视觉确认改为显式肯定语义（拒绝裸 ack / 否定词，只接受明确肯定且哈希未变的 `image`），人工确认不再覆盖 `.zip` 等不可预览二进制；补齐浅色对比度、`aria-label` 拼接 sub、`aria-controls` + Esc、`aria-live` 与 `forced-colors` outline；模型目录改用 `Array.isArray` 守卫并兜底手填；Host 的 `previous` 视图保留最多两个旧目标的轮次，创建第二个目标后历史行仍可画。
+
+**验证**
+
+* `npm test`：**300 / 300 通过**（在 2.32.2 / 260 条基线上新增 40 条回归，覆盖 active+disarmed 守卫、破轮末停车（含延迟到 append 发布结束后）、严格锚点解析、清单上限/忽略目录/跨轮删除、密钥三通道过滤、截断判决 8192 扩容、工具循环超时与路由熔断、`size+mtime` 哈希复用、OOXML 线性预剪、100 条上限与 `CONTRACT_TOO_MANY`、账本溢出保留、锚点超预算停车、不可信数据围栏、显式人工确认与仅 image、`previous` 历史行、目录载荷形状校验、`quoteAnchor` 同页与最小长度（含 PDF 这类三字 token）、manifest `.bak` 与行寻址、workspace diff 密钥过滤）。
+* `npm run replay`：用 `tests/fixtures/stream-park-resume.jsonl` 逐事件回放，行文案与判决归属一致。
+* `npm pack`：38 个文件、5.3 MB，包内只带 2.33 的四张新宣传图，旧的 2.30 横版与竖版图都不在包内；`package.json` 已用 `JSON.parse` 校验。
+
 ## 2.32.2 — 暂停态锚点编辑同步、纯本色逐字提亮扫光、丝滑判决抽屉与全项目稳定性修复
 
 **这次更新后，你会看到**

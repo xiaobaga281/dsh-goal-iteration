@@ -23,7 +23,7 @@ DSH 原生 goal 有三件事同时成立，导致它形同虚设：
 
 ---
 
-## 三、机制：八件套
+## 三、机制一览
 
 | 件 | 是什么 | 关键约束 |
 | --- | --- | --- |
@@ -34,7 +34,7 @@ DSH 原生 goal 有三件事同时成立，导致它形同虚设：
 | **目标合同** | 第一次审计独立拆出的验收合同 | 只输入锚点 + `【目标说明】`，不输入本轮证据 / 执行模型自述；冻结在 sidecar，判决阶段只能引用、不能扩权；漏项走 `contractGap` 重生成一次；2.30 起判据本身无法核验走 `criterionDispute` 停车问人 |
 | **验收清单** | 执行模型唯一读得到的判据 | 2.30 起**由合同派生**：验证器只保留 `rN｜措辞` 的措辞，合同外的 id 丢弃，漏写的由 Host 用合同原文补齐 |
 | **跨轮判据状态** | 上一轮每条 requirement 的结论与证据 | 2.30 起写进 `~/.dsh/goal-iteration-rounds/`，喂给下一轮验证器做回归复查；Host 据此点名「回归：rN」，也据此判「判据停滞」 |
-| **独立验证器** | 可选独立模型（默认跟随会话模型，可在插件页指定路由与模型） | 先读合同、再逐条验收；只看证据、只吐 JSON；可用 `list_artifacts` / `read_artifact` 核对文本/HTML/DOCX/PPTX/XLSX，在多模态路由下可直接查验图片并通过 `officeKit` 渲染 PDF/Office 页面。配置路由不通时自动回退到会话当前模型 |
+| **独立验证器** | 可选独立模型（默认跟随会话模型，可在插件页指定路由与模型） | 先读合同、再逐条验收；只看证据、只吐 JSON；可用 `list_artifacts` / `read_artifact` 核对文本/HTML/DOCX/PPTX/XLSX，在多模态路由下可直接查验图片并通过 `officeKit` 渲染 PDF/Office 页面。配置路由不通时自动回退到会话当前模型。2.33 起主验证器还可通过官方问答框 `ask_user_question` 向人问一句关键事实，答案在同一轮审计里返回；合同生成与闭包收口不提问 |
 | **产物状态** | 本轮写入/回读/检查 + 跨轮 manifest | **当前磁盘才算数**。写后没回读、`stale` / `missing` / `unreadable` 一律不能支撑通过；Host 门在 `applyVerdict` 前跑 |
 | **续轮与收口** | 未达标自动续，达标 complete | 只有三种情况允许停：没活可干、预算用尽、连续停滞（账本没动**或**判据没动） |
 
@@ -105,8 +105,9 @@ DSH 原生 goal 有三件事同时成立，导致它形同虚设：
 
 ### E. 完成权
 
-- `update_goal` 的 `complete` / `pause` 被 guard 拦下，返回 `GOAL_COMPLETION_RESERVED`。
+- 只要目标 `phase === 'active'`（`armed` 或恢复会话后的 `disarmed` 都算），`update_goal` 的 `complete` / `pause` 就被 guard 拦下，返回 `GOAL_COMPLETION_RESERVED`；守卫与提示段共用 `completionLocked(goal)` 谓词。
 - 只有验证器能判通过，只有插件的 `applyVerdict` 能 complete。
+- 被 `aborted` / `max-tokens` / `error` 跳过、或无法补审的轮末，插件写回原因与账本后 `pause`，不再让目标停在 `active + disarmed` 却无人推进。
 
 ### F. 可配置
 
@@ -167,7 +168,7 @@ DSH 原生 goal 有三件事同时成立，导致它形同虚设：
 
 ---
 
-## 六、判决表（现行，2.32.0）
+## 六、判决表（现行）
 
 **每结束一轮，就在那一轮的 `turn/end` 上留一行，历史全部保留。** 行落在这一轮「已完成 / 已停止」页脚之后、下一轮「继续执行目标」条的上面——读起来就是「介绍下面那一轮的那句话」。
 
@@ -206,7 +207,7 @@ DSH 原生 goal 有三件事同时成立，导致它形同虚设：
 
 ## 八、现状
 
-- 当前版本：**2.32.0**，236 条测试全绿（在 2.31.0 / 226 条基线上新增 10 条回归与端到端测试）。2.32.0 落地 DSH 原生 `officeKit` PDF/Office 逐页视觉渲染通道、零依赖 `.pptx`/`.xlsx` OOXML 解析、自写校验脚本运行回读与裸中文文件名识别，并修复路由回退 `toolkit` 复用、暂停/故障行 UI 状态、澄清去重与 manifest 持久化等边界问题；2.31.0 落地 `/goal` 防劫持、人工 `/goal edit` 同步、澄清解死锁、迭代反馈升级、`workspaceChanges` 与图片视觉通道。
+- 当前版本、测试条数与发布说明一律以 [CHANGELOG.md](../CHANGELOG.md) 顶条为准，本文不再单独记数字，避免再次漂移。最近一次（2.33.0）落地验证器问答框与全量 P1/P2 审查修复（完成权守卫、锚点严格解析、清单三盲区、密钥统一过滤、engines 兼容区间等）；2.32.0 落地 DSH 原生 `officeKit` PDF/Office 逐页视觉渲染通道、零依赖 `.pptx`/`.xlsx` OOXML 解析、自写校验脚本运行回读与裸中文文件名识别。
 - 2.30.1 / 2.30.0 基线（209 条测试全绿）：2.30.1 只换宣传图；2.30.0 落地验收同源、门禁撤回焦点三选一、跨轮 criterion 状态与回归复查、判据停滞、缺口与预算提前预警、`criterionDispute`。2.29.0 落地人类消息锚点快照与独立 `GoalContract`。详见 `CHANGELOG.md`。
 - 文件：`index.js`（Host：锚点快照、合同生成与门禁、验证器调用、产物工具循环、判决、续轮、guard、按 agent 的提示段、投影注册、`goal/changed` 的两处纠正）、`artifacts.js`（产物提取、当前状态清单、原子 sidecar、有界读取、Host 通过门）、`logic.js`（纯函数：objective 六段解析/合成、锚点捕获与 hash、合同 schema/quote/门禁、判决写读含 `anchorHits` / `artifactRefs`、`quoteAnchor`、`PARK` 停机标记、`unparkObjective`、引用路径核验、JSON 提取与修复、轮投影折叠）、`client.js`（浏览器：那一行、状态机、展开与键盘、配置页）、`locale/{zh,en}.json`、`tests/` 六套 + `tests/fixtures/`、`tools/replay.mjs`、`CHANGELOG.md`。
 - 诊断：`~/.dsh/goal-iteration-diag.jsonl`，记录 `skip / verify-start / verify-route / route-broken / verify-retry（含 why/finish/provider/model）/ verdict（含 anchorHits）/ cited-path-missing / artifact-scan / artifact-tool-call / artifact-tool-denied / artifact-tool-cap / closure / closure-reject / closure-failed / closure-parked / gate-parked（含 failureClass/repairable/问题码）/ anchor-write-failed / anchor-fallback / anchor-objective-normalized / contract-created / contract-loaded / contract-invalid / contract-write-failed / contract-parked / verify-failed / parked / budget-synced / resume-normalized`，每行带 `session`，超过 5 MB 轮转。锚点快照在 `~/.dsh/goal-iteration-anchors/<goalId>.json`，合同在 `~/.dsh/goal-iteration-contracts/<goalId>.json`，都是原子写。

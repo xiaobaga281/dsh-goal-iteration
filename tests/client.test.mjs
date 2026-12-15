@@ -1234,3 +1234,292 @@ test('SettingsCard allows clearing maxRounds during typing, preserves saved flas
   assert.equal(textOf(node).includes('已保存'), false)
   assert.match(textOf(node), /有未保存的修改/)
 })
+
+// ── accessibility: readable ink, a real focus ring, one live region ─────────
+
+test('readable ink, a forced-colors focus ring and a clipped live region are in the stylesheet', () => {
+  // A status word is 11.5px body text. The raw state colours are lamp-bright —
+  // #22C55E on a light page is about 2.3:1 — so text takes a mix with the
+  // foreground and the raw colour is left to the rules.
+  assert.match(source, /--gi-done-ink:color-mix\(in srgb,var\(--gi-done\) 45%,var\(--gi-fg\)\)/)
+  assert.match(source, /--gi-warn-ink:color-mix\(in srgb,var\(--gi-warn\) 45%,var\(--gi-fg\)\)/)
+  assert.match(source, /\.\$\{P\}row\[data-done\],\.\$\{P\}row\[data-noop\],\.\$\{P\}row\[data-complete\]\{--gi-ink:var\(--gi-done-ink\)\}/)
+  assert.match(source, /\.\$\{P\}row\[data-paused\]\{--gi-ink:var\(--gi-warn-ink\)\}/)
+  assert.match(source, /\.\$\{P\}row\[data-blocked\]\{--gi-ink:var\(--gi-block-ink\)\}/)
+  // The drawer's key column is 11px text too; `label-caption` reads ~2.1:1.
+  assert.match(source, /\.\$\{P\}vkey\{color:var\(--dsw-alias-label-secondary/)
+  assert.doesNotMatch(source, /var\(--dsw-alias-label-caption/)
+  // Forced colours does not paint box-shadow, so the ring has to be an outline.
+  assert.match(source, /\.\$\{P\}row\[role=button\]:focus-visible\{outline:2px solid CanvasText;outline-offset:2px\}/)
+  // The live region is clipped, not `display:none`, or nobody would hear it.
+  assert.match(source, /\.\$\{P\}sr\{position:absolute;width:1px;height:1px;margin:-1px;padding:0;border:0;/)
+  assert.match(source, /overflow:hidden;clip:rect\(0 0 0 0\);clip-path:inset\(50%\);white-space:nowrap/)
+  assert.match(source, /'aria-controls'\] = panelId/)
+  assert.match(source, /role: 'status', 'aria-live': 'polite'/)
+  // An archived line is neutral and never sweeps.
+  assert.match(source, /\.\$\{P\}row\[data-archived\]\{--gi-ink:var\(--gi-label-secondary\)\}/)
+  assert.match(source, /\.\$\{P\}row\[data-archived\] \.\$\{P\}hl\{display:none;animation:none\}/)
+
+  // The second sentence ("共 N 轮 · 账本已清", "目标发生错误") is 10.5px text, so
+  // it cannot be both the dimmest ink (~3.7:1 for label-tertiary on a light
+  // page) and dimmed again by opacity — that is nowhere near 4.5:1. It takes
+  // the measured secondary ink, and neither its resting rule nor the `subin`
+  // entrance leaves a residual opacity behind (`fill: both` makes the last
+  // keyframe permanent, so the animation must end at 1).
+  assert.match(source, /--gi-label-secondary:var\(--dsw-alias-label-secondary,rgba\(255,255,255,\.62\)\)/)
+  assert.match(source, /\.\$\{P\}sub\{flex:0 0 auto;color:var\(--gi-label-secondary\);font-size:10\.5px;/)
+  assert.match(source, /@keyframes \$\{P\}subin\{0%\{opacity:0;transform:translateY\(3px\)\}100%\{opacity:1;transform:none\}\}/)
+  assert.match(source, /\.\$\{P\}row\[data-noop\] \.\$\{P\}sub,\.\$\{P\}row\[data-complete\] \.\$\{P\}sub\{color:var\(--gi-done-ink\)\}/)
+  assert.match(source, /`color:var\(--gi-warn-ink\)\}`/)
+  assert.doesNotMatch(source, /\.\$\{P\}sub[^`]*opacity/)
+  assert.doesNotMatch(source, /\.\$\{P\}why[^`]*opacity/)
+
+  // The resting row ink (the `iterating` line, and the base every state mixes
+  // from) and the verdict panel's 11px body are text too: both take the measured
+  // secondary tier, and the row no longer declares the tertiary one at all — a
+  // stale `var(--gi-label)` would silently resolve to nothing.
+  assert.match(source, /`--gi-ink:var\(--gi-label-secondary\);`/)
+  assert.match(source, /letter-spacing:\.02em;color:var\(--gi-label-secondary\)\}/)
+  assert.doesNotMatch(source, /var\(--gi-label\)/)
+
+  // The settings page's helper text is text too: 12px notes, the unsaved hint
+  // and the input placeholder all resolve through `--gi-fg3`, which now points
+  // at the same measured tier — and the tertiary alias is gone from the file, so
+  // no small print can quietly fall back to 3.7:1 again.
+  assert.match(source, /`--gi-fg3:var\(--dsw-alias-label-secondary,rgba\(255,255,255,\.62\)\);`/)
+  assert.match(source, /\.\$\{P\}note\{font-size:12px;line-height:1\.6;color:var\(--gi-fg3\)\}/)
+  assert.match(source, /\.\$\{P\}stat\{font-size:12px;color:var\(--gi-fg3\);/)
+  assert.doesNotMatch(source, /--dsw-alias-label-tertiary/)
+})
+
+test('the row name carries its second sentence, and Escape closes the drawer', async () => {
+  const { captured, render, t } = boot()
+  const view = rowComponent(captured)
+  const verdict = { kind: 'passed', anchorHits: [], reason: '读回通过', route: 'p/m' }
+  const props = {
+    t,
+    node: { data: { turn: 3 } },
+    useProjection: faces(
+      { goal: { id: 'goal-1', phase: 'complete', objective: 'x' }, roundsStarted: 3 },
+      { goalId: 'goal-1', roundsStarted: 3, rounds: [record(3, { landed: true, verdict })] },
+    ),
+  }
+  const closed = render(view, props)
+  const row = rowElement(closed)
+  assert.equal(row.props.role, 'button')
+  assert.equal(row.props['aria-expanded'], 'false')
+  // Inside a button the visible children are presentational, so the sub clause
+  // is folded into the name: word · sub · action, in that order.
+  assert.equal(row.props['aria-label'], '目标已完成 · 共 3 轮 · 账本已清 · 展开本轮判决')
+  assert.equal(row.props['aria-controls'], 'dsh-gi-panel-goal-1-3')
+
+  let prevented = 0
+  let stopped = 0
+  const press = (node, key) => rowElement(node).props.onKeyDown({
+    key,
+    preventDefault: () => { prevented += 1 },
+    stopPropagation: () => { stopped += 1 },
+  })
+  // A closed row must let Escape through: another layer may own the key.
+  press(closed, 'Escape')
+  assert.equal(prevented, 0)
+  assert.equal(stopped, 0)
+
+  row.props.onClick()
+  const opened = render(view, props)
+  assert.equal(rowElement(opened).props['aria-expanded'], 'true')
+  const drawer = pick(opened, (el) => el.props?.className === 'dsh-gi-dwrap')[0]
+  assert.equal(drawer.props.id, rowElement(opened).props['aria-controls'], 'the panel is the element the row controls')
+
+  press(opened, 'Escape')
+  assert.equal(prevented, 1, 'Escape is consumed by the open drawer')
+  assert.equal(stopped, 1, 'and does not reach an outer layer')
+  const closing = render(view, props)
+  assert.equal(rowElement(closing).props['aria-expanded'], 'false')
+  assert.equal(pick(closing, (el) => el.props?.className === 'dsh-gi-dwrap')[0]?.props['data-open'], 'false')
+
+  // …and it un-mounts when the collapse animation ends, as click-closing does.
+  await new Promise((resolve) => setTimeout(resolve, 400))
+  const shut = render(view, props)
+  assert.equal(pick(shut, (el) => el.props?.className === 'dsh-gi-dwrap').length, 0)
+  assert.ok(!textOf(shut).includes('读回通过'))
+})
+
+test('only the newest round carries a polite live region', () => {
+  const { captured, render, t } = boot()
+  const view = rowComponent(captured)
+  const goal = { goal: { id: 'goal-1', phase: 'active', objective: 'x' }, roundsStarted: 3 }
+  const rounds = { goalId: 'goal-1', roundsStarted: 3, rounds: [record(2, { landed: true }), record(3)] }
+
+  const newest = render(view, { t, node: { data: { turn: 3 } }, useProjection: faces(goal, rounds) })
+  const live = pick(newest, (el) => el.props?.role === 'status')
+  assert.equal(live.length, 1)
+  assert.equal(live[0].props['aria-live'], 'polite')
+  assert.equal(live[0].props.className, 'dsh-gi-sr')
+  assert.deepEqual(json(live[0].children), ['目标自迭代'])
+  // Outside the row: inside a role=button it would be presentational.
+  assert.equal(rowElement(newest).children.includes(live[0]), false)
+
+  // A history row still draws its own line, but announces nothing.
+  const old = render(view, { t, node: { data: { turn: 2 } }, useProjection: faces(goal, rounds) })
+  assert.match(wordsOf(old), /^目标已迭代/)
+  assert.equal(pick(old, (el) => el.props?.role === 'status').length, 0)
+})
+
+// ── the model catalog is another bundle's JSON ──────────────────────────────
+
+test('a half-shaped catalog degrades to typed ids instead of throwing', async () => {
+  const cases = [
+    { groups: {} },
+    { groups: [{ models: {} }] },
+    { groups: [{ id: 'workbuddy', models: {} }] },
+    { groups: 'nope', failures: [] },
+    { groups: [null, 7, 'x'] },
+    { get groups() { throw new Error('boom') } },
+    null,
+  ]
+  for (const value of cases) {
+    const { captured, render, t } = boot({ session: { modelCatalog: async () => ({ ok: true, value }) } })
+    const [, view] = captured.slots.find(([name]) => name === 'plugins.row.config')
+    const form = formFace({ provider: '', model: '', maxRounds: 8 }, [])
+    const page = { view: 'page', form, t }
+    render(view.component, page)
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    let node = render(view.component, page)
+
+    // Switching to "pin a route" must survive whatever the catalog turned out to
+    // be: a picker when something usable arrived, the typed fallback otherwise.
+    pick(node, (el) => el.type === 'select')[0].props.onChange({ target: { value: 'custom' } })
+    node = render(view.component, page)
+    const selects = pick(node, (el) => el.type === 'select')
+    if (selects.length > 1) {
+      assert.ok(selects[1].children.length >= 1, 'a usable group still renders a route option')
+    } else {
+      assert.ok(pick(node, (el) => el.type === 'input').length >= 2, 'no catalog falls back to typed ids')
+    }
+
+    // The summary face reads the same normalised object, so it cannot throw here
+    // either — it names the stored ids when the catalog cannot.
+    const summary = render(view.component, {
+      view: 'summary',
+      t,
+      form: formFace({ provider: 'gone', model: 'ghost', maxRounds: 8 }, []),
+    })
+    assert.equal(summary.children[0], '验证器：gone / ghost')
+  }
+
+  // A well-shaped catalog keeps its names; an unnamed model falls back to its id.
+  const good = boot(catalogRemote([{ id: 'wb', name: 'WorkBuddy', models: [{ id: 'm1' }, { id: '' }, null] }]))
+  const [, page] = good.captured.slots.find(([name]) => name === 'plugins.row.config')
+  const form = formFace({ provider: 'wb', model: 'm1', maxRounds: 8 }, [])
+  good.render(page.component, { view: 'summary', form, t: good.t })
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  const summary = good.render(page.component, { view: 'summary', form, t: good.t })
+  assert.equal(summary.children[0], '验证器：WorkBuddy / m1')
+})
+
+// ── a second goal in one session keeps the earlier lines ────────────────────
+
+test('a second goal keeps the earlier goal’s lines as archived rows', () => {
+  const { captured, render, t } = boot()
+  const view = rowComponent(captured)
+  const oldRounds = [
+    record(0, { turn: 1, landed: true, verdict: { kind: 'passed', reason: '首轮通过', route: '' } }),
+    record(1, { turn: 2, landed: true, verdict: { kind: 'failed', reason: '证据只有自述', route: 'p/m' } }),
+    record(2, { turn: 3, verdict: { kind: 'passed', reason: '完成', route: 'p/m' } }),
+    record(3, { turn: 5 }),
+  ]
+  const face = {
+    goalId: 'goal-2',
+    roundsStarted: 1,
+    rounds: [record(1, { turn: 4, landed: true, verdict: { kind: 'failed', reason: '', route: '' } })],
+    previous: [{ goalId: 'goal-1', roundsStarted: 3, rounds: oldRounds }],
+  }
+  const goal = { goal: { id: 'goal-2', phase: 'active', objective: 'B' }, roundsStarted: 1 }
+  const draw = (turn) => render(view, { t, node: { data: { turn } }, useProjection: faces(goal, face) })
+
+  // The live goal's own round is untouched by the archive, and says nothing
+  // about the old goal: no archive marker, no stale phase.
+  const live = draw(4)
+  assert.equal(rowElement(live).props.role, 'button')
+  assert.equal('data-archived' in rowElement(live).props, false)
+  assert.equal('data-archived' in live.props, false)
+
+  // A passing verdict on the old goal still says that goal completed — read
+  // from the round, not from the goal now on screen.
+  const passed = draw(3)
+  assert.equal(rowElement(passed).props['data-archived'], '')
+  assert.equal('data-settled' in passed.props, true, 'archive mounts settled, never replays the sweep')
+  assert.equal(pick(passed, (el) => el.props?.className === 'dsh-gi-hl').length, 0)
+  assert.equal(wordsOf(passed), '目标已完成 · 共 4 轮 · 账本已清 · 展开本轮判决')
+
+  // Its drawer still opens, from the old round's own verdict.
+  rowElement(passed).props.onClick()
+  const opened = draw(3)
+  const drawer = pick(opened, (el) => el.props?.className === 'dsh-gi-dwrap')[0]
+  assert.equal(drawer.props.id, rowElement(opened).props['aria-controls'])
+  assert.match(textOf(opened), /通过/)
+  assert.match(textOf(opened), /p\/m/)
+
+  // A landed rewrite on the old goal keeps its own word.
+  const landed = draw(2)
+  assert.equal(rowElement(landed).props['data-archived'], '')
+  assert.match(wordsOf(landed), /^目标已迭代/)
+  assert.equal('data-settled' in landed.props, true)
+
+  // A round with nothing to report about the old goal is neutral archive: no
+  // verdict, so it is a separator and announces nothing.
+  const neutral = draw(5)
+  assert.equal(rowElement(neutral).props.role, 'separator')
+  assert.equal(wordsOf(neutral), '目标已归档')
+  assert.equal(rowElement(neutral).props['data-archived'], '')
+  assert.equal('data-settled' in neutral.props, true)
+  assert.equal(pick(neutral, (el) => el.props?.role === 'status').length, 0)
+
+  // Without `previous` an old turn draws nothing, exactly as before.
+  const bare = { goalId: 'goal-2', roundsStarted: 1, rounds: [record(1, { turn: 4 })] }
+  assert.equal(render(view, { t, node: { data: { turn: 3 } }, useProjection: faces(goal, bare) }), null)
+
+  // An archive entry without a usable `roundsStarted` still draws its line; it
+  // just has no count to add.
+  const noCount = render(view, {
+    t,
+    node: { data: { turn: 3 } },
+    useProjection: faces(goal, {
+      ...bare,
+      previous: [{ goalId: 'goal-1', roundsStarted: 'many', rounds: [{ turn: 3 }] }],
+    }),
+  })
+  assert.equal(wordsOf(noCount), '目标已归档')
+
+  // An entry that only flags `initial` still counts the person's own turn in
+  // the total, exactly as a round-0 record would.
+  const flagged = render(view, {
+    t,
+    node: { data: { turn: 7 } },
+    useProjection: faces(goal, {
+      ...bare,
+      previous: [{
+        goalId: 'goal-1',
+        roundsStarted: 2,
+        initial: true,
+        rounds: [record(2, { turn: 7, verdict: { kind: 'passed', reason: '', route: '' } })],
+      }],
+    }),
+  })
+  assert.equal(wordsOf(flagged), '目标已完成 · 共 3 轮 · 账本已清 · 展开本轮判决')
+
+  // A half-shaped archive is simply no archive — never a crash.
+  for (const previous of [
+    'nope', 7, null, {},
+    [null, 5, 'x'],
+    [{ goalId: '', rounds: oldRounds }],
+    [{ goalId: 'goal-2', rounds: oldRounds }],
+    [{ goalId: 'goal-1', rounds: {} }],
+    [{ goalId: 'goal-1', rounds: [null, 'x', { turn: 9 }] }],
+    [{ goalId: 'goal-1', roundsStarted: 'many', rounds: [{ turn: 3 }] }],
+  ]) {
+    const drawn = render(view, { t, node: { data: { turn: 1 } }, useProjection: faces(goal, { ...bare, previous }) })
+    assert.equal(drawn, null, `previous=${String(JSON.stringify(previous))}`)
+  }
+})

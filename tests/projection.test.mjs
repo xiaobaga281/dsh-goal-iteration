@@ -331,7 +331,16 @@ test('a cleared goal leaves no rows, and a new goal starts its own', () => {
   ])
   assert.equal(replaced.goalId, 'goal-2')
   assert.deepEqual(replaced.rounds, [])
-  assert.deepEqual(roundsView(replaced), { goalId: 'goal-2', roundsStarted: 0, rounds: [] })
+  const view = roundsView(replaced)
+  // The live goal starts its own numbering; the goal it replaced keeps its rows
+  // under `previous` so the history line is not blanked by a second goal.
+  assert.equal(view.goalId, 'goal-2')
+  assert.equal(view.roundsStarted, 0)
+  assert.deepEqual(view.rounds, [])
+  assert.equal(view.previous.length, 1)
+  assert.equal(view.previous[0].goalId, GOAL)
+  assert.equal(view.previous[0].roundsStarted, 1)
+  assert.deepEqual(view.previous[0].rounds.map((round) => [round.round, round.turn]), [[1, 1]])
 })
 
 test('an event that says nothing about a round returns the very state it was given', () => {
@@ -773,10 +782,15 @@ test('a written verdict is read back as the same verdict', () => {
 })
 
 test('an anchor quote counts only when it is the anchor\'s own words', () => {
-  const anchor = '把 dashboard 的 12 个指标全部接上\n真实数据源，并 写出处注释'
+  const anchor = '把 dashboard 的 12 个指标全部接上真实数据源，并 写出处注释'
   // Whitespace differences on either side do not make it a paraphrase.
   assert.deepEqual(quoteAnchor(['12 个指标全部接上真实数据源'], anchor), ['12 个指标全部接上真实数据源'])
   assert.deepEqual(quoteAnchor(['12 个指标全部接上 真实数据源'], anchor), ['12 个指标全部接上 真实数据源'])
+  // A quote stitched together from two lines is not verbatim: the anchor reads
+  // as two clauses there, and matching across the break was how `100` or a
+  // whole sentence of unrelated text used to count as a clause.
+  const split = '把 dashboard 的 12 个指标全部接上\n真实数据源，并 写出处注释'
+  assert.deepEqual(quoteAnchor(['12 个指标全部接上真实数据源'], split), [])
   // Anything else is dropped, silently: a number that is not there, a claim
   // about a clause nobody wrote, a non-string, an empty string, a repeat.
   assert.deepEqual(

@@ -20,6 +20,7 @@ import {
 } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { StringDecoder } from 'node:string_decoder'
 import { inflateRawSync } from 'node:zlib'
 
 /** Tools that produce or change a file, when the profile does not override them. */
@@ -45,8 +46,18 @@ const BINARY_EXT = new Set([
   '.woff', '.woff2', '.ttf', '.otf', '.mp3', '.mp4', '.mov', '.avi', '.webm', '.wav', '.flac',
   '.xls', '.doc', '.ppt', '.ods', '.odt', '.odp', '.sqlite', '.db', '.class', '.jar', '.node',
 ])
-const SECRET_NAME = /(^\.env(\.|$)|(^|\.)env$|(^|[._-])(secret|credential|tokens?|passw(?:or)?d|api[._-]?key)([._-]|$)|id_rsa|id_ed25519|\.pem$|\.key$|\.p12$|\.pfx$|\.keystore$|\.npmrc$|\.git-credentials$)/i
-const IGNORED_SEGMENT = new Set(['node_modules', '.git', '.svn', '.hg', 'dist', 'build', 'coverage', '.next', '.nuxt', '.cache', '__pycache__'])
+const SECRET_NAME = /(^\.env(?:rc)?(?:\.|$)|(^|\.)env$|(^|\.)(?:netrc|pgpass|git-credentials|npmrc)$|(^|[._-])(?:secrets?|credentials?|passw(?:or)?ds?|api[._-]?key|tokens?)([._-]|$)|(^|[._-])service[-_]account([._-]|$)|(^|[._-])(?:id_rsa|id_ecdsa|id_ed25519)([._-]|$)|\.(?:pem|key|p12|pfx|keystore|jks|p8|kdbx|ppk|gpg|asc|crt|cer|der)$)/i
+/** Directory names that hold credentials by convention; any path segment counts. */
+const SECRET_SEGMENT = new Set(['.aws', '.ssh', '.gnupg', '.docker'])
+/**
+ * Dependency and cache directories the scanner never walks. Publish/build
+ * outputs (`dist`, `build`, `coverage`) are deliberately **not** here: a page
+ * published to `dist/` is the deliverable, and silently dropping it let a goal
+ * finish with zero evidence. Framework caches that are not deliverables
+ * (`.next`, `.nuxt`) stay ignored, or a `ls`/`find` over a Next tree would
+ * flood the manifest with thousands of build chunks.
+ */
+const IGNORED_SEGMENT = new Set(['node_modules', '.git', '.svn', '.hg', '__pycache__', '.cache', '.next', '.nuxt'])
 
 /** Lowercase extension, including the dot. */
 function extensionOf(path) {
@@ -216,9 +227,17 @@ function classifyArtifact(path) {
   return 'text'
 }
 
-/** Whether a path names a secret that must never be read into a model. */
+/**
+ * Whether a path names a secret that must never be read into a model. Both the
+ * file name (`.env`, `credentials.json`, `server.crt`, `id_ecdsa`) and any
+ * credential-convention directory segment (`.aws`, `.ssh`, `.gnupg`, `.docker`)
+ * count: `~/.aws/config` is not a deliverable either.
+ */
 export function isSecretPath(path) {
-  return SECRET_NAME.test(basename(String(path ?? '')))
+  const parts = String(path ?? '').split(/[\\/]+/).filter(part => part !== '')
+  if (parts.length === 0) return false
+  if (parts.some(part => SECRET_SEGMENT.has(part.toLowerCase()))) return true
+  return SECRET_NAME.test(parts[parts.length - 1])
 }
 
 /** Whether a path lives in a directory the scanner never walks. */
@@ -982,14 +1001,33 @@ function hashFile(path) {
   }
 }
 
-/** Stat one file: hash and byte size. */
-export function snapshotFile(path) {
+/**
+ * Stat one file: hash, byte size, and modification time.
+ *
+ * `previous` is the manifest entry from the last round. When size and mtime are
+ * unchanged the old hash is reused: re-reading every tracked artifact once per
+ * round blocked the host's main thread for hundreds of milliseconds on a
+ * 20 MiB-deliverable goal, and the per-round hash of an untouched file cannot
+ * change without changing one of those two. The trade-off is deliberate and
+ * narrow: a rewrite that preserves both size and mtime within the filesystem's
+ * mtime resolution is reported as unchanged here — the pass gate never takes
+ * this shortcut, it always re-hashes (`liveOf`).
+ */
+export function snapshotFile(path, previous = undefined) {
   try {
     const stat = statSync(path)
     if (!stat.isFile()) return undefined
+    const mtimeMs = Math.round(stat.mtimeMs)
+    const priorMtime = Number(previous?.mtimeMs)
+    const reusable = previous !== undefined && previous !== null
+      && typeof previous.hash === 'string' && previous.hash !== ''
+      && Number.isFinite(priorMtime)
+      && Math.abs(priorMtime - mtimeMs) < 2
+      && Number(previous.size) === stat.size
+    if (reusable) return { hash: previous.hash, size: stat.size, mtimeMs, reused: true }
     // A stat we cannot hash (permission, transient I/O) is not "unchanged"; it
     // is unreadable, and the caller must say so rather than invent a fresh file.
-    return { hash: hashFile(path), size: stat.size }
+    return { hash: hashFile(path), size: stat.size, mtimeMs, reused: false }
   } catch {
     return undefined
   }
@@ -1172,6 +1210,95 @@ function resolveOoxmlTarget(baseDir, target) {
   return stack.join('/')
 }
 
+/** Characters that may legally follow an OOXML tag name inside `<tag ...>`. */
+function isTagNameEnd(code) {
+  return Number.isNaN(code) || code === 0x3e || code === 0x2f || code === 0x3c
+    || code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d
+}
+
+/**
+ * Count `<name ...>` openers (self-closing tags excluded) and `</name>` closers
+ * in one linear pass. A mismatch means malformed XML, and every caller uses the
+ * answer to *not* run a lazy `<tag>[\s\S]*?</tag>` regex: with an opener that
+ * never closes, that regex rescans the rest of the document at every start
+ * position, so 20k unclosed `<w:del>` tags cost seconds today and minutes on a
+ * file at the 4 MiB entry cap.
+ */
+function tagBalance(text, name) {
+  const value = String(text ?? '')
+  const openToken = `<${name}`
+  const closeToken = `</${name}>`
+  let opens = 0
+  let closes = 0
+  // Both `indexOf` searches advance monotonically; searching for the closer
+  // from `cursor` on every iteration would rescan the tail once per opener and
+  // turn this "linear" pre-check into the quadratic scan it exists to avoid.
+  let open = value.indexOf(openToken, 0)
+  let close = value.indexOf(closeToken, 0)
+  while (open >= 0 || close >= 0) {
+    if (open >= 0 && (close < 0 || open < close)) {
+      const afterName = value.charCodeAt(open + openToken.length)
+      if (isTagNameEnd(afterName)) {
+        const gt = value.indexOf('>', open + openToken.length)
+        if (gt < 0) break
+        // `<name/>` carries no content, so it never needs a closing tag.
+        if (value.charCodeAt(gt - 1) !== 0x2f) opens += 1
+        open = value.indexOf(openToken, gt + 1)
+      } else {
+        open = value.indexOf(openToken, open + openToken.length)
+      }
+    } else {
+      closes += 1
+      close = value.indexOf(closeToken, close + closeToken.length)
+    }
+  }
+  return { opens, closes }
+}
+
+/** Whether every `<name ...>` opener has a matching `</name>` closer. */
+function tagsBalanced(text, name) {
+  const { opens, closes } = tagBalance(text, name)
+  return opens === 0 || opens === closes
+}
+
+/** Remove every balanced `<name ...>…</name>` block in one linear pass. */
+function stripPairedBlocks(text, name) {
+  const value = String(text ?? '')
+  const openToken = `<${name}`
+  const closeToken = `</${name}>`
+  const out = []
+  let cursor = 0
+  while (cursor < value.length) {
+    const open = value.indexOf(openToken, cursor)
+    if (open < 0) { out.push(value.slice(cursor)); break }
+    const afterName = value.charCodeAt(open + openToken.length)
+    if (!isTagNameEnd(afterName)) {
+      out.push(value.slice(cursor, open + openToken.length))
+      cursor = open + openToken.length
+      continue
+    }
+    const gt = value.indexOf('>', open + openToken.length)
+    if (gt < 0) { out.push(value.slice(cursor)); break }
+    out.push(value.slice(cursor, open))
+    if (value.charCodeAt(gt - 1) === 0x2f) {
+      // Self-closing: the old lazy regex left these alone, and the generic
+      // `<[^>]+>` sweep still removes them.
+      out.push(value.slice(open, gt + 1))
+      cursor = gt + 1
+      continue
+    }
+    const close = value.indexOf(closeToken, gt + 1)
+    if (close < 0) { out.push(value.slice(open)); break }
+    cursor = close + closeToken.length
+  }
+  return out.join('')
+}
+
+/** Strip balanced blocks only; malformed XML is returned untouched. */
+function stripBalancedBlocks(text, name) {
+  return tagsBalanced(text, name) ? stripPairedBlocks(text, name) : text
+}
+
 /**
  * Extract `word/document.xml` from a DOCX and flatten it to readable text.
  * DOCX is a ZIP, not an opaque binary for the verifier: a story or report must
@@ -1184,11 +1311,11 @@ function readDocxText(path, maxChars = 4000) {
   if (xml === undefined) return undefined
   // Exclude tracked deletions (`<w:del>`/`<w:delText>`), field codes (`<w:instrText>`),
   // and drawing coordinate metadata (`<wp:posOffset>` inside `<w:drawing>`).
-  const cleaned = xml
-    .replace(/<w:del\b[\s\S]*?<\/w:del>/g, '')
-    .replace(/<w:delText\b[\s\S]*?<\/w:delText>/g, '')
-    .replace(/<w:instrText\b[\s\S]*?<\/w:instrText>/g, '')
-    .replace(/<w:drawing\b[\s\S]*?<\/w:drawing>/g, '')
+  // Each block is removed by a linear scanner, and only when its opener/closer
+  // counts match; a malformed document degrades to "leave it in" instead of
+  // feeding a lazy `[\s\S]*?` regex a document it can go quadratic on.
+  const cleaned = ['w:del', 'w:delText', 'w:instrText', 'w:drawing']
+    .reduce((text, name) => stripBalancedBlocks(text, name), xml)
     .replace(/<w:tab\b[^>]*\/?>(?:<\/w:tab>)?/g, '\t')
     .replace(/<w:(?:br|cr)\b[^>]*\/?>(?:<\/w:(?:br|cr)>)?/g, '\n')
     .replace(/<\/w:tc>/g, '\t')
@@ -1204,8 +1331,17 @@ function readDocxText(path, maxChars = 4000) {
 
 /** Extract paragraphs from a DrawingML slide or notes XML (`<a:p>` -> `<a:t>` / `<a:br>` / `<a:tab>`). */
 function extractDrawingMlText(xml) {
+  const value = String(xml ?? '')
+  // Same quadratic trap as the DOCX path: `<a:p>…</a:p>` and `<a:t>…</a:t>`
+  // are lazy matches, so a document missing a closer must not reach them.
+  if (!tagsBalanced(value, 'a:p') || !tagsBalanced(value, 'a:t')) {
+    return decodeXmlEntities(value.replace(/<[^>]+>/g, '\n'))
+      .replace(/[ \t]+\n/g, '\n')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim()
+  }
   const lines = []
-  for (const para of String(xml ?? '').matchAll(/<a:p(?:\s[^>]*)?(?<!\/)>([\s\S]*?)<\/a:p>/g)) {
+  for (const para of value.matchAll(/<a:p(?:\s[^>]*)?(?<!\/)>([\s\S]*?)<\/a:p>/g)) {
     let buf = ''
     for (const token of para[1].matchAll(/<a:t(?:\s[^>]*)?(?<!\/)>([\s\S]*?)<\/a:t>|(<a:br\b[^>]*\/?>(?:<\/a:br>)?)|(<a:tab\b[^>]*\/?>(?:<\/a:tab>)?)/g)) {
       if (token[1] !== undefined) buf += decodeXmlEntities(token[1])
@@ -1315,12 +1451,13 @@ function readXlsxText(path, maxChars = 4000) {
   const sharedStrings = []
   const ssXml = getZipEntry(zip.entries, 'xl/sharedStrings.xml')
   const sharedStringsSkipped = ssXml === undefined && zip.skipped?.has('xl/sharedstrings.xml') === true
-  if (ssXml !== undefined) {
+  if (ssXml !== undefined && tagsBalanced(ssXml, 'si')) {
     // Match both self-closing `<si/>` (preserving 0-based index alignment) and
     // `<si>...</si>`, stripping CJK phonetic `<rPh>` runs before extracting `<t>`.
     for (const si of ssXml.matchAll(/<si\b[^>]*\/>|<si(?:\s[^>]*)?(?<!\/)>([\s\S]*?)<\/si>/g)) {
       if (si[1] === undefined) { sharedStrings.push(''); continue }
-      const body = si[1].replace(/<rPh\b[\s\S]*?<\/rPh>/g, '')
+      const body = stripBalancedBlocks(si[1], 'rPh')
+      if (!tagsBalanced(body, 't')) { sharedStrings.push(''); continue }
       let val = ''
       for (const t of body.matchAll(/<t(?:\s[^>]*)?(?<!\/)>([\s\S]*?)<\/t>/g)) {
         val += decodeXmlEntities(t[1])
@@ -1361,10 +1498,20 @@ function readXlsxText(path, maxChars = 4000) {
     used += header.length + 1
     const xml = getZipEntry(zip.entries, sheet.path) ?? ''
     let rowCount = 0
-    for (const rowMatch of xml.matchAll(/<row(?:\s([^>]*))?(?<!\/)>([\s\S]*?)<\/row>/g)) {
+    // Unbalanced row/cell tags would turn the lazy matchers below quadratic;
+    // report the worksheet as unparseable instead of freezing the host.
+    const rowsParsable = tagsBalanced(xml, 'row')
+    if (!rowsParsable) {
+      lines.push('（工作表 XML 行标签未闭合，已跳过行解析）')
+      used += 24
+    }
+    for (const rowMatch of rowsParsable ? xml.matchAll(/<row(?:\s([^>]*))?(?<!\/)>([\s\S]*?)<\/row>/g) : []) {
       const rowNum = /\br="(\d+)"/.exec(rowMatch[1] ?? '')?.[1] ?? String(rowCount + 1)
       const cells = []
-      for (const cellMatch of rowMatch[2].matchAll(/<c(?:\s([^>]*))?(?<!\/)>([\s\S]*?)<\/c>/g)) {
+      const cellMatches = tagsBalanced(rowMatch[2], 'c')
+        ? [...rowMatch[2].matchAll(/<c(?:\s([^>]*))?(?<!\/)>([\s\S]*?)<\/c>/g)]
+        : []
+      for (const cellMatch of cellMatches) {
         const attrs = cellMatch[1] ?? ''
         const inner = cellMatch[2]
         const ref = /\br="([^"]+)"/.exec(attrs)?.[1] ?? ''
@@ -1374,7 +1521,8 @@ function readXlsxText(path, maxChars = 4000) {
           const idx = Number(/<v(?:\s[^>]*)?>([^<]*)<\/v>/.exec(inner)?.[1])
           value = Number.isInteger(idx) && idx >= 0 && idx < sharedStrings.length ? sharedStrings[idx] : ''
         } else if (type === 'inlineStr') {
-          const inlineBody = inner.replace(/<rPh\b[\s\S]*?<\/rPh>/g, '')
+          const inlineBody = stripBalancedBlocks(inner, 'rPh')
+          if (!tagsBalanced(inlineBody, 't')) continue
           for (const t of inlineBody.matchAll(/<t(?:\s[^>]*)?(?<!\/)>([\s\S]*?)<\/t>/g)) value += decodeXmlEntities(t[1])
         } else if (type === 'b') {
           const raw = /<v(?:\s[^>]*)?>([^<]*)<\/v>/.exec(inner)?.[1]
@@ -1423,6 +1571,62 @@ export function readArtifactText(path, maxChars = 4000) {
 }
 
 /**
+ * Bounded physical-line window reader. Scans the file in fixed-size chunks
+ * instead of loading the whole thing, so line addressing works past the old
+ * 200 000-character ceiling. `totalLines` is exact when the scan reached EOF
+ * within `maxBytes`, and an explicit lower bound (`totalLinesExact: false`)
+ * otherwise — the previous implementation reported the line count of a
+ * truncated text as if it were the file's real total.
+ */
+function readLineWindow(path, { startLine = 1, lineCount = 120, maxBytes = 8 * 1024 * 1024 } = {}) {
+  let fd
+  try {
+    const stat = statSync(path)
+    if (!stat.isFile()) return undefined
+    const start = Math.max(1, Math.floor(Number(startLine)))
+    const limit = Math.max(1, Math.floor(Number(lineCount)))
+    const decoder = new StringDecoder('utf8')
+    fd = openSync(path, 'r')
+    const chunk = Buffer.allocUnsafe(64 * 1024)
+    let position = 0
+    let completed = 0
+    let carry = ''
+    const lines = []
+    let hitCap = false
+    while (position < stat.size) {
+      const budget = maxBytes - position
+      if (budget <= 0) { hitCap = true; break }
+      const want = Math.min(chunk.length, stat.size - position, budget)
+      const read = readSync(fd, chunk, 0, want, position)
+      if (read <= 0) break
+      position += read
+      const parts = (carry + decoder.write(chunk.subarray(0, read))).split('\n')
+      carry = parts.pop() ?? ''
+      for (const part of parts) {
+        completed += 1
+        if (completed >= start && lines.length < limit) {
+          lines.push(part.endsWith('\r') ? part.slice(0, -1) : part)
+        }
+      }
+    }
+    carry += decoder.end()
+    if (carry !== '') {
+      completed += 1
+      if (completed >= start && lines.length < limit) {
+        lines.push(carry.endsWith('\r') ? carry.slice(0, -1) : carry)
+      }
+    }
+    return { lines, startLine: start, totalLines: completed, totalLinesExact: !hitCap, hitCap }
+  } catch {
+    return undefined
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd) } catch { /* already closed */ }
+    }
+  }
+}
+
+/**
  * Targeted slice reader for `read_artifact`: supports line-range (`lineStart` /
  * `lineEnd`), case-insensitive `query` search (with ±2 context lines), or
  * classic `offset` / `limit` slicing. Bounded to prevent reading giant files.
@@ -1431,6 +1635,45 @@ export function readArtifactSlice(path, { offset = 0, limit = 4000, lineStart, l
   const hasQuery = typeof query === 'string' && query.trim() !== ''
   const hasLines = lineStart !== undefined && lineStart !== null && lineStart !== '' && Number.isFinite(Number(lineStart)) && Number(lineStart) >= 1
   if (hasQuery || hasLines) {
+    // Plain text is addressed directly on disk (chunked, so line 100 000 of a
+    // 120 000-line file is reachable); OOXML documents only exist as extracted
+    // text, so they keep the bounded extraction path.
+    if (hasLines && !DOCUMENT_EXT.has(extensionOf(path))) {
+      const start = Math.max(1, Math.floor(Number(lineStart)))
+      const hasEnd = lineEnd !== undefined && lineEnd !== null && lineEnd !== '' && Number.isFinite(Number(lineEnd)) && Number(lineEnd) >= Number(lineStart)
+      const end = hasEnd ? Math.max(start, Math.floor(Number(lineEnd))) : start + 119
+      const window = readLineWindow(path, { startLine: start, lineCount: end - start + 1 })
+      if (window === undefined) return undefined
+      if (window.lines.length === 0) {
+        if (window.hitCap) {
+          return {
+            text: `（第 ${start} 行超出单次行扫描上限（8 MB），请改用 offset/limit 定位）`,
+            truncated: true,
+            mode: 'lines',
+            eof: false,
+            totalLines: window.totalLines,
+            totalLinesExact: false,
+          }
+        }
+        return {
+          text: '',
+          truncated: false,
+          mode: 'lines',
+          eof: true,
+          totalLines: window.totalLines,
+          totalLinesExact: window.totalLinesExact,
+        }
+      }
+      const joined = window.lines.map((line, index) => `${window.startLine + index}: ${line}`).join('\n')
+      const reachedEnd = window.totalLinesExact && (window.startLine + window.lines.length - 1) >= window.totalLines
+      return {
+        text: joined.length > limit ? safeSlice(joined, limit) : joined,
+        truncated: !reachedEnd || joined.length > limit,
+        mode: 'lines',
+        totalLines: window.totalLines,
+        totalLinesExact: window.totalLinesExact,
+      }
+    }
     const full = readArtifactText(path, 200000)
     if (full === undefined) return undefined
     const lines = full.text.split('\n')
@@ -1443,7 +1686,13 @@ export function readArtifactSlice(path, { offset = 0, limit = 4000, lineStart, l
         }
       }
       if (matched.size === 0) {
-        return { text: `（未找到包含「${query.trim()}」的行；文件共 ${lines.length} 行）`, truncated: full.truncated, mode: 'query' }
+        return {
+          text: `（未找到包含「${query.trim()}」的行；${full.truncated ? '已扫描部分共' : '文件共'} ${lines.length} 行）`,
+          truncated: full.truncated,
+          mode: 'query',
+          totalLines: lines.length,
+          totalLinesExact: !full.truncated,
+        }
       }
       const ordered = [...matched].sort((a, b) => a - b)
       const out = []
@@ -1465,13 +1714,16 @@ export function readArtifactSlice(path, { offset = 0, limit = 4000, lineStart, l
     const endIdx = hasEnd
       ? Math.min(lines.length, Math.floor(Number(lineEnd)))
       : Math.min(lines.length, startIdx + 120)
-    if (startIdx >= lines.length) return { text: '', truncated: false, mode: 'lines', eof: true, totalLines: lines.length }
+    if (startIdx >= lines.length) {
+      return { text: '', truncated: false, mode: 'lines', eof: true, totalLines: lines.length, totalLinesExact: !full.truncated }
+    }
     const joined = lines.slice(startIdx, endIdx).map((line, i) => `${startIdx + i + 1}: ${line}`).join('\n')
     return {
       text: joined.length > limit ? safeSlice(joined, limit) : joined,
       truncated: full.truncated || endIdx < lines.length || joined.length > limit,
       mode: 'lines',
       totalLines: lines.length,
+      totalLinesExact: !full.truncated,
     }
   }
   const text = readArtifactText(path, offset + limit)
@@ -1554,7 +1806,10 @@ export function scanArtifacts({ events, turn, root, previous, anchor, carried, f
   let maxIdNum = 0
   for (const item of prior.values()) {
     if (typeof item?.path !== 'string' || item.path === '') continue
-    if (isSecretPath(item.path) || isIgnoredPath(item.path, root) || !withinRoot(root, item.path)) continue
+    // A path already in the manifest is never re-filtered by the ignore list:
+    // entries recorded before a build directory became ignored would otherwise
+    // vanish from the audit (and from their own history) silently.
+    if (isSecretPath(item.path) || !withinRoot(root, item.path)) continue
     if (typeof item?.id === 'string' && item.id !== '') {
       usedIds.add(item.id)
       const match = /^a(\d+)$/.exec(item.id)
@@ -1587,15 +1842,24 @@ export function scanArtifacts({ events, turn, root, previous, anchor, carried, f
       ?? writes.find(item => pathKey(item.path) === key)?.path
       ?? observedByPath.get(key)?.path
     if (typeof path !== 'string' || path === '') continue
-    if (isSecretPath(path) || isIgnoredPath(path, root)) continue
+    if (isSecretPath(path)) continue
+    // Ignored directories still never start tracking a new file (`node_modules`
+    // stays invisible), but a manifest entry that already exists is kept.
+    if (old === undefined && isIgnoredPath(path, root)) continue
     if (!withinRoot(root, path)) continue
     const write = writes.find(item => pathKey(item.path) === key)
     const seen = observedByPath.get(key)
-    const stat = snapshotFile(path)
+    // `previous` lets an untouched file reuse its recorded hash (size+mtime
+    // fingerprint) instead of re-reading every tracked byte each round.
+    const stat = snapshotFile(path, old)
     // An intentionally deleted temporary/renamed file (via explicit delete/move
-    // tool call) that was never presented and is not named by the anchor/ledger
-    // should not permanently lock the goal in `ARTIFACT_MISSING`.
-    if (stat === undefined && deletedByTool.has(key) && old?.presented !== true && !namesPath(context, path)) {
+    // tool call) may only be forgotten when it was created in *this* round: a
+    // relevant artifact from an earlier round that is deleted on purpose must
+    // stay visible as `missing` so the gate refuses until a person confirms.
+    const createdThisRound = old === undefined
+      || (Number.isFinite(Number(round)) && Number(old?.round) === Number(round))
+    if (stat === undefined && deletedByTool.has(key) && createdThisRound
+      && old?.presented !== true && !namesPath(context, path)) {
       omittedDeletedKeys.add(key)
       continue
     }
@@ -1636,32 +1900,69 @@ export function scanArtifacts({ events, turn, root, previous, anchor, carried, f
       round: (write?.seq !== undefined || wsChanged.has(key)) ? (round ?? turn) : (old?.round ?? round ?? turn),
       hash: stat?.hash,
       size: stat?.size,
+      mtimeMs: stat?.mtimeMs,
       checkKind: readThis ? 'read' : ((write !== undefined || wsChanged.has(key)) ? (commandVerified ? 'command' : 'write') : (old?.checkKind ?? 'none')),
       readback,
       presented: old?.presented === true || seen?.presented === true,
       status,
       relevant,
+      ...(old?.archived === true && relevant !== true ? { archived: true } : {}),
     })
   }
 
   manifest.sort((a, b) => (a.relevant === b.relevant ? a.path.localeCompare(b.path) : a.relevant ? -1 : 1))
   const effectiveWrites = writes.filter(item => !omittedDeletedKeys.has(pathKey(item.path)))
-  return { manifest: capManifest(manifest, opts.maxArtifacts ?? 24, written), writes: effectiveWrites, checks }
+  const capped = capManifest(manifest, opts.maxArtifacts ?? 24, written)
+  return { manifest: capped.manifest, writes: effectiveWrites, checks, archivedCount: capped.archivedCount }
 }
 
+/**
+ * Apply `maxArtifacts` to a manifest without ever dropping a *relevant* entry.
+ *
+ * The cap used to delete rows from the end, which silently removed the 25th
+ * deliverable of a 30-page site and then passed a gate that only audits entries
+ * it can see. Now every relevant entry is kept (the goal is responsible for
+ * them, so the gate must be able to demand them); only non-relevant rows are
+ * trimmed to the budget. Trimmed rows are kept as `archived: true` rows —
+ * path/hash intact — so the next round can still report them stale instead of
+ * losing the file from history entirely. `max` therefore bounds the *visible*
+ * list, not the manifest length.
+ */
 function capManifest(manifest, max, priorityPaths) {
-  if (manifest.length <= max) return manifest
+  if (manifest.length <= max) return { manifest, archivedCount: 0 }
+  const limit = Number.isFinite(Number(max)) && Number(max) > 0 ? Math.max(1, Math.floor(Number(max))) : 24
   const priority = (item) => priorityPaths?.has(pathKey(item.path)) === true
-  const keep = manifest.filter(priority).slice(0, max)
-  for (const item of manifest) {
-    if (keep.length >= max) break
-    if (!keep.includes(item) && item.relevant) keep.push(item)
-  }
-  for (const item of manifest) {
-    if (keep.length >= max) break
-    if (!keep.includes(item)) keep.push(item)
-  }
-  return keep.map((item, index) => ({ ...item, id: `a${index + 1}` }))
+  const relevant = manifest.filter(item => item.relevant === true)
+  const rest = manifest.filter(item => item.relevant !== true)
+  const budget = Math.max(0, limit - relevant.length)
+  const ordered = [...rest.filter(priority), ...rest.filter(item => !priority(item))]
+  const kept = [...relevant, ...ordered.slice(0, budget)]
+  const trimmed = ordered.slice(budget)
+  // Keep the archive bounded too: one cap-sized batch is enough history for the
+  // next round's stale check, and the sidecar stays a file a person can open.
+  const archived = trimmed.slice(0, limit).map(item => ({ ...item, archived: true }))
+  // Preserve an entry's existing `aN` id instead of re-numbering by position:
+  // an artifactRef the round already used must keep pointing at the same row
+  // even when a new write or a trimmed row shifts the list.
+  const used = new Set()
+  let nextId = 0
+  const all = [...kept, ...archived].map(item => {
+    const current = typeof item.id === 'string' && /^a\d+$/.test(item.id) && !used.has(item.id)
+      ? item.id
+      : undefined
+    if (current !== undefined) {
+      used.add(current)
+      return item
+    }
+    let assigned
+    do {
+      nextId += 1
+      assigned = `a${nextId}`
+    } while (used.has(assigned))
+    used.add(assigned)
+    return { ...item, id: assigned }
+  })
+  return { manifest: all, archivedCount: archived.length }
 }
 
 /** One compact line plus, for fresh relevant text/HTML/OOXML docs, a bounded excerpt. */
@@ -1674,6 +1975,7 @@ export function artifactSection(manifest, {
   // Relevant files lead: the section may have to drop rows, and a row the gate
   // will demand a reference to must not be the one that got dropped.
   const list = (Array.isArray(manifest) ? manifest : [])
+    .filter(item => item?.archived !== true || item.relevant === true)
     .slice()
     .sort((a, b) => (b.relevant === true ? 1 : 0) - (a.relevant === true ? 1 : 0))
     .slice(0, maxArtifacts)
@@ -1716,6 +2018,11 @@ export function artifactSection(manifest, {
     if (item.relevant && item.status === 'fresh' && (item.kind === 'text' || item.kind === 'html' || item.kind === 'document') && remaining > 80) {
       const share = Math.min(1200, Math.max(200, Math.floor(remaining / Math.max(1, eligibleLeft))))
       eligibleLeft -= 1
+      // Second secret check right before the bytes are read: the manifest was
+      // filtered when it was built, but a sidecar can be old, hand-edited, or
+      // written by a version whose detector was narrower. A hit reports the row
+      // and never reads the file.
+      if (isSecretPath(item.path)) continue
       const excerpt = readArtifactText(item.path, Math.min(share, remaining - 40))
       if (excerpt !== undefined && excerpt.text.trim() !== '') {
         const body = excerpt.truncated ? `${excerpt.text}\n…[截断]` : excerpt.text
@@ -1776,13 +2083,26 @@ export function gateVerdict(verdict, {
   const add = (code, message, extra = {}) => {
     problems.push({ code, message, ...extra })
   }
-  const isVisual = item => item !== undefined && (item.kind === 'image' || item.kind === 'binary')
+  // Only a raster image is "visual". A binary that no renderer can turn into a
+  // page (a `.zip`, a `.jar`) is not something a human can look at either, so it
+  // must be an ARTIFACT_UNREADABLE evidence gap instead of joining the visual
+  // review channel — otherwise "there is no way to check this" reads as "a
+  // person can sign it off".
+  const isVisual = item => item !== undefined && item.kind === 'image'
   const isRenderableBinary = item => item !== undefined && item.kind === 'binary' && officeRenderExtension(item.path) !== undefined
+  // The visual review channel is images plus binaries a host can render to
+  // pages (PDF/Office). A plain binary has no page to look at, so it does not
+  // belong here and falls through to ARTIFACT_UNREADABLE.
+  const isVisualChannel = item => isVisual(item) || isRenderableBinary(item)
   const isVisionVerifiedVisual = item => item !== undefined && (
     (item.kind === 'image' && visionCapable === true && readIds.has(item.id))
     || (isRenderableBinary(item) && officeRenderCapable === true && readIds.has(item.id))
   )
-  const isHumanConfirmedVisual = item => item !== undefined && isVisual(item) && confirmedVisualSet.has(item.id)
+  // A renderable Office/PDF binary stays eligible: a person can view rendered
+  // pages, so an explicit confirmation still means something for it.
+  const isHumanConfirmedVisual = item => item !== undefined
+    && (isVisual(item) || isRenderableBinary(item))
+    && confirmedVisualSet.has(item.id)
   const visualGapMessage = (item) => {
     const name = basename(item.path)
     if (item.kind === 'image') {
@@ -1824,7 +2144,7 @@ export function gateVerdict(verdict, {
       } else if (isRenderableBinary(item) && officeRenderCapable === true && live.hash !== undefined && !failedRenderSet.has(item.id)) {
         // Vision + officeKit route can render PDF / legacy Office pages directly.
         add('VERIFIER_NOT_READ', `文档产物 ${item.id}（${basename(item.path)}）尚未由视觉验证器渲染查验`, { artifactId: item.id, artifactPath: item.path, kind: item.kind })
-      } else if (isVisual(item)) {
+      } else if (isVisualChannel(item)) {
         add('ARTIFACT_UNREADABLE_VISUAL', visualGapMessage(item), { artifactId: item.id, artifactPath: item.path, kind: item.kind })
       } else {
         add('ARTIFACT_UNREADABLE', `${basename(item.path)} 无法核验（unreadable）`, { artifactId: item.id, artifactPath: item.path, kind: item.kind })
@@ -1871,7 +2191,7 @@ export function gateVerdict(verdict, {
         if (live === undefined) {
           add('REF_MISSING', `${item.id} 已不存在（missing）`, { artifactId: item.id, artifactPath: item.path, kind: item.kind })
         } else if (live.hash === undefined) {
-          if (isVisual(item)) {
+          if (isVisualChannel(item)) {
             add('REF_UNREADABLE_VISUAL', visualGapMessage(item), { artifactId: item.id, artifactPath: item.path, kind: item.kind })
           } else {
             add('REF_UNREADABLE', `${item.id} 无法核验（unreadable）`, { artifactId: item.id, artifactPath: item.path, kind: item.kind })
@@ -1972,19 +2292,75 @@ function manifestPath(sessionId) {
   return join(artifactHome(), 'goal-iteration-artifacts', `${safe}.json`)
 }
 
-/** Load a manifest; an unreadable file is an empty history, never a crash. */
+/**
+ * Load a manifest, falling back to the `.bak` copy `saveManifest` rotates in
+ * before each write. A torn or hand-broken main file used to read as "empty
+ * history": the next scan then saw `previous = []`, rebuilt a one-round
+ * manifest, and permanently overwrote everything the file had recorded.
+ */
 export function loadManifest(sessionId, goalId = '') {
-  try {
-    const raw = readFileSync(manifestPath(sessionId), 'utf8')
-    const value = JSON.parse(raw)
+  const target = manifestPath(sessionId)
+  for (const candidate of [target, `${target}.bak`]) {
+    let value
+    try {
+      value = JSON.parse(readFileSync(candidate, 'utf8'))
+    } catch {
+      // Missing or unparseable: the next candidate may be the last good copy.
+      continue
+    }
     // A sidecar outlives one goal. Without this check, a new goal in the same
     // session inherits the previous goal's relevant files and is asked to cite
-    // them; a missing/old goal id is not evidence for the current goal.
+    // them; a missing/old goal id is not evidence for the current goal. A
+    // parseable file for another goal is not corruption, so it stops the
+    // fallback here instead of borrowing the backup's entries.
     if (typeof goalId === 'string' && goalId !== '' && value?.goalId !== goalId) return []
     return Array.isArray(value?.artifacts) ? value.artifacts : []
-  } catch {
-    return []
   }
+  return []
+}
+
+/**
+ * Keep the previous manifest beside the new one. Renaming is atomic and moves
+ * the old bytes, so a successful save pays no copy; a transient Windows
+ * EPERM/EACCES/EBUSY falls back to a plain copy.
+ */
+function rotateManifestBackup(target) {
+  if (!existsSync(target)) return
+  // Never replace a good backup with a corrupt current file: a failed load
+  // falls back to `.bak`, and the very next save would otherwise rotate that
+  // corrupt main over the only recoverable copy.
+  try {
+    JSON.parse(readFileSync(target, 'utf8'))
+  } catch {
+    return
+  }
+  const backup = `${target}.bak`
+  try {
+    renameSync(target, backup)
+    return
+  } catch { /* fall through to the copy path */ }
+  try {
+    writeFileSync(backup, readFileSync(target))
+  } catch { /* no backup this round: the main write below still runs */ }
+}
+
+/**
+ * Rows a sidecar keeps when it has to shrink, so the file stays one a person
+ * can open. Bound is on *non-relevant* rows only: an artifact the gate may
+ * demand next round must survive the round trip, or a 70-page site would
+ * silently forget pages 65+ and the next scan's `previous` would be short.
+ */
+const SIDECAR_MAX_ARTIFACTS = 64
+
+/** Split a manifest into "must keep" (relevant) and "budget" (the rest). */
+function sidecarSlice(artifacts) {
+  const list = Array.isArray(artifacts) ? artifacts : []
+  if (list.length <= SIDECAR_MAX_ARTIFACTS) return { stored: list, trimmed: 0 }
+  const relevant = list.filter(item => item?.relevant === true)
+  const others = list.filter(item => item?.relevant !== true)
+  const budget = Math.max(0, SIDECAR_MAX_ARTIFACTS - relevant.length)
+  const stored = [...relevant, ...others.slice(0, budget)]
+  return { stored, trimmed: list.length - stored.length }
 }
 
 /** Atomically save a manifest, capped so the sidecar stays a file a person can open. */
@@ -1994,10 +2370,23 @@ export function saveManifest(sessionId, artifacts, goalId = '') {
     const dir = join(artifactHome(), 'goal-iteration-artifacts')
     mkdirSync(dir, { recursive: true })
     const target = manifestPath(sessionId)
-    const payload = JSON.stringify({ version: 1, goalId: String(goalId ?? ''), artifacts: (Array.isArray(artifacts) ? artifacts : []).slice(0, 64) }, null, 2)
+    const { stored, trimmed } = sidecarSlice(artifacts)
+    const payload = JSON.stringify({
+      version: 1,
+      goalId: String(goalId ?? ''),
+      artifacts: stored,
+      // Explicit counts: a reader can tell "this sidecar was trimmed" from
+      // "there were only this many artifacts", and how many rows are archived.
+      relevantArtifacts: stored.filter(item => item?.relevant === true).length,
+      archivedArtifacts: stored.filter(item => item?.archived === true).length,
+      trimmedArtifacts: trimmed,
+    }, null, 2)
     tempNonce = (tempNonce + 1) % 1000000
     temp = `${target}.${process.pid}.${tempNonce}.tmp`
     writeFileSync(temp, payload, 'utf8')
+    // The new bytes are already safe on disk; only then may the previous file be
+    // moved aside. A crash between the two leaves the `.bak` recoverable.
+    rotateManifestBackup(target)
     try {
       renameSync(temp, target)
     } catch (renameErr) {

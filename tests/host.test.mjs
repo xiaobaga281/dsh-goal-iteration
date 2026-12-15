@@ -114,6 +114,10 @@ test('apply arms the authority section per agent and nothing globally', () => {
   assert.equal(typeof section.text, 'function')
   // Resolved when the prompt is assembled, from that agent's own goal.
   assert.ok(section.text().includes('complete'))
+  // The text and the guard share one predicate: an active goal is locked even
+  // when the host left it disarmed (aborted / capped / restarted round).
+  seen.goals.set(agent, { id: 'g1', phase: 'active', activation: 'disarmed' })
+  assert.ok(section.text().includes('complete'))
   seen.goals.set(agent, { id: 'g1', phase: 'paused', activation: 'disarmed' })
   assert.equal(section.text(), '')
   seen.goals.delete(agent)
@@ -184,9 +188,28 @@ test('the guard reserves completion and pause, and tolerates odd targets', () =>
   assert.ok(guard({ name: 'update_goal', agent: {}, arguments: { action: 'pause' } }) !== undefined)
   // Blocking is honest reporting; it stays allowed.
   assert.equal(guard({ name: 'update_goal', agent: {}, arguments: { action: 'blocked' } }), undefined)
-  // Outside an armed round (the verifier already took the wheel) nothing is denied.
-  ctx.goals.get = () => ({ id: 'g1', phase: 'active', activation: 'disarmed' })
-  assert.equal(guard({ name: 'update_goal', agent: {}, arguments: { action: 'complete' } }), undefined)
+  // The completion lock is `phase === 'active'`, not `activation === 'armed'`:
+  // a host that aborted, capped or restarted a round leaves the goal active but
+  // disarmed, and that is exactly the state a model could close un-audited.
+  for (const activation of ['disarmed', 'armed', undefined]) {
+    ctx.goals.get = () => ({ id: 'g1', phase: 'active', activation })
+    assert.ok(
+      guard({ name: 'update_goal', agent: {}, arguments: { action: 'complete' } }) !== undefined,
+      `complete must be reserved while the goal is active (activation=${activation})`,
+    )
+    assert.ok(
+      guard({ name: 'update_goal', agent: {}, arguments: { action: 'pause' } }) !== undefined,
+      `pause must be reserved while the goal is active (activation=${activation})`,
+    )
+    // An ordinary anchor edit inside the round is not a lifecycle decision.
+    assert.equal(guard({ name: 'update_goal', agent: {}, arguments: { action: 'edit', objective: 'x' } }), undefined)
+  }
+  // A goal the person parked (or that already finished) is theirs again.
+  for (const phase of ['paused', 'blocked', 'complete']) {
+    ctx.goals.get = () => ({ id: 'g1', phase, activation: 'disarmed' })
+    assert.equal(guard({ name: 'update_goal', agent: {}, arguments: { action: 'complete' } }), undefined)
+    assert.equal(guard({ name: 'update_goal', agent: {}, arguments: { action: 'pause' } }), undefined)
+  }
 })
 
 test('the configuration page binds exactly the hot-editable fields, and nothing that does not exist', () => {

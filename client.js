@@ -30,6 +30,7 @@ window.__ModuleLoader__.load({
       'label.done': '目标已迭代',
       'label.complete': '目标已完成',
       'label.noop': '目标无需迭代',
+      'label.archived': '目标已归档',
       'label.finishedRounds': '共 {rounds} 轮 · 账本已清',
       'label.paused': '目标已暂停',
       'label.blocked': '目标受阻',
@@ -78,6 +79,7 @@ window.__ModuleLoader__.load({
       'label.done': 'Goal iterated',
       'label.complete': 'Goal complete',
       'label.noop': 'No iterating needed',
+      'label.archived': 'Goal archived',
       'label.finishedRounds': '{rounds} rounds · ledger clear',
       'label.paused': 'Goal paused',
       'label.blocked': 'Goal blocked',
@@ -146,16 +148,28 @@ window.__ModuleLoader__.load({
       // rule both carry is the wrapper's.
       `.${P}box,.${P}cfg{--gi-done:var(--dsw-alias-state-success-primary,#63D9A6);`,
       `--gi-warn:var(--dsw-alias-state-warn-primary,#E3A648);`,
-      `--gi-block:var(--dsw-alias-state-error-primary,#F2765B)}`,
+      `--gi-block:var(--dsw-alias-state-error-primary,#F2765B);`,
+      // Those three are cartoon-bright: at 11.5px on a light theme they read
+      // near 2.2:1 against the page. Text therefore never uses them raw — each
+      // one is mixed into the foreground until it passes, and the raw colour is
+      // left to the hairlines, which are decoration and carry no meaning alone.
+      `--gi-done-ink:color-mix(in srgb,var(--gi-done) 45%,var(--gi-fg));`,
+      `--gi-warn-ink:color-mix(in srgb,var(--gi-warn) 45%,var(--gi-fg));`,
+      `--gi-block-ink:color-mix(in srgb,var(--gi-block) 45%,var(--gi-fg))}`,
       `.${P}box{display:block;margin:25px 0;overflow-anchor:none;`,
       `--gi-fg:var(--dsw-alias-label-primary,rgba(255,255,255,.94));`,
-      `--gi-label:var(--dsw-alias-label-tertiary,rgba(127,127,127,.9));`,
+      // The second tier of text — the row's resting ink, the verdict panel, the
+      // round count, the reason a goal parked. `label-tertiary` reads ~3.7:1 on
+      // a light page, which is under the 4.5:1 even a small sentence needs, so
+      // nothing here is painted with it: quietness is bought with size and
+      // tracking, never with contrast.
+      `--gi-label-secondary:var(--dsw-alias-label-secondary,rgba(255,255,255,.62));`,
       `--gi-rule:var(--dsw-alias-border-l3,rgba(127,127,127,.28));`,
       `--gi-lit:var(--dsw-alias-state-business-primary,#6FD7FF);`,
       `--gi-line-lit:color-mix(in srgb,var(--gi-fg) 52%,var(--gi-lit) 48%)}`,
       `.${P}row{position:relative;display:flex;align-items:center;gap:16px;`,
       `height:32px;font-size:11.5px;line-height:1;user-select:none;`,
-      `--gi-ink:var(--gi-label);`,
+      `--gi-ink:var(--gi-label-secondary);`,
       `--gi-g-base:color-mix(in srgb,var(--gi-ink) 74%,transparent);`,
       `--gi-g-mid:color-mix(in srgb,var(--gi-fg) 66%,var(--gi-ink) 34%);`,
       `--gi-g-peak:var(--gi-fg)}`,
@@ -181,10 +195,16 @@ window.__ModuleLoader__.load({
       `.${P}t.${P}nxt{opacity:0;transform:translateY(5px);`,
       `transition:opacity .28s cubic-bezier(.22,1,.36,1) .08s,`,
       `transform .34s cubic-bezier(.22,1,.36,1) .08s}`,
-      // One ink per state, scoped to our own row so global Host attributes never collide.
-      `.${P}row[data-done],.${P}row[data-noop],.${P}row[data-complete]{--gi-ink:var(--gi-done)}`,
-      `.${P}row[data-paused]{--gi-ink:var(--gi-warn)}`,
-      `.${P}row[data-blocked]{--gi-ink:var(--gi-block)}`,
+      // One ink per state, scoped to our own row so global Host attributes never
+      // collide. Readable ink, not the raw state colour: the words are 11.5px
+      // body text, and a parked goal has to be legible in a light theme too. A
+      // line whose goal this session has left keeps the neutral label ink — and
+      // a passed/done archived line still takes its own word's colour, because
+      // those rules come after this one.
+      `.${P}row[data-archived]{--gi-ink:var(--gi-label-secondary)}`,
+      `.${P}row[data-done],.${P}row[data-noop],.${P}row[data-complete]{--gi-ink:var(--gi-done-ink)}`,
+      `.${P}row[data-paused]{--gi-ink:var(--gi-warn-ink)}`,
+      `.${P}row[data-blocked]{--gi-ink:var(--gi-block-ink)}`,
       // Cross-fade the active label out and the outcome label in on live transitions.
       `.${P}box[data-from-live] .${P}lab .${P}cur{opacity:0;transform:translateY(-4px)}`,
       `.${P}box[data-from-live] .${P}lab .${P}nxt{opacity:1;transform:none}`,
@@ -225,14 +245,26 @@ window.__ModuleLoader__.load({
       `.${P}box[data-from-live] .${P}row[data-noop] .${P}hl{-webkit-mask-position:50% 0;mask-position:50% 0;animation:${P}fade .36s ease-out 1 both}`,
       // History rows that mounted already settled skip sweep and bloom replay.
       `.${P}box[data-settled] .${P}hl{display:none;animation:none}`,
+      // A line from a goal this session has left is archive, not motion: it
+      // never sweeps, and its word is a resting colour.
+      `.${P}row[data-archived] .${P}hl{display:none;animation:none}`,
+      // The one live region a row can carry: the newest round announces the
+      // state it moved to and nothing else is spoken. Clipped rather than
+      // `display:none` so a screen reader still sees it.
+      `.${P}sr{position:absolute;width:1px;height:1px;margin:-1px;padding:0;border:0;`,
+      `overflow:hidden;clip:rect(0 0 0 0);clip-path:inset(50%);white-space:nowrap}`,
       `.${P}box[data-settled] .${P}lab,.${P}box[data-settled] .${P}t,.${P}box[data-settled] .${P}sub{animation:none;transition:none}`,
       `.${P}box[data-settled] .${P}t{background-image:none;-webkit-text-fill-color:currentColor;color:var(--gi-ink)}`,
       // A goal that really iterated closes on its newest round instead of
       // leaving that round saying 已迭代; the last pass lights the words home.
-      `.${P}sub{flex:0 0 auto;color:var(--gi-label);font-size:10.5px;`,
+      // Its hierarchy comes from being a size down and tracked out, not from
+      // being dimmed twice: a 10.5px sentence at 3.7:1 × .72 is unreadable.
+      `.${P}sub{flex:0 0 auto;color:var(--gi-label-secondary);font-size:10.5px;`,
       `letter-spacing:.06em;margin-left:-6px}`,
       `.${P}box[data-from-live] .${P}row[data-complete] .${P}sub:not(.${P}ghost){animation:${P}subin .32s cubic-bezier(.22,1,.36,1) .12s both}`,
-      `@keyframes ${P}subin{0%{opacity:0;transform:translateY(3px)}100%{opacity:.72;transform:none}}`,
+      // Ends at full opacity: `fill: both` would otherwise leave the settled
+      // sentence permanently dimmed to whatever the last keyframe said.
+      `@keyframes ${P}subin{0%{opacity:0;transform:translateY(3px)}100%{opacity:1;transform:none}}`,
       // The duplicate row has no words of its own beside the label, but it must
       // reserve the same width or its label drifts out of register with the one
       // underneath. A hidden copy keeps the flex geometry identical.
@@ -240,11 +272,11 @@ window.__ModuleLoader__.load({
       // The round count closes the goal with the words, not beside them: same
       // green, a shade quieter. A closing row has it; a parked row's `why`
       // is a different class and keeps the warning colour.
-      `.${P}row[data-noop] .${P}sub,.${P}row[data-complete] .${P}sub{color:var(--gi-done);opacity:.72}`,
+      `.${P}row[data-noop] .${P}sub,.${P}row[data-complete] .${P}sub{color:var(--gi-done-ink)}`,
       // A parked goal says why it parked. Warning colour, dimmer than the words,
       // and never wider than it needs to be.
       `.${P}why{max-width:38ch;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;`,
-      `color:var(--gi-warn);opacity:.8}`,
+      `color:var(--gi-warn-ink)}`,
       // Smooth accordion drawer for verdict details, driven by Web Animations
       // API (`height: 0px ↔ scrollHeight`) instead of nested `grid-template-rows`:
       // - Avoids per-frame LayoutNG intrinsic re-measurement of the inner grid.
@@ -259,11 +291,14 @@ window.__ModuleLoader__.load({
       // a value column, no panel border and no background of its own — it reads
       // as the row continuing to speak, not as a card dropped under it.
       `.${P}verdict{display:grid;grid-template-columns:auto 1fr;gap:3px 14px;padding-top:2px;`,
-      `contain:layout style;font-size:11px;line-height:1.6;letter-spacing:.02em;color:var(--gi-label)}`,
-      `.${P}vkey{color:var(--dsw-alias-label-caption,rgba(127,127,127,.62));white-space:nowrap}`,
+      `contain:layout style;font-size:11px;line-height:1.6;letter-spacing:.02em;color:var(--gi-label-secondary)}`,
+      // `label-caption` is a bluish 400 on a lamp: about 2.1:1 in a light theme.
+      // The key column is what makes the value readable, so it takes the
+      // secondary label ink (≈5.2:1), which is measured rather than decorative.
+      `.${P}vkey{color:var(--dsw-alias-label-secondary,rgba(255,255,255,.62));white-space:nowrap}`,
       `.${P}vval{white-space:pre-wrap;word-break:break-word;min-width:0}`,
-      `.${P}vval.${P}vok{color:var(--gi-done);opacity:.9}`,
-      `.${P}vval.${P}vbad{color:var(--gi-warn);opacity:.9}`,
+      `.${P}vval.${P}vok{color:var(--gi-done-ink);opacity:.9}`,
+      `.${P}vval.${P}vbad{color:var(--gi-warn-ink);opacity:.9}`,
       // Hairline-only sheen overlay: same geometry as the row, but `.lab` is
       // hidden so it never draws a duplicate layer over the glyphs; a soft
       // bell-curve window relays light along the left rule into the glyphs and
@@ -300,7 +335,10 @@ window.__ModuleLoader__.load({
       `.${P}t{background-image:none!important;-webkit-text-fill-color:currentColor!important;color:var(--gi-ink)!important}`,
       `.${P}row .${P}hl{display:none}}`,
       `@media(forced-colors:active){.${P}t{background-image:none!important;-webkit-text-fill-color:currentColor!important;color:CanvasText!important}`,
-      `.${P}row .${P}hl{display:none}}`,
+      `.${P}row .${P}hl{display:none}`,
+      // `box-shadow` is not painted in this mode, so the focus ring has to be a
+      // real outline or a keyboard user never sees where they are.
+      `.${P}row[role=button]:focus-visible{outline:2px solid CanvasText;outline-offset:2px}}`,
     ].join('')
 
     /**
@@ -312,7 +350,12 @@ window.__ModuleLoader__.load({
       `.${P}cfg{display:flex;flex-direction:column;gap:26px;max-width:640px;`,
       `--gi-fg:var(--dsw-alias-label-primary,rgba(255,255,255,.92));`,
       `--gi-fg2:var(--dsw-alias-label-secondary,rgba(255,255,255,.62));`,
-      `--gi-fg3:var(--dsw-alias-label-tertiary,rgba(255,255,255,.42));`,
+      // The page's third tier — 12px notes, the unsaved hint, the input
+      // placeholder, the select chevron. It reads as quieter than `--gi-fg2`
+      // by size and role, not by contrast: `label-tertiary` is ~3.7:1 on a
+      // light page, which no sentence here can afford, so both tiers point at
+      // the measured secondary ink.
+      `--gi-fg3:var(--dsw-alias-label-secondary,rgba(255,255,255,.62));`,
       `--gi-field:var(--dsw-alias-bg-layer-2,rgba(255,255,255,.05));`,
       `--gi-line:var(--dsw-alias-border-l2,rgba(255,255,255,.12));`,
       `--gi-accent:var(--dsw-alias-state-business-primary,#6FD7FF);`,
@@ -350,8 +393,8 @@ window.__ModuleLoader__.load({
       `.${P}btn:disabled{opacity:.4;cursor:default}`,
       `.${P}stat{font-size:12px;color:var(--gi-fg3);animation:${P}statin .16s ease-out both}`,
       `@keyframes ${P}statin{0%{opacity:0;transform:translateY(2px)}100%{opacity:1;transform:none}}`,
-      `.${P}stat.${P}ok{color:var(--gi-done)}`,
-      `.${P}stat.${P}err{color:var(--gi-block)}`,
+      `.${P}stat.${P}ok{color:var(--gi-done-ink)}`,
+      `.${P}stat.${P}err{color:var(--gi-block-ink)}`,
       `@media(max-width:520px){.${P}grid{grid-template-columns:1fr}}`,
     ].join('')
 
@@ -409,6 +452,36 @@ window.__ModuleLoader__.load({
       }
     }
 
+    /**
+     * The model catalog is another bundle's data, arriving as JSON from a remote
+     * this one does not own. Normalise it once instead of trusting every
+     * `groups.find` on the way to the two pickers: one half-shaped payload used
+     * to throw a `TypeError` inside the settings page, which has no error
+     * boundary above it and would take the conversation view down with it.
+     * Anything unusable collapses to `null`, which the page already reads as
+     * "no catalog — type the ids".
+     */
+    const normalizeCatalog = (value) => {
+      if (value === null || typeof value !== 'object') return null
+      const groups = []
+      for (const group of Array.isArray(value.groups) ? value.groups : []) {
+        if (group === null || typeof group !== 'object') continue
+        const id = typeof group.id === 'string' ? group.id : ''
+        if (id === '') continue
+        const models = []
+        for (const model of Array.isArray(group.models) ? group.models : []) {
+          if (model === null || typeof model !== 'object') continue
+          const modelId = typeof model.id === 'string' ? model.id : ''
+          if (modelId === '') continue
+          const name = typeof model.name === 'string' && model.name !== '' ? model.name : modelId
+          models.push({ id: modelId, name })
+        }
+        const name = typeof group.name === 'string' && group.name !== '' ? group.name : id
+        groups.push({ id, name, models })
+      }
+      return { groups }
+    }
+
     /** Load the live provider/model directory once per mount. */
     const useCatalog = () => {
       const [catalog, setCatalog] = useState(null)
@@ -421,7 +494,13 @@ window.__ModuleLoader__.load({
           .then((response) => {
             if (!alive) return
             if (response !== null && typeof response === 'object' && response.ok === true) {
-              setCatalog(response.value ?? null)
+              let value = null
+              try {
+                value = normalizeCatalog(response.value)
+              } catch {
+                value = null
+              }
+              setCatalog(value)
             }
           })
           .catch(() => {})
@@ -510,6 +589,9 @@ window.__ModuleLoader__.load({
       noop: { 'data-noop': '', label: 'label.noop' },
       paused: { 'data-halt': '', 'data-paused': '', label: 'label.paused' },
       blocked: { 'data-halt': '', 'data-blocked': '', label: 'label.blocked' },
+      // Not a phase: the line a round keeps after the session moved to another
+      // goal. Neutral ink, no sweep, settled on mount.
+      archived: { 'data-archived': '', label: 'label.archived' },
     }
 
     /**
@@ -533,6 +615,52 @@ window.__ModuleLoader__.load({
       if (phase === 'paused') return 'paused'
       if (phase === 'blocked') return 'blocked'
       return 'iterating'
+    }
+
+    /**
+     * The round a turn ran in a goal this session has already moved past. The
+     * Host keeps those rounds in `previous` — one entry per earlier goal, each
+     * carrying its own `rounds` in the same shape as the live ones — so an old
+     * turn can still draw its line after a second goal starts instead of the
+     * whole earlier transcript going blank. Anything that is not that shape is
+     * simply no archive: the caller then draws nothing, exactly as before.
+     */
+    const archivedRound = (face, turn, goalId) => {
+      const previous = face?.previous
+      if (!Array.isArray(previous)) return null
+      for (const entry of previous) {
+        if (entry === null || typeof entry !== 'object') continue
+        const entryGoalId = String(entry.goalId ?? '')
+        // An entry that claims the live goal is not an archive of it.
+        if (entryGoalId === '' || entryGoalId === goalId) continue
+        const rounds = Array.isArray(entry.rounds) ? entry.rounds : []
+        const round = rounds.find((item) => item !== null && typeof item === 'object'
+          && Number(item.turn) === turn)
+        if (round === undefined) continue
+        return {
+          goalId: entryGoalId,
+          rounds,
+          roundsStarted: Number(entry.roundsStarted),
+          // `initial` says the goal was opened from a person's own turn, which
+          // is counted in the total but has no round number of its own.
+          initial: entry.initial === true,
+          round,
+        }
+      }
+      return null
+    }
+
+    /**
+     * How an archived round is spoken for. Its own goal's phase is gone — the
+     * phase on screen belongs to a goal the person has since left — so the words
+     * come from the round's own facts: a passing verdict covered this round, a
+     * landed rewrite was an iteration, and anything else is just a goal this
+     * session has left behind.
+     */
+    const archivedKind = (round, verdict) => {
+      if (verdict !== null && verdict !== undefined && verdict.kind === 'passed') return 'complete'
+      if (round.landed === true && verdict !== null && verdict !== undefined) return 'done'
+      return 'archived'
     }
 
     const prefersReducedMotion = () => {
@@ -717,7 +845,7 @@ window.__ModuleLoader__.load({
       // goal row (and never say 已迭代 / 无需迭代) without a real phase.
       if (!['active', 'paused', 'blocked', 'complete'].includes(goal.phase)) return null
       const goalId = String(goal.id ?? '')
-      if (goalId === '' || String(roundsFace?.goalId ?? '') !== goalId) return null
+      if (goalId === '') return null
 
       // Reset per-row motion & drawer state if a reused component instance
       // switches to a different goal or turn (e.g. session navigation).
@@ -749,9 +877,15 @@ window.__ModuleLoader__.load({
       // Which round this turn ran, or nothing at all: a turn the person typed
       // themselves has no goal round, except the initial turn of a `create_goal`
       // goal that never iterated. That one is kept as round 0 and says so.
-      const rounds = Array.isArray(roundsFace?.rounds) ? roundsFace.rounds : []
+      //
+      // The face only speaks for the goal on screen. A session that created a
+      // second goal folds the earlier ones into `previous`, so this row looks
+      // its turn up in the live rounds first and, failing that, in the archive.
+      const sameGoal = roundsFace !== null && roundsFace !== undefined
+        && String(roundsFace.goalId ?? '') === goalId
+      const rounds = sameGoal && Array.isArray(roundsFace.rounds) ? roundsFace.rounds : []
       const phase = goal?.phase
-      const roundsStarted = Number(roundsFace?.roundsStarted)
+      const roundsStarted = sameGoal ? Number(roundsFace.roundsStarted) : NaN
       const goalRounds = rounds.filter((item) => Number(item?.round) > 0)
       const initial = rounds.find((item) => Number(item?.turn) === turn && Number(item?.round) === 0)
       const round = goalRounds.find((item) => Number(item?.turn) === turn)
@@ -759,35 +893,65 @@ window.__ModuleLoader__.load({
           && (phase === 'complete' || phase === 'paused' || phase === 'blocked')
           ? initial
           : undefined)
-      if (round === undefined) return null
+      const archive = round === undefined ? archivedRound(roundsFace, turn, goalId) : null
+      if (round === undefined && archive === null) return null
+
+      // An archived line is read from the round it describes, never from the
+      // goal now on screen: the current phase belongs to a goal the person has
+      // since left, and painting it here would be a lie about what happened.
+      const archived = archive !== null
+      const rowRound = archived ? archive.round : round
+      const rowRounds = archived ? archive.rounds : rounds
+      const rowStarted = archived ? archive.roundsStarted : roundsStarted
 
       // Each row is judged on the round it belongs to, not on "now": a later
       // pause must not repaint what an earlier round did, and an earlier round
       // that did land must not lose its words because the goal later stopped.
-      const newest = Number.isFinite(roundsStarted) && roundsStarted === Number(round.round)
+      const newest = !archived && Number.isFinite(rowStarted) && rowStarted === Number(rowRound.round)
       // A `create_goal` goal carries the human turn as round 0. One goal round
       // after it is already an iteration; a `/goal` goal has no round 0, so its
       // single round is the no-iteration case.
-      const hasInitial = rounds.some((item) => Number(item?.round) === 0)
-      const iterated = hasInitial ? roundsStarted >= 1 : roundsStarted >= 2
-      const verdict = round.verdict ?? null
-      const kind = resolveRow(phase, round.landed === true, newest, roundsStarted, iterated, verdict?.kind ?? '')
+      const hasInitial = (archived && archive.initial === true)
+        || rowRounds.some((item) => Number(item?.round) === 0)
+      const iterated = hasInitial ? rowStarted >= 1 : rowStarted >= 2
+      const verdict = rowRound.verdict ?? null
+      const kind = archived
+        ? archivedKind(rowRound, verdict)
+        : resolveRow(phase, rowRound.landed === true, newest, rowStarted, iterated, verdict?.kind ?? '')
       if (kind === 'none') return null
 
-      if (kind === 'iterating') {
+      if (archived) {
+        // Archive is history: it never replays the live sweep on mount.
+        if (motion.settled === null) motion.settled = true
+      } else if (kind === 'iterating') {
         motion.liveSeen = true
         motion.settled = false
       } else if (motion.settled === null) {
         motion.settled = true
       }
-      const settled = motion.settled === true
-      const fromLive = motion.liveSeen && kind !== 'iterating'
+      const settled = archived || motion.settled === true
+      const fromLive = !archived && motion.liveSeen && kind !== 'iterating'
 
       const look = LOOK[kind]
       const view = verdict === null ? null : (VERDICT_LOOK[verdict.kind] ?? VERDICT_LOOK.failed)
       // Which of the user's words the audit checked this round against. Nothing
       // to show before 2.24, or on a row the verifier never judged.
       const hits = verdict === null || !Array.isArray(verdict.anchorHits) ? [] : verdict.anchorHits.filter((hit) => typeof hit === 'string' && hit !== '')
+      // Only two states carry a second sentence: a closing line says how many
+      // rounds it took, and a parked row explains itself when the audit — not the
+      // person — is what stopped it. It is computed before the row's name because
+      // a `role=button` row's children are presentational: a sentence that is not
+      // part of `aria-label` is never spoken at all.
+      const why = !archived && kind === 'paused' && verdict?.kind === 'broken' ? t('label.error') : ''
+      const displayRounds = hasInitial ? rowStarted + 1 : rowStarted
+      const sub = kind === 'complete' && Number.isFinite(displayRounds) && displayRounds >= 2
+        ? t('label.finishedRounds').replace('{rounds}', String(displayRounds))
+        : why
+      // The drawer's id, derived from the row it belongs to. A stable id beats a
+      // generated one here: the row and its panel are rendered by the same
+      // component, and `aria-controls` can only name a panel that exists.
+      const panelId = `${P}panel-${
+        String(archived ? archive.goalId : goalId).replace(/[^A-Za-z0-9_-]+/g, '-')}-${Number(turn)}`
       const attrs = {
         className: `${P}row`,
         'data-goal-iteration': '',
@@ -795,16 +959,30 @@ window.__ModuleLoader__.load({
       for (const key of Object.keys(look)) {
         if (key !== 'label') attrs[key] = look[key]
       }
+      if (archived) attrs['data-archived'] = ''
       // A row with a verdict behind it is a control; a row without one is not,
       // and must stay one — an affordance that opens nothing is a lie.
       if (view !== null) {
+        const action = t(effectiveOpen ? 'label.collapse' : 'label.expand')
         attrs.role = 'button'
         attrs.tabIndex = 0
         attrs['aria-expanded'] = effectiveOpen ? 'true' : 'false'
-        attrs['aria-label'] = `${t(look.label)} · ${t(effectiveOpen ? 'label.collapse' : 'label.expand')}`
+        attrs['aria-controls'] = panelId
+        attrs['aria-label'] = sub === ''
+          ? `${t(look.label)} · ${action}`
+          : `${t(look.label)} · ${sub} · ${action}`
         attrs.onClick = toggle
         attrs.onKeyDown = (event) => {
           if (event === null || typeof event !== 'object') return
+          if (event.key === 'Escape' || event.key === 'Esc') {
+            // Escape closes, and only when something is open: a closed row must
+            // let the key through, or it would swallow a dialog's own Esc.
+            if (!effectiveOpen || event.repeat === true) return
+            if (typeof event.preventDefault === 'function') event.preventDefault()
+            if (typeof event.stopPropagation === 'function') event.stopPropagation()
+            toggle()
+            return
+          }
           if (event.repeat === true) return
           if (event.key !== 'Enter' && event.key !== ' ' && event.key !== 'Spacebar') return
           if (typeof event.preventDefault === 'function') event.preventDefault()
@@ -814,15 +992,6 @@ window.__ModuleLoader__.load({
         attrs.role = 'separator'
         attrs['aria-label'] = t(look.label)
       }
-
-      // Only two states carry a second sentence: a closing line says how many
-      // rounds it took, and a parked row explains itself when the audit — not the
-      // person — is what stopped it.
-      const why = kind === 'paused' && verdict?.kind === 'broken' ? t('label.error') : ''
-      const displayRounds = hasInitial ? roundsStarted + 1 : roundsStarted
-      const sub = kind === 'complete' && Number.isFinite(displayRounds) && displayRounds >= 2
-        ? t('label.finishedRounds').replace('{rounds}', String(displayRounds))
-        : why
 
       // What the audit said, in the order a person reads it. No panel and no
       // border: the same label colour, one size down, level with the rule.
@@ -839,6 +1008,10 @@ window.__ModuleLoader__.load({
       if (settled) boxAttrs['data-settled'] = ''
       if (fromLive) boxAttrs['data-from-live'] = ''
       const drawerVisible = (effectiveOpen || effectiveClosing) && panel.length > 0
+      // Only the newest round announces itself: a live region on every row would
+      // read the whole transcript aloud whenever the person scrolls back through
+      // it. The words are the row's own, so the state change is what is heard.
+      const liveText = newest ? (sub === '' ? t(look.label) : `${t(look.label)} · ${sub}`) : ''
 
       return h('div', boxAttrs,
         h('div', attrs,
@@ -855,9 +1028,15 @@ window.__ModuleLoader__.load({
               rule('r'),
             ),
         ),
+        // Outside the row on purpose: inside a `role=button` the live region
+        // would be presentational and never announced.
+        liveText === ''
+          ? null
+          : h('span', { className: `${P}sr`, role: 'status', 'aria-live': 'polite' }, liveText),
         drawerVisible
           ? h('div', {
             className: `${P}dwrap`,
+            id: panelId,
             'data-open': effectiveOpen ? 'true' : 'false',
             ref: drawerRef,
           },
@@ -892,10 +1071,10 @@ window.__ModuleLoader__.load({
 
     /** Display name of one route, falling back to the stored ids. */
     const routeLabel = (catalog, route) => {
-      const groups = catalog?.groups ?? []
-      const group = groups.find((item) => item.id === route.provider) ?? null
-      const models = group?.models ?? []
-      const model = models.find((item) => item.id === route.model) ?? null
+      const groups = Array.isArray(catalog?.groups) ? catalog.groups : []
+      const group = groups.find((item) => item?.id === route.provider) ?? null
+      const models = Array.isArray(group?.models) ? group.models : []
+      const model = models.find((item) => item?.id === route.model) ?? null
       return `${group?.name ?? route.provider} / ${model?.name ?? route.model}`
     }
 
@@ -1010,12 +1189,12 @@ window.__ModuleLoader__.load({
         return h('div', { className: `${P}cfg` }, h('div', { className: `${P}note` }, t('cfg.readonly')))
       }
 
-      const groups = catalog?.groups ?? []
+      const groups = Array.isArray(catalog?.groups) ? catalog.groups : []
       // No catalog (offline, or an older Host) is not an error: fall back to the
       // typed ids this page started with.
       const manual = groups.length === 0
       const chosen = groups.find((item) => item.id === current.provider) ?? null
-      const modelOptions = chosen?.models ?? []
+      const modelOptions = Array.isArray(chosen?.models) ? chosen.models : []
       // A route the live catalog no longer lists must stay visible, otherwise
       // the select would silently render some other route as selected.
       const providerStale = !manual && current.provider !== '' && chosen === null

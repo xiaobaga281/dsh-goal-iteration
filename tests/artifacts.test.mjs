@@ -4,7 +4,7 @@
  */
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -696,6 +696,61 @@ test('manifests round-trip through the sidecar and are capped', () => {
   }
 })
 
+test('the sidecar never drops a relevant artifact: 70 relevant survive the round trip', () => {
+  const { root, done } = workspace()
+  const previousHome = process.env.DSH_GOAL_ITERATION_HOME
+  try {
+    process.env.DSH_GOAL_ITERATION_HOME = root
+    const relevant = Array.from({ length: 70 }, (_, index) => ({
+      id: `a${index + 1}`, path: join(root, `page${index + 1}.html`), kind: 'html',
+      round: 1, status: 'fresh', relevant: true, readback: true, hash: `h${index + 1}`, size: 10, mtimeMs: 1000,
+    }))
+    const background = Array.from({ length: 20 }, (_, index) => ({
+      id: `z${index}`, path: join(root, `note${index}.txt`), kind: 'text',
+      round: 1, status: 'fresh', relevant: false, readback: true, hash: `n${index}`, size: 5,
+    }))
+    saveManifest('session/many', [...relevant, ...background], 'goal-many')
+    const loaded = loadManifest('session/many', 'goal-many')
+    assert.equal(loaded.filter(item => item.relevant === true).length, 70, 'every relevant row is persisted')
+    for (const item of relevant) {
+      assert.ok(loaded.some(entry => entry.path === item.path), `${item.path} must survive the sidecar`)
+    }
+    assert.equal(loaded.length, 70, 'only non-relevant rows are trimmed against the cap')
+    // Under the cap nothing is dropped, relevant or not.
+    saveManifest('session/small', [...relevant.slice(0, 3), ...background.slice(0, 3)], 'goal-small')
+    assert.equal(loadManifest('session/small', 'goal-small').length, 6)
+
+    // End to end: 70 deliverables scanned, saved, loaded, and the next round
+    // still knows all 70 (the sidecar used to forget rows 65+ of a big site).
+    const calls = []
+    for (let i = 1; i <= 70; i += 1) {
+      writeFileSync(join(root, `site${i}.html`), `<h1>site ${i}</h1>`)
+      calls.push({ name: 'write', args: { file_path: `site${i}.html` }, id: `sw${i}` })
+      calls.push({ name: 'read', args: { path: `site${i}.html` }, id: `sr${i}` })
+    }
+    const first = scanArtifacts({
+      events: turnEvents(calls), turn: 3, root, previous: [], round: 1, opts: { maxArtifacts: 24 },
+    })
+    assert.equal(first.manifest.filter(item => item.relevant === true).length, 70)
+    saveManifest('session/site', first.manifest, 'goal-site')
+    const previous = loadManifest('session/site', 'goal-site')
+    assert.equal(previous.filter(item => item.relevant === true).length, 70, 'all 70 relevant rows are in prior')
+    const second = scanArtifacts({
+      events: eventsOf([]), turn: 3, root, previous, round: 2, opts: { maxArtifacts: 24 },
+    })
+    assert.equal(second.manifest.filter(item => item.relevant === true).length, 70, 'the next round audits all 70 pages')
+    const gated = gateVerdict({
+      passed: true, reason: 'site done', artifactRefs: [{ id: second.manifest[0].id, hash: second.manifest[0].hash }],
+    }, { manifest: second.manifest, writes: [], verifierReads: new Set() })
+    assert.equal(gated.passed, false)
+    assert.equal(gated.gate.problems.filter(problem => problem.code === 'VERIFIER_NOT_READ').length, 70)
+  } finally {
+    if (previousHome === undefined) delete process.env.DSH_GOAL_ITERATION_HOME
+    else process.env.DSH_GOAL_ITERATION_HOME = previousHome
+    done()
+  }
+})
+
 test('the verifier input carries artifact state and only the checks the round ran', () => {
   const text = buildVerifierInput({
     anchor: '做一个页面', carried: [], selfReport: '', focus: '', acceptance: [],
@@ -792,7 +847,7 @@ test('str_replace_editor view is a read-back, never a write', () => {
   } finally { done() }
 })
 
-test('intentionally deleting a scratch file removes it instead of permanently locking the gate', () => {
+test('a cross-round tracked file deleted on purpose stays missing, while same-round scratch is forgotten', () => {
   const { root, done } = workspace()
   try {
     const scratch = join(root, 'tmp_helper.py')
@@ -816,7 +871,25 @@ test('intentionally deleting a scratch file removes it instead of permanently lo
       ),
       turn: 3, root, previous: first.manifest, round: 2, anchor: '交付 final.md',
     })
-    assert.deepEqual(second.manifest.map(item => item.path), [deliverable])
+    // A file tracked in an earlier round is part of the accumulated result. An
+    // explicit delete must not make it disappear from the audit: the gate has
+    // to say "this used to be here and is gone now" until a person confirms.
+    assert.deepEqual(second.manifest.map(item => item.path).sort(), [deliverable, scratch].sort())
+    const gone = second.manifest.find(item => item.path === scratch)
+    assert.equal(gone.status, 'missing')
+    const blocked = gateVerdict({
+      passed: true, reason: 'cleanup', artifactRefs: [{ id: second.manifest.find(item => item.path === deliverable).id, hash: second.manifest.find(item => item.path === deliverable).hash }],
+    }, { manifest: second.manifest, writes: second.writes, round: 2 })
+    assert.equal(blocked.passed, false)
+    assert.match(blocked.reason, /missing/)
+    const sameRound = scanArtifacts({
+      events: eventsOf([
+        { name: 'write', args: { file_path: 'tmp_round.txt' }, id: 'w9' },
+        { name: 'pwsh', args: { command: 'Remove-Item tmp_round.txt' }, id: 'rm9' },
+      ], [{ id: 'rm9', text: '', exitCode: 0 }]),
+      turn: 3, root, previous: [], round: 4,
+    })
+    assert.deepEqual(sameRound.manifest, [], 'a file created and deleted inside one round is never a deliverable')
     // Deleting the anchor deliverable itself STILL stays missing and blocks.
     rmSync(deliverable)
     const third = scanArtifacts({
@@ -826,7 +899,7 @@ test('intentionally deleting a scratch file removes it instead of permanently lo
       ),
       turn: 3, root, previous: second.manifest, round: 3, anchor: '交付 final.md',
     })
-    assert.equal(third.manifest[0].status, 'missing')
+    assert.equal(third.manifest.find(item => item.path === deliverable).status, 'missing')
   } finally { done() }
 })
 
@@ -1217,5 +1290,381 @@ test('OOXML strips DOCX deleted runs, preserves PPTX line breaks, strips XLSX ph
     assert.equal(isVerificationCommand('cd sub\nnpm test'), true, 'multiline command containing verification runner is detected')
     assert.equal(withinRoot(root, join(root, 'nonexistent', 'child.txt')), true)
     assert.equal(withinRoot(root, join(root, '..', 'outside-new.txt')), false)
+  } finally { done() }
+})
+
+/* ---------------------------------------------------------------------------
+ * Regression tests for review P1-3 / P1-4 / P2-3 / P2-4 / P2-9 / P2-13.
+ * ------------------------------------------------------------------------- */
+
+/** Like `eventsOf`, but `turn/end` always lands after every call (no 30-seq cap). */
+function turnEvents(calls, results = [], turn = 3) {
+  const events = [{ seq: 1, type: 'turn/start', data: { turn } }]
+  let seq = 2
+  for (const call of calls) {
+    events.push({
+      seq: seq++,
+      type: 'tool/call',
+      data: { name: call.name, arguments: JSON.stringify(call.args ?? {}), callId: call.id ?? `n${seq}` },
+    })
+  }
+  for (const result of results) {
+    events.push({
+      seq: seq++,
+      type: 'tool/result',
+      data: {
+        message: {
+          name: result.name ?? 'bash',
+          toolCallId: result.id,
+          isError: result.isError === true,
+          exitCode: result.exitCode,
+          content: [{ type: 'text', text: result.text ?? '' }],
+        },
+      },
+    })
+  }
+  events.push({ seq: seq + 1, type: 'turn/end', data: { turn, reason: { kind: 'completed' } } })
+  return events
+}
+
+test('every relevant artifact survives maxArtifacts, and the gate still demands them', () => {
+  const { root, done } = workspace()
+  try {
+    const calls = []
+    for (let i = 1; i <= 25; i += 1) {
+      writeFileSync(join(root, `page${i}.html`), `<h1>page ${i}</h1>`)
+      calls.push({ name: 'write', args: { file_path: `page${i}.html` }, id: `w${i}` })
+      calls.push({ name: 'read', args: { file_path: `page${i}.html` }, id: `r${i}` })
+    }
+    const round1 = scanArtifacts({
+      events: turnEvents(calls), turn: 3, root, previous: [], round: 1, opts: { maxArtifacts: 24 },
+    })
+    assert.equal(round1.manifest.length, 25, 'the cap must not delete relevant rows')
+
+    writeFileSync(join(root, 'page26.html'), '<h1>page 26</h1>')
+    const round2 = scanArtifacts({
+      events: turnEvents([
+        { name: 'write', args: { file_path: 'page26.html' }, id: 'w26' },
+        { name: 'read', args: { file_path: 'page26.html' }, id: 'r26' },
+      ]),
+      turn: 3, root, previous: round1.manifest, round: 2, opts: { maxArtifacts: 24 },
+    })
+    const relevant = round2.manifest.filter(item => item.relevant)
+    assert.equal(relevant.length, 26, 'all 25 old pages plus the new write stay relevant')
+    assert.equal(new Set(round2.manifest.map(item => item.id)).size, round2.manifest.length, 'ids stay unique')
+    assert.equal(
+      round2.manifest.find(item => item.path === join(root, 'page1.html')).id,
+      round1.manifest.find(item => item.path === join(root, 'page1.html')).id,
+      'a kept row keeps the id an earlier round already cited',
+    )
+    const ids = new Set(round2.manifest.map(item => item.id))
+    const verdict = gateVerdict({
+      passed: true,
+      reason: 'all pages done',
+      artifactRefs: [{ id: relevant[0].id, hash: relevant[0].hash }],
+    }, { manifest: round2.manifest, writes: round2.writes, verifierReads: new Set() })
+    assert.equal(verdict.passed, false)
+    assert.equal(
+      verdict.gate.problems.filter(problem => problem.code === 'VERIFIER_NOT_READ').length,
+      26,
+      'the gate asks for a read of every page it kept',
+    )
+    for (const problem of verdict.gate.problems) assert.ok(ids.has(problem.artifactId) || problem.code === 'REFS_MISSING')
+  } finally { done() }
+})
+
+test('an apply_patch deletion of an earlier round deliverable keeps a missing row', () => {
+  const { root, done } = workspace()
+  try {
+    const page = join(root, 'page.html')
+    writeFileSync(page, '<h1>v1</h1>')
+    const round1 = scanArtifacts({
+      events: eventsOf([
+        { name: 'write', args: { file_path: 'page.html' } },
+        { name: 'read', args: { path: 'page.html' } },
+      ]),
+      turn: 3, root, previous: [], round: 1, anchor: '交付网站',
+    })
+    assert.equal(round1.manifest[0].status, 'fresh')
+    rmSync(page)
+    const round2 = scanArtifacts({
+      events: eventsOf([{ name: 'apply_patch', args: { patch: '*** Delete File: page.html\n' } }]),
+      turn: 3, root, previous: round1.manifest, round: 2, anchor: '交付网站',
+    })
+    const gone = round2.manifest.find(item => item.path === page)
+    assert.ok(gone !== undefined, 'a deleted cross-round deliverable must not disappear from the manifest')
+    assert.equal(gone.status, 'missing')
+    assert.equal(gone.relevant, true)
+    const verdict = gateVerdict({
+      passed: true, reason: 'done', artifactRefs: [{ id: gone.id, hash: round1.manifest[0].hash }],
+    }, { manifest: round2.manifest, writes: round2.writes, round: 2 })
+    assert.equal(verdict.passed, false)
+    assert.match(verdict.reason, /missing/)
+  } finally { done() }
+})
+
+test('build output is audited while dependency and cache directories stay invisible', () => {
+  const { root, done } = workspace()
+  try {
+    mkdirSync(join(root, 'dist'), { recursive: true })
+    mkdirSync(join(root, 'build'), { recursive: true })
+    mkdirSync(join(root, 'coverage'), { recursive: true })
+    mkdirSync(join(root, '.cache'), { recursive: true })
+    mkdirSync(join(root, '.next'), { recursive: true })
+    mkdirSync(join(root, '.nuxt'), { recursive: true })
+    mkdirSync(join(root, 'node_modules'), { recursive: true })
+    writeFileSync(join(root, 'dist', 'index.html'), '<h1>published</h1>')
+    writeFileSync(join(root, 'build', 'out.js'), 'export {}')
+    writeFileSync(join(root, 'coverage', 'lcov.info'), 'SF:x')
+    writeFileSync(join(root, '.cache', 'state.json'), '{}')
+    writeFileSync(join(root, '.next', 'chunk.js'), 'x')
+    writeFileSync(join(root, '.nuxt', 'chunk.js'), 'x')
+    writeFileSync(join(root, 'node_modules', 'dep.js'), 'x')
+    const events = eventsOf([
+      { name: 'write', args: { file_path: 'dist/index.html' } },
+      { name: 'write', args: { file_path: 'build/out.js' } },
+      { name: 'write', args: { file_path: 'coverage/lcov.info' } },
+      { name: 'write', args: { file_path: '.cache/state.json' } },
+      { name: 'write', args: { file_path: '.next/chunk.js' } },
+      { name: 'write', args: { file_path: '.nuxt/chunk.js' } },
+      { name: 'write', args: { file_path: 'node_modules/dep.js' } },
+    ])
+    const writes = collectWrites(events, 3, root).map(item => item.path.replace(/\\/g, '/'))
+    assert.ok(writes.some(item => item.endsWith('dist/index.html')), 'a page published to dist/ is a deliverable')
+    assert.ok(writes.some(item => item.endsWith('build/out.js')))
+    assert.ok(writes.some(item => item.endsWith('coverage/lcov.info')))
+    assert.equal(writes.some(item => item.includes('node_modules')), false)
+    assert.equal(writes.some(item => item.includes('.cache')), false)
+    assert.equal(writes.some(item => item.includes('.next')), false)
+    assert.equal(writes.some(item => item.includes('.nuxt')), false)
+
+    const scan = scanArtifacts({ events, turn: 3, root, previous: [], round: 1 })
+    const tracked = scan.manifest.map(item => item.path.replace(/\\/g, '/'))
+    assert.ok(tracked.some(item => item.endsWith('dist/index.html')))
+    assert.equal(tracked.some(item => item.includes('node_modules')), false, 'node_modules never enters the manifest')
+
+    // A row recorded by an older version under an ignored segment is history,
+    // not a new write: the ignore list must not filter it away again.
+    const previous = [{
+      id: 'a9', path: join(root, 'node_modules', 'dep.js'), kind: 'text', round: 1,
+      relevant: true, status: 'fresh', readback: true, hash: 'abcdef1234567890',
+    }]
+    const kept = scanArtifacts({ events: eventsOf([]), turn: 3, root, previous, round: 2 })
+    assert.ok(kept.manifest.some(item => item.path === previous[0].path), 'historical entries survive the ignore list')
+  } finally { done() }
+})
+
+test('trimmed non-relevant entries are archived with a count instead of vanishing', () => {
+  const { root, done } = workspace()
+  try {
+    const previous = []
+    for (let i = 1; i <= 12; i += 1) {
+      const file = join(root, `note${i}.txt`)
+      writeFileSync(file, `note ${i}`)
+      previous.push({ id: `a${i}`, path: file, kind: 'text', round: 1, relevant: false, status: 'fresh', readback: true })
+    }
+    const scan = scanArtifacts({
+      events: eventsOf([]), turn: 3, root, previous, round: 2, opts: { maxArtifacts: 4 },
+    })
+    const visible = scan.manifest.filter(item => item.archived !== true)
+    const archived = scan.manifest.filter(item => item.archived === true)
+    assert.equal(visible.length, 4)
+    assert.ok(archived.length > 0)
+    assert.equal(scan.archivedCount, archived.length, 'the trimmed count is reported')
+    for (const item of archived) {
+      assert.ok(typeof item.path === 'string' && item.path !== '', 'archived rows keep their path for the next stale check')
+    }
+    const section = artifactSection(scan.manifest, { maxChars: 2000, maxArtifacts: 4 })
+    for (const item of archived) assert.equal(section.includes(item.path), false, 'archived rows are not shown to the verifier')
+  } finally { done() }
+})
+
+test('credential-shaped paths are recognised in both name and directory position', () => {
+  const secrets = [
+    'credentials.json', 'secrets.yaml', 'passwords.txt', 'service-account.json', 'service_account.json',
+    'id_ecdsa', '.netrc', '.pgpass', 'server.crt', 'server.cer', 'server.der', 'keystore.jks',
+    'client.p8', 'vault.kdbx', 'key.ppk', 'backup.gpg', 'signature.asc',
+    '.aws/credentials', '.aws/config', '.ssh/config', '.gnupg/gpg.conf', '.docker/config.json',
+    '.env', '.env.local', '.env.production', '.envrc', 'id_rsa', 'id_ed25519', 'private.pem', 'token.json', 'api-key.txt',
+    'token.md', 'password.md',
+  ]
+  for (const path of secrets) assert.equal(isSecretPath(path), true, path)
+  for (const path of ['tokenizer.js', 'keyboard.js', 'key.ts', 'README.md', 'report.txt', 'src/app.ts']) {
+    assert.equal(isSecretPath(path), false, path)
+  }
+})
+
+test('a secret entry is listed by metadata only and its body is never excerpted', () => {
+  const { root, done } = workspace()
+  try {
+    const secret = join(root, 'credentials.json')
+    writeFileSync(secret, '{"apiKey":"sk-live-do-not-leak-0123456789"}')
+    const scan = scanArtifacts({
+      events: eventsOf([{ name: 'write', args: { file_path: 'credentials.json' } }]),
+      turn: 3, root, previous: [], round: 1,
+    })
+    assert.deepEqual(scan.manifest, [], 'a credential file never enters the manifest')
+
+    // A sidecar from an older detector can still carry the row; the excerpt
+    // path has to re-check and refuse to read it.
+    const section = artifactSection([{
+      id: 'a1', path: secret, kind: 'text', status: 'fresh', round: 1,
+      relevant: true, readback: true, hash: 'abcdef1234567890', size: 42,
+    }], { maxChars: 4000 })
+    assert.match(section, /credentials\.json/)
+    assert.match(section, /abcdef1234567890/)
+    assert.equal(section.includes('sk-live'), false, 'the secret body must never reach the model')
+  } finally { done() }
+})
+
+test('a plain binary is an unreadable evidence gap, not a human visual review', () => {
+  const { root, done } = workspace()
+  try {
+    const archive = join(root, 'bundle.zip')
+    writeFileSync(archive, Buffer.from([0x50, 0x4b, 0x03, 0x04, 0, 0, 0, 0]))
+    const hash = snapshotFile(archive).hash
+    const item = {
+      id: 'a1', path: archive, kind: 'binary', status: 'unreadable',
+      hash, readback: false, relevant: true,
+    }
+    const gated = gateVerdict({ passed: true, reason: 'ok', artifactRefs: [{ id: 'a1', hash }] }, {
+      manifest: [item], writes: [], verifierReads: new Set(),
+      humanConfirmedIds: new Set(['a1']),
+    })
+    assert.equal(gated.passed, false)
+    assert.equal(gated.gate.review, false, 'a .zip is not something a person can sign off visually')
+    assert.equal(gated.gate.failureClass, 'EVIDENCE_GAP')
+    assert.ok(gated.gate.problems.some(problem => problem.code === 'ARTIFACT_UNREADABLE'))
+    assert.equal(gated.gate.problems.some(problem => problem.code === 'ARTIFACT_UNREADABLE_VISUAL'), false)
+
+    // An image keeps the visual review channel.
+    const shot = join(root, 'shot.png')
+    writeFileSync(shot, Buffer.from([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4]))
+    const image = { id: 'a2', path: shot, kind: 'image', status: 'unreadable', hash: snapshotFile(shot).hash, readback: false, relevant: true }
+    const visual = gateVerdict({ passed: true, reason: 'ok', artifactRefs: [{ id: 'a2', hash: image.hash }] }, {
+      manifest: [image], writes: [], verifierReads: new Set(),
+    })
+    assert.equal(visual.gate.failureClass, 'UNREADABLE_VISUAL')
+    assert.equal(visual.gate.review, true)
+  } finally { done() }
+})
+
+test('snapshotFile reuses a recorded hash for unchanged size and mtime, but the gate re-hashes', () => {
+  const { root, done } = workspace()
+  try {
+    const file = join(root, 'report.txt')
+    writeFileSync(file, 'one')
+    const first = snapshotFile(file)
+    assert.ok(Number.isFinite(first.mtimeMs))
+
+    // Same byte length, different bytes, mtime restored: the fingerprint says
+    // "unchanged" on purpose (the accepted trade-off of the fast path).
+    const stat = statSync(file)
+    writeFileSync(file, 'two')
+    utimesSync(file, stat.atime, new Date(first.mtimeMs))
+    const reused = snapshotFile(file, first)
+    assert.equal(reused.hash, first.hash)
+    assert.equal(reused.reused, true)
+    // Without `previous` (as the pass gate calls it) the bytes are re-hashed.
+    const rehashed = snapshotFile(file)
+    assert.notEqual(rehashed.hash, first.hash)
+
+    // The manifest carries mtimeMs and uses the fast path for untouched rows...
+    const round1 = scanArtifacts({
+      events: eventsOf([{ name: 'write', args: { file_path: 'report.txt' } }]),
+      turn: 3, root, previous: [], round: 1,
+    })
+    assert.ok(Number.isFinite(round1.manifest[0].mtimeMs))
+    const state = statSync(file)
+    writeFileSync(file, 'six')
+    utimesSync(file, state.atime, new Date(round1.manifest[0].mtimeMs))
+    const round2 = scanArtifacts({ events: eventsOf([]), turn: 3, root, previous: round1.manifest, round: 2 })
+    assert.equal(round2.manifest[0].hash, round1.manifest[0].hash, 'manifest-level reuse for an unchanged fingerprint')
+    // ...and the gate still catches the lie, because it never reuses a hash.
+    const verdict = gateVerdict({
+      passed: true, reason: 'unchanged', artifactRefs: [{ id: round2.manifest[0].id, hash: round2.manifest[0].hash }],
+    }, { manifest: round2.manifest, writes: [], round: 2 })
+    assert.equal(verdict.passed, false)
+    assert.ok(verdict.gate.problems.some(problem => problem.code === 'REF_HASH_MISMATCH' || problem.code === 'ARTIFACT_STALE'))
+  } finally { done() }
+})
+
+test('unclosed OOXML tags cannot make extraction quadratic', () => {
+  const { root, done } = workspace()
+  try {
+    const docx = join(root, 'hostile.docx')
+    makeDocx(docx, '<w:del>'.repeat(20000))
+    let started = Date.now()
+    const text = readArtifactText(docx, 1000)
+    let elapsed = Date.now() - started
+    assert.ok(text !== undefined)
+    assert.ok(elapsed < 2000, `20k unclosed <w:del> took ${elapsed}ms`)
+
+    const xlsx = join(root, 'hostile.xlsx')
+    makeZip(xlsx, [
+      ['xl/workbook.xml', '<workbook><sheets><sheet name="S" sheetId="1" r:id="rId1"/></sheets></workbook>'],
+      ['xl/_rels/workbook.xml.rels', '<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>'],
+      ['xl/worksheets/sheet1.xml', `<worksheet><sheetData>${'<row>'.repeat(20000)}</sheetData></worksheet>`],
+    ])
+    started = Date.now()
+    const sheet = readArtifactText(xlsx, 1000)
+    elapsed = Date.now() - started
+    assert.ok(sheet !== undefined)
+    assert.match(sheet.text, /行标签未闭合/)
+    assert.ok(elapsed < 2000, `20k unclosed <row> took ${elapsed}ms`)
+  } finally { done() }
+})
+
+test('a corrupted manifest is restored from the .bak copy instead of forgetting history', () => {
+  const { root, done } = workspace()
+  const previousHome = process.env.DSH_GOAL_ITERATION_HOME
+  try {
+    process.env.DSH_GOAL_ITERATION_HOME = root
+    const first = [{ id: 'a1', path: join(root, 'first.txt'), kind: 'text', round: 1, relevant: true }]
+    const second = [{ id: 'a1', path: join(root, 'second.txt'), kind: 'text', round: 2, relevant: true }]
+    saveManifest('session/corrupt', first, 'goal-a')
+    saveManifest('session/corrupt', second, 'goal-a')
+    const target = join(root, 'goal-iteration-artifacts', 'session_corrupt.json')
+    assert.ok(existsSync(`${target}.bak`), 'the previous manifest is kept beside the current one')
+    assert.deepEqual(loadManifest('session/corrupt', 'goal-a'), second)
+    writeFileSync(target, '{"version":1,"artifacts":[', 'utf8')
+    assert.deepEqual(loadManifest('session/corrupt', 'goal-a'), first, 'the torn file falls back to the backup')
+    assert.deepEqual(loadManifest('session/corrupt', 'goal-other'), [], 'a backup for another goal is not borrowed')
+    // Saving over a torn main must not rotate the corrupt bytes over the one
+    // good backup: the next crash would then have nothing to recover from.
+    const third = [{ id: 'a1', path: join(root, 'third.txt'), kind: 'text', round: 3, relevant: true }]
+    saveManifest('session/corrupt', third, 'goal-a')
+    assert.deepEqual(JSON.parse(readFileSync(`${target}.bak`, 'utf8')).artifacts, first)
+    writeFileSync(target, 'not json', 'utf8')
+    writeFileSync(`${target}.bak`, 'not json', 'utf8')
+    assert.deepEqual(loadManifest('session/corrupt', 'goal-a'), [], 'both copies broken is the only empty history')
+  } finally {
+    if (previousHome === undefined) delete process.env.DSH_GOAL_ITERATION_HOME
+    else process.env.DSH_GOAL_ITERATION_HOME = previousHome
+    done()
+  }
+})
+
+test('line addressing reaches line 100000 of a 120000-line file with a real total', () => {
+  const { root, done } = workspace()
+  try {
+    const file = join(root, 'long.log')
+    const lines = Array.from({ length: 120000 }, (_, index) => `L${index + 1} some content here`)
+    writeFileSync(file, lines.join('\n'))
+    const slice = readArtifactSlice(file, { lineStart: 100000, lineEnd: 100002 })
+    assert.ok(slice !== undefined)
+    assert.match(slice.text, /^100000: L100000 some content here$/m)
+    assert.match(slice.text, /100002: L100002/)
+    assert.equal(slice.totalLines, 120000)
+    assert.equal(slice.totalLinesExact, true)
+    assert.equal(slice.truncated, true, 'more lines follow the window')
+
+    const eof = readArtifactSlice(file, { lineStart: 120001 })
+    assert.equal(eof.eof, true)
+    assert.equal(eof.totalLines, 120000)
+
+    const tail = readArtifactSlice(file, { lineStart: 120000, lineEnd: 120000 })
+    assert.match(tail.text, /^120000: L120000 some content here$/m)
+    assert.equal(tail.truncated, false)
   } finally { done() }
 })
