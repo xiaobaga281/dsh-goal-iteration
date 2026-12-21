@@ -727,9 +727,13 @@ window.__ModuleLoader__.load({
           cancelAnimationFrame(motion.drawerRaf)
           motion.drawerRaf = null
         }
-        motion.drawerAnim = null
+        // Cancel the paused/fill:both animation before dropping the reference:
+        // the 340ms fallback exists for a backgrounded tab where rAF/onfinish
+        // never fires, and a bare null would leave that animation alive while
+        // the unmount cleanup can no longer find it.
+        stopDrawerAnim()
         setClosing(false)
-      }, [motion])
+      }, [motion, stopDrawerAnim])
       const animateDrawerOpen = useCallback((el, fromHeight = 0, fromOpacity = 0) => {
         if (el === null || prefersReducedMotion() || typeof el.animate !== 'function') return
         const target = el.scrollHeight
@@ -835,7 +839,6 @@ window.__ModuleLoader__.load({
           motion.closeTimer = null
         }
       }, [motion, stopDrawerAnim])
-
       // `conversation.chat.node` is session-scoped, so the live goal projection
       // tells this row whether it speaks for the goal on screen — not merely for
       // some goal that happened earlier.
@@ -852,6 +855,10 @@ window.__ModuleLoader__.load({
       const identity = `${goalId}:${turn}`
       let effectiveOpen = open
       let effectiveClosing = closing
+      // Reset per-row motion & drawer state if a reused component instance
+      // switches to a different goal or turn (e.g. session navigation). This
+      // ref-like motion object is not React state; the drawer is a transient
+      // interaction and the row's phase is its durable state.
       if (motion.identity !== identity) {
         const switched = motion.identity !== null
         motion.identity = identity
@@ -919,7 +926,6 @@ window.__ModuleLoader__.load({
         ? archivedKind(rowRound, verdict)
         : resolveRow(phase, rowRound.landed === true, newest, rowStarted, iterated, verdict?.kind ?? '')
       if (kind === 'none') return null
-
       if (archived) {
         // Archive is history: it never replays the live sweep on mount.
         if (motion.settled === null) motion.settled = true
@@ -967,7 +973,9 @@ window.__ModuleLoader__.load({
         attrs.role = 'button'
         attrs.tabIndex = 0
         attrs['aria-expanded'] = effectiveOpen ? 'true' : 'false'
-        attrs['aria-controls'] = panelId
+        // Only name a panel that is actually in the DOM; aria-controls on a
+        // collapsed row pointed at a missing element.
+        if ((effectiveOpen || effectiveClosing) && view !== null) attrs['aria-controls'] = panelId
         attrs['aria-label'] = sub === ''
           ? `${t(look.label)} · ${action}`
           : `${t(look.label)} · ${sub} · ${action}`

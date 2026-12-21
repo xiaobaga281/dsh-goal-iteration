@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>dsh-goal-iteration · 2.33.0 → 2.34.0 进步对比</title>
+<link rel="stylesheet" href="../douyin-234/base.css">
+<style>
+  /* Version-diff poster: square 1600 fixed canvas, same graphite system as the promo set. */
+  .issue .v{font-size:16px;letter-spacing:.06em}
+  .deck{font-size:23px;line-height:1.76}
+  .deck code{font-family:var(--mono);font-size:20px;color:#dde6ef}
+
+  /* hero: before/after statistics */
+  .hero-art{height:588px}
+  .art-stat .stat-k{position:absolute;left:30px;top:76px;font-family:var(--mono);font-size:18px;letter-spacing:.12em;color:rgba(166,201,232,.82)}
+  .art-stat .stat-grid{position:absolute;left:30px;right:30px;top:122px;display:grid;grid-template-columns:1fr 1fr;column-gap:24px}
+  .art-stat .stat-cell{padding:16px 0 14px;border-top:1px solid var(--hair)}
+  .art-stat .stat-cell b{display:block;font-family:var(--serif);font-size:52px;font-weight:300;line-height:1.05;color:#eef0f3}
+  .art-stat .stat-cell span{display:block;font-size:18px;line-height:1.4;color:var(--fg2);margin-top:4px}
+  .art-stat .stat-foot{position:absolute;left:30px;right:30px;bottom:22px;font-family:var(--mono);font-size:18px;letter-spacing:.03em;color:var(--fg3)}
+
+  /* bottom: six-layer before/after */
+  .lower{top:862px}
+  .section-top{padding-top:16px}
+  .gates{margin-top:18px;column-gap:30px}
+  .gate{min-height:0;padding:13px 0 12px}
+  .gate .no{font-size:18px}
+  .gate .t{font-size:24px;margin-top:7px}
+  .gate .d{font-size:18px;line-height:1.5;margin-top:6px;max-width:410px}
+  .gate .d s{text-decoration:none;color:var(--fg3)}
+  .gate .d b{color:#eef0f3;font-weight:500}
+  .thesis{margin-top:20px;font-size:30px;line-height:1.4}
+  .proof{margin-top:8px;font-size:18px}
+</style>
+</head>
+<body>
+<div class="stage">
+  <div class="grid"></div>
+  <div class="grain"></div>
+
+  <div class="masthead">
+    <div class="brand">
+      <svg width="26" height="26" viewBox="0 0 36 36" aria-hidden="true">
+        <defs><linearGradient id="brand-mark-234-c" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0" stop-color="#9ec5e8"/><stop offset="1" stop-color="#5f7f9f"/></linearGradient></defs>
+        <path d="M28 11a12 12 0 1 0 1.4 9" fill="none" stroke="url(#brand-mark-234-c)" stroke-width="2.6" stroke-linecap="round"/>
+        <path d="M28 6v6h-6" fill="none" stroke="url(#brand-mark-234-c)" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+        <circle cx="18" cy="18" r="3.2" fill="#9ec5e8"/>
+      </svg>
+      <span class="name">dsh-goal-iteration</span>
+      <span class="slash">/</span>
+      <span class="tag">DSH PLUGIN</span>
+    </div>
+    <div class="issue"><div class="n">v2.34.0</div><div class="v">RELEASE DIFF · 2.33.0 → 2.34.0</div></div>
+  </div>
+  <div class="rule"></div>
+
+  <div class="kicker">DSH PLUGIN · VERSION DIFF / 2.33.0 → 2.34.0</div>
+  <h1 class="headline">不止<br>多问一句。</h1>
+  <p class="deck">4 个先问出口、3 处证据修复、4 处门禁修补、1 个 <code>parkGoal</code>、<br>4 个新模块、331 条测试——2.34.0 相对 2.33.0 的完整进步。</p>
+
+  <div class="hero-art art-stat">
+    <div class="fig"><b>FIG.05</b> / BEFORE → AFTER</div>
+    <div class="stat-k">2.33.0 → 2.34.0</div>
+    <div class="stat-grid">
+      <div class="stat-cell"><b>331</b><span>条测试 · +31<br>300 → 331</span></div>
+      <div class="stat-cell"><b>−719</b><span>index.js 行数<br>4132 → 3413</span></div>
+      <div class="stat-cell"><b>4 → 1</b><span>ctx.goals.pause 调用<br>4 处 → 1 个 parkGoal</span></div>
+      <div class="stat-cell"><b>2 → 3</b><span>askUserMax 默认<br>Host 与工具共用</span></div>
+    </div>
+    <div class="stat-foot">4 个新模块 · 8 个源文件 · 23 条更新</div>
+  </div>
+
+  <div class="lower">
+    <div class="section-top"><span><b>SIX LAYERS</b> / WHAT CHANGED</span><span>2.33.0 → 2.34.0 · 6 类进步</span></div>
+    <div class="gates">
+      <article class="gate hot">
+        <div class="no">01 · 先问</div>
+        <div class="t">四个出口先弹问答框</div>
+        <div class="d">旧：验证器没想起来，就直接停车。<br>新：<b>合同歧义、判据异议、理由疑问、证据缺口</b><br>都先问，没答才停。</div>
+      </article>
+      <article class="gate">
+        <div class="no">02 · 问准</div>
+        <div class="t">question 与 options</div>
+        <div class="d">旧：疑问只写在理由里，靠启发式猜。<br>新：<b>verdict.question 字段优先</b>；<br>歧义可带 2–4 个 options。</div>
+      </article>
+      <article class="gate">
+        <div class="no">03 · 问完</div>
+        <div class="t">没回答，带账本停</div>
+        <div class="d">旧：没回答就沿账本兜底续轮。<br>新：<b>带账本停车，写明问过没答</b>；<br>闭包失败也接上接受。</div>
+      </article>
+      <article class="gate">
+        <div class="no">04 · 证据</div>
+        <div class="t">PTC · callId · 退出码</div>
+        <div class="d">旧：PTC 丢结果、callId 无关联、<br>非零退出算成功。<br>新：<b>认 tool/ptc-dispatch、callId 关联、<br>退出码解析</b>。</div>
+      </article>
+      <article class="gate">
+        <div class="no">05 · 门禁</div>
+        <div class="t">开关、状态、展示一致</div>
+        <div class="d">旧：enabled:false 仍有分支跑，<br>CAS 跳过会卡死。<br>新：<b>全链路停用、unsee 交回、</b><br><b>artifactSection 全保留</b>。</div>
+      </article>
+      <article class="gate">
+        <div class="no">06 · 结构</div>
+        <div class="t">一个 parkGoal，四个新模块</div>
+        <div class="d">旧：4 处停车各写各的，index.js 4132 行。<br>新：<b>1 个 parkGoal、1 处 pause</b>；<br>拆出 4 个新模块。</div>
+      </article>
+    </div>
+    <div class="thesis">不止先问一句，<b>而是整套机制重排。</b></div>
+    <div class="proof"><span>331 TESTS · 0 FAIL · v2.34.0</span><span>CHANGELOG.md · 2.33.0 → 2.34.0</span></div>
+  </div>
+
+  <div class="footer">
+    <span><b>dsh-goal-iteration</b> / DSH PLUGIN · MIT</span>
+    <span class="r"><span>CHANGELOG.md</span><span>2.33.0 → 2.34.0</span></span>
+  </div>
+  <div class="corner tl"></div><div class="corner tr"></div><div class="corner bl"></div><div class="corner br"></div>
+  <div class="vignette"></div>
+</div>
+</body>
+</html>

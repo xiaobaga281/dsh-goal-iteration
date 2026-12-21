@@ -1254,7 +1254,8 @@ test('readable ink, a forced-colors focus ring and a clipped live region are in 
   // The live region is clipped, not `display:none`, or nobody would hear it.
   assert.match(source, /\.\$\{P\}sr\{position:absolute;width:1px;height:1px;margin:-1px;padding:0;border:0;/)
   assert.match(source, /overflow:hidden;clip:rect\(0 0 0 0\);clip-path:inset\(50%\);white-space:nowrap/)
-  assert.match(source, /'aria-controls'\] = panelId/)
+  // aria-controls is attached only while the drawer element is mounted (below).
+  assert.match(source, /attrs\['aria-controls'\] = panelId/)
   assert.match(source, /role: 'status', 'aria-live': 'polite'/)
   // An archived line is neutral and never sweeps.
   assert.match(source, /\.\$\{P\}row\[data-archived\]\{--gi-ink:var\(--gi-label-secondary\)\}/)
@@ -1311,7 +1312,8 @@ test('the row name carries its second sentence, and Escape closes the drawer', a
   // Inside a button the visible children are presentational, so the sub clause
   // is folded into the name: word · sub · action, in that order.
   assert.equal(row.props['aria-label'], '目标已完成 · 共 3 轮 · 账本已清 · 展开本轮判决')
-  assert.equal(row.props['aria-controls'], 'dsh-gi-panel-goal-1-3')
+  // Collapsed rows do not name a panel that is not in the DOM.
+  assert.equal(row.props['aria-controls'], undefined)
 
   let prevented = 0
   let stopped = 0

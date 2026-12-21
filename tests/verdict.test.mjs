@@ -507,21 +507,97 @@ test('a contract gap is repaired at most once per anchor', async () => {
   assert.equal(h.state.goal.phase, 'paused', 'the second gap parks the goal')
 })
 
-test('a blocking contract ambiguity parks before the verifier is ever asked', async () => {
+test('blocking contract ambiguities ask the user as independent questions, then park unanswered', async () => {
   const contract = JSON.stringify({
     version: 1,
     goalReading: ANCHOR,
     doneDefinition: '按锚点完成',
     requirements: [{ id: 'c1', quote: ANCHOR, statement: ANCHOR, evidenceNeeded: '证据', critical: true }],
-    ambiguities: [{ text: '12 个指标是否有统一口径', blocking: true, question: '请确认 12 个指标的口径' }],
+    ambiguities: [
+      {
+        text: '12 个指标是否有统一口径',
+        blocking: true,
+        question: '请确认 12 个指标的口径',
+        options: [
+          { label: '统一财务口径', description: '所有指标按同一套财务定义' },
+          { label: '各部门现有口径', description: '保留各条线自己的定义' },
+        ],
+      },
+      { text: '交付范围未定', blocking: true, question: '本轮只交接入说明，还是同时交看板？' },
+      { text: '非阻塞备注', blocking: false, question: '这条歧义不该问' },
+    ],
   })
-  const h = harness({ contract })
+  const asked = []
+  const h = harness({
+    contract,
+    userQuestions: {
+      async ask(request) {
+        asked.push(request)
+        return { answers: request.questions.map(question => ({ id: question.id, selected: [] })) }
+      },
+    },
+  })
   await runTurn(h)
-  assert.equal(h.state.input, '', 'the verifier must not be called')
+  assert.equal(asked.length, 1, 'the Host asks the official question box once, before parking')
+  assert.equal(asked[0].questions.length, 2, 'each blocking ambiguity is its own question card')
+  assert.deepEqual(asked[0].questions.map(question => question.id), ['contract-1', 'contract-2'])
+  assert.deepEqual(asked[0].questions.map(question => question.question), [
+    '请确认 12 个指标的口径',
+    '本轮只交接入说明，还是同时交看板？',
+  ])
+  assert.equal(asked[0].questions[0].header, '确认目标')
+  assert.deepEqual(asked[0].questions[0].options, [
+    { label: '统一财务口径', description: '所有指标按同一套财务定义' },
+    { label: '各部门现有口径', description: '保留各条线自己的定义' },
+  ], 'enumerated ambiguity options reach the ask card')
+  assert.equal(asked[0].questions[1].options, undefined, 'no fake options when the ambiguity enumerated none')
+  assert.ok(
+    asked[0].questions.every(question => !question.question.includes('问题1：') && !question.question.includes('问题2：')),
+    'the questions are not one hand-concatenated text block',
+  )
+  assert.equal(h.state.input, '', 'the verifier must not be called until the question is answered')
   assert.equal(h.state.goal.phase, 'paused')
   assert.deepEqual(verbs(h.calls), ['disarm', 'edit', 'pause'])
   const written = h.calls.find(([name]) => name === 'edit')[1]
   assert.match(written, /请确认 12 个指标的口径/)
+  assert.match(written, /本轮只交接入说明，还是同时交看板？/)
+  assert.match(written, /跳过了全部问题/)
+})
+
+test('a contract ambiguity the user answers regenerates the contract and continues the audit', async () => {
+  const contractCalls = []
+  const asked = []
+  const h = harness({
+    events: makeEvents(1, 1),
+    userQuestions: {
+      async ask(request) {
+        asked.push(request)
+        return { answers: [{ id: request.questions[0].id, custom: '按 A 口径' }] }
+      },
+    },
+    contract: (input) => {
+      contractCalls.push(input)
+      const clarified = input.includes('按 A 口径')
+      return JSON.stringify({
+        version: 1,
+        goalReading: ANCHOR,
+        doneDefinition: '完成',
+        requirements: [{ id: 'c1', quote: HIT, statement: '接上指标', evidenceNeeded: '证据', critical: true }],
+        ambiguities: clarified ? [] : [{ text: '指标口径未定', blocking: true, question: '指标口径按 A 还是 B？' }],
+      })
+    },
+    reply: JSON.stringify({ passed: true, reason: '按 A 口径已完成', anchorHits: [HIT], criteria: [{ id: 'c1', status: 'met', critical: true }], left: [] }),
+  })
+  await runTurn(h)
+  assert.equal(asked.length, 1, 'the ambiguity was asked as a structured question')
+  assert.equal(asked[0].questions.length, 1)
+  assert.equal(asked[0].questions[0].id, 'contract-1', 'the structured card carries the stable contract id')
+  assert.match(asked[0].questions[0].question, /按 A 还是 B/)
+  assert.equal(contractCalls.length, 2, 'the contract is regenerated after the answer')
+  assert.ok(contractCalls[1].includes('按 A 口径'), 'the answer is folded into the brief the contract reads')
+  assert.ok(contractCalls[1].includes('【用户确认】contract-1：按 A 口径'), 'the answer is keyed by the question id')
+  assert.equal(h.state.goal.phase, 'complete', 'an answered ambiguity no longer parks the goal')
+  assert.equal(h.state.input.includes('按 A 口径'), true, 'the verifier sees the confirmed interpretation')
 })
 
 test('a passing verdict completes the goal and never asks for another round', async () => {
@@ -862,6 +938,35 @@ test('a verifier that stays unreadable parks the goal, and the round is audited 
   await runTurn(h)
   assert.equal(attempts, 3, 'the same turn must be audited again, not skipped as already seen')
   assert.deepEqual(verbs(h.calls), ['disarm', 'edit', 'complete'])
+})
+
+test('a verdict whose CAS check fails hands the round back instead of leaving it seen', async () => {
+  // The verifier call is asynchronous. If the goal revision moved before the
+  // verdict lands, applyVerdict skips it; the round must not stay marked
+  // audited, or the goal is left active + disarmed with nothing driving it.
+  let attempts = 0
+  const h = harness({
+    reply: () => {
+      attempts += 1
+      return JSON.stringify({ anchorHits: [HIT], passed: true, reason: 'ok', criteria: [{ id: 'c1', status: 'met', critical: true }], left: [] })
+    },
+  })
+  const realGet = h.ctx.goals.get.bind(h.ctx.goals)
+  let bumped = false
+  h.ctx.goals.get = () => {
+    if (!bumped && attempts > 0) {
+      bumped = true
+      h.state.goal = { ...h.state.goal, revision: h.state.goal.revision + 1 }
+    }
+    return realGet()
+  }
+  await runTurn(h)
+  assert.deepEqual(verbs(h.calls), ['disarm'], 'the stale verdict must not complete or edit the goal')
+  assert.equal(h.state.goal.phase, 'active')
+  // The round is audited again when the goal is next observed, not skipped as seen.
+  await runTurn(h)
+  assert.equal(attempts, 2, 'the skipped round is re-audited instead of staying seen forever')
+  assert.ok(verbs(h.calls).includes('complete'))
 })
 
 test('a verdict that quotes no clause of the anchor is asked again, told what is missing, and only then parks', async () => {
@@ -1663,9 +1768,10 @@ test('a closure that still cannot prove the pass parks with the evidence gap, no
     assert.equal(h.state.requests, 2, 'one audit + exactly one closure attempt')
     assert.deepEqual(verbs(h.calls), ['disarm', 'edit', 'pause'])
     assert.equal(h.state.goal.phase, 'paused')
-    assert.ok(h.state.goal.objective.includes('目标已达成'), 'the parked goal says the target was met')
-    assert.ok(h.state.goal.objective.includes('证据待补'), 'and names the proof gap')
-    assert.equal(h.calls.some(([name]) => name === 'resume'), false)
+  assert.ok(h.state.goal.objective.includes('目标已达成'), 'the parked goal says the target was met')
+  assert.ok(h.state.goal.objective.includes('证据待补'), 'and names the proof gap')
+  assert.equal(h.calls.some(([name]) => name === 'resume'), false)
+  assert.match(h.state.goal.objective, /无法向你提问/, 'a parked proof gap names that asking was impossible')
   } finally {
     rmSync(cwd, { recursive: true, force: true })
   }
@@ -1685,6 +1791,44 @@ test('a visual-only proof gap parks for human review and never calls a closure',
     assert.deepEqual(verbs(h.calls), ['disarm', 'edit', 'pause'])
     assert.equal(h.state.goal.phase, 'paused')
     assert.ok(h.state.goal.objective.includes('待人工确认'))
+  } finally {
+    rmSync(cwd, { recursive: true, force: true })
+  }
+})
+
+test('a closure failure still asks the person, and an explicit acceptance completes the goal', async () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'gi-closure-failed-accept-'))
+  try {
+    writeFileSync(join(cwd, 'report.txt'), 'the report is real')
+    const asked = []
+    const h = harness({
+      events: artifactEvents(cwd),
+      userQuestions: {
+        async ask(request) {
+          asked.push(request)
+          return { answers: [{ id: 'evidence-gap', selected: ['接受当前产物，完成目标'] }] }
+        },
+      },
+    })
+    let requests = 0
+    h.ctx.llm.stream = async function* () {
+      requests += 1
+      if (requests === 1) {
+        // The audit claims a pass without reading the file: the gate asks for a closure.
+        yield* answerTurn(JSON.stringify({ passed: true, reason: '看起来完成了', anchorHits: [HIT], left: [] }))
+        return
+      }
+      // The closure reply is unreadable: the closure attempt fails.
+      yield* answerTurn('not json at all')
+    }
+    await runTurn(h)
+    assert.equal(requests, 2, 'one audit + one failed closure attempt')
+    assert.equal(asked.length, 1, 'the closure failure asks the person before parking')
+    assert.match(asked[0].questions[0].question, /是否接受当前产物/)
+    assert.equal(h.calls.some(([name]) => name === 'complete'), true, 'accepting the proof gap completes the goal')
+    assert.equal(h.state.goal.phase, 'complete')
+    const written = parseObjective(h.state.goal.objective).verdict
+    assert.match(written?.reason ?? '', /用户已确认接受当前产物/)
   } finally {
     rmSync(cwd, { recursive: true, force: true })
   }
@@ -3128,6 +3272,7 @@ test('the round verifier asks the official question box and uses the answer in t
   await runTurn(h)
   assert.equal(asked.length, 1, 'the verifier actually called the official question box')
   assert.equal(asked[0].agent, h.agent, 'the question is owned by the audited agent')
+  assert.equal(typeof asked[0].timeoutMs, 'number', 'the Host owns the question deadline, not just a local abort timer')
   assert.equal(asked[0].questions[0].id, 'q1')
   assert.equal(asked[0].questions[0].question, '指标口径按 A 还是 B？')
   assert.equal(sawAskNote, true, 'the dynamic ask hint reached the verifier input')
@@ -3156,6 +3301,187 @@ test('without a userQuestions service the verifier gets no ask tool or ask hint'
   assert.equal(sawAskNote, false)
   assert.equal(sawAskTool, false)
   assert.equal(h.state.goal.phase, 'complete')
+})
+
+test('a verifier that stops on a doubt written only in its reason asks the person first', async () => {
+  // The doubt never reaches ask_user_question: the verifier just returns an empty
+  // focus and a question in `reason`. The Host must not park on that doubt without
+  // showing it to the person; the answer goes back to the same audit.
+  const asked = []
+  let verifierCalls = 0
+  let sawAnswer = false
+  const h = harness({
+    events: makeEvents(),
+    userQuestions: {
+      async ask(request) {
+        asked.push(request)
+        return { answers: [{ id: 'verdict-doubt', custom: '按 A 口径，直接做完' }] }
+      },
+    },
+  })
+  h.ctx.llm.stream = async function* (req) {
+    verifierCalls += 1
+    const all = JSON.stringify(req?.messages ?? [])
+    if (all.includes('验证器疑问已问用户') && all.includes('按 A 口径，直接做完')) sawAnswer = true
+    if (verifierCalls === 1) {
+      yield* answerTurn(JSON.stringify({
+        passed: false,
+        reason: '指标口径有两种读法，按 A 还是 B？',
+        anchorHits: [HIT],
+        criteria: [{ id: 'c1', status: 'unknown', critical: true }],
+        ledger: [{ text: '口径待定', criterionId: 'c1', blocking: true }],
+        nextFocus: '',
+      }))
+      return
+    }
+    yield* answerTurn(JSON.stringify({
+      passed: false,
+      reason: '已按 A 口径推进，仍缺第三个指标',
+      anchorHits: [HIT],
+      criteria: [{ id: 'c1', status: 'unmet', critical: true }],
+      ledger: [],
+      nextFocus: { criterionId: 'c1', instruction: '按 A 口径接上第三个指标' },
+    }))
+  }
+  await runTurn(h)
+  assert.equal(asked.length, 1, 'the Host shows the doubt to the person before stopping')
+  assert.match(asked[0].questions[0].question, /按 A 还是 B？/)
+  assert.equal(sawAnswer, true, 'the answer reaches the same audit')
+  assert.deepEqual(verbs(h.calls), ['disarm', 'edit', 'resume'], 'an answered doubt keeps the goal working')
+  assert.equal(h.calls.some(([name]) => name === 'pause'), false, 'nothing was parked on an unasked doubt')
+})
+
+test('an unanswered doubt parks, and the park says the person was asked but did not answer', async () => {
+  const h = harness({
+    events: makeEvents(),
+    userQuestions: {
+      async ask() {
+        const error = new Error('timed out')
+        error.code = 'ASK_TIMED_OUT'
+        throw error
+      },
+    },
+    reply: JSON.stringify({
+      passed: false,
+      reason: '指标口径有两种读法，按 A 还是 B？',
+      anchorHits: [HIT],
+      criteria: [{ id: 'c1', status: 'unknown', critical: true }],
+      ledger: [{ text: '口径待定', criterionId: 'c1', blocking: true }],
+      nextFocus: '',
+    }),
+  })
+  await runTurn(h)
+  assert.deepEqual(verbs(h.calls), ['disarm', 'edit', 'pause'])
+  const written = h.calls.find(([name]) => name === 'edit')[1]
+  assert.match(written, /没有收到回答/, 'the reason distinguishes an unanswered question from a silent stop')
+  assert.match(written, /按 A 还是 B/, 'the doubt itself is still written down')
+})
+test('a criterion dispute asks the person before parking', async () => {
+  const events = makeEvents(1, 1)
+  const asked = []
+  // A dispute is only admissible after the requirement was judged `unmet`, so
+  // round 1 fails it and round 2 disputes it. The answers still go through the
+  // harness stream, which answers the contract prompt and fills `criteria`.
+  const h = harness({
+    events,
+    userQuestions: {
+      async ask(request) {
+        asked.push(request)
+        return { answers: [{ id: 'criterion-dispute', custom: '显示 12 个指标即算通过' }] }
+      },
+    },
+    reply: (input) => {
+      if (input.includes('判据异议已问用户')) {
+        return JSON.stringify({
+          passed: false,
+          reason: '按用户确认的标准仍未全部满足',
+          anchorHits: [HIT],
+          criteria: [{ id: 'c1', status: 'unmet', critical: true }],
+          ledger: [],
+          nextFocus: { criterionId: 'c1', instruction: '把 12 个指标都显示出来' },
+        })
+      }
+      // The second audit's input carries the first round's unmet criterion.
+      if (input.includes('上一轮验收状态') && input.includes('c1：unmet')) {
+        return JSON.stringify({ criterionDispute: { id: 'c1', quote: HIT, why: '锚点没有给出怎么算成立' } })
+      }
+      return JSON.stringify({
+        anchorHits: [HIT],
+        passed: false,
+        reason: '这条没法判',
+        criteria: [{ id: 'c1', statement: '锚点要求', status: 'unmet', critical: true }],
+        ledger: [{ text: '说不上来算不算成立', criterionId: 'c1', blocking: true }],
+        nextFocus: { criterionId: 'c1', instruction: '再试一次' },
+      })
+    },
+  })
+  await runTurn(h)
+  assert.equal(asked.length, 0, 'round 1 has no dispute to ask about')
+  assert.deepEqual(verbs(h.calls), ['disarm', 'edit', 'resume'])
+  events.length = 0
+  events.push(...makeEvents(2, 2))
+  h.calls.length = 0
+  await runTurn(h, { type: 'turn/end', data: { turn: 2, reason: { kind: 'stop' } } })
+  assert.equal(asked.length, 1, 'the dispute is shown to the person once')
+  assert.match(asked[0].questions[0].question, /按什么标准算通过/)
+  assert.equal(h.calls.some(([name]) => name === 'pause'), false, 'the answered dispute does not park the goal')
+  assert.ok(h.calls.some(([name]) => name === 'edit'), 'the verifier re-judged with the answer')
+})
+
+test('a proof gap the person explicitly accepts completes the goal', async () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'gi-gap-accept-'))
+  try {
+    writeFileSync(join(cwd, 'report.txt'), 'the report is real')
+    const asked = []
+    // The Host puts real choices on the card, so the answer is a selected label.
+    const h = harness({
+      events: artifactEvents(cwd),
+      userQuestions: {
+        async ask(request) {
+          asked.push(request)
+          return { answers: [{ id: 'evidence-gap', selected: ['接受当前产物，完成目标'] }] }
+        },
+      },
+    })
+    h.ctx.llm.stream = async function* () {
+      // Both the audit and the closure claim a pass without reading the file.
+      yield* answerTurn(JSON.stringify({ passed: true, reason: '看起来完成了', anchorHits: [HIT], left: [] }))
+    }
+    await runTurn(h)
+    assert.equal(asked.length, 1, 'the proof gap is put to the person before parking')
+    assert.match(asked[0].questions[0].question, /是否接受当前产物/)
+    assert.deepEqual(asked[0].questions[0].options.map(option => option.label), ['接受当前产物，完成目标', '不接受，我补充证据'], 'the card offers a real accept/decline choice')
+    assert.equal(h.calls.some(([name]) => name === 'complete'), true, 'an explicit acceptance completes the goal')
+    assert.equal(h.state.goal.phase, 'complete')
+    const written = parseObjective(h.state.goal.objective).verdict
+    assert.match(written?.reason ?? '', /用户已确认接受当前产物/)
+  } finally {
+    rmSync(cwd, { recursive: true, force: true })
+  }
+})
+
+test('a declined proof gap parks, and a bare "yes" is not read as acceptance', async () => {
+  for (const [label, answer] of [
+    ['declined', { id: 'evidence-gap', selected: ['不接受，我补充证据'] }],
+    ['bare yes', { id: 'evidence-gap', custom: '是的' }],
+  ]) {
+    const cwd = mkdtempSync(join(tmpdir(), 'gi-gap-decline-'))
+    try {
+      const h = harness({
+        events: artifactEvents(cwd),
+        userQuestions: { async ask() { return { answers: [answer] } } },
+      })
+      h.ctx.llm.stream = async function* () {
+        yield* answerTurn(JSON.stringify({ passed: true, reason: '看起来完成了', anchorHits: [HIT], left: [] }))
+      }
+      await runTurn(h)
+      assert.equal(h.calls.some(([name]) => name === 'complete'), false, `${label}: the goal must not complete`)
+      assert.equal(h.state.goal.phase, 'paused', `${label}: the goal parks`)
+      assert.match(h.state.goal.objective, /证据待补/, `${label}: the park names the proof gap`)
+    } finally {
+      rmSync(cwd, { recursive: true, force: true })
+    }
+  }
 })
 
 test('workspaceChanges never shows a secret-bearing file or its hunk to the verifier', async () => {

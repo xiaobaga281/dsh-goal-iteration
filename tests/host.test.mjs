@@ -68,6 +68,15 @@ test('plugin exposes the expected loader surface', () => {
   assert.ok(mod.Config !== undefined)
 })
 
+test('askUserMax defaults to 3 in both the loader schema and resolveConfig', async () => {
+  const host = readFileSync(join(process.cwd(), 'index.js'), 'utf8')
+  const line = host.match(/^\s*askUserMax: z\.number\(\).*$/m)?.[0] ?? ''
+  assert.match(line, /\.default\(3\)/, 'the loader schema default is 3')
+  const { resolveConfig } = await import(pathToFileURL(join(process.cwd(), 'logic.js')).href)
+  assert.equal(resolveConfig({}).askUserMax, 3, 'the runtime fallback matches the loader default')
+  assert.equal(resolveConfig({ askUserMax: 1 }).askUserMax, 1, 'an explicit budget is not replaced by the default')
+})
+
 /** A context whose services record what the plugin registers on them. */
 function harness() {
   const seen = { sections: [], guards: [], listeners: new Map() }
@@ -212,6 +221,31 @@ test('the guard reserves completion and pause, and tolerates odd targets', () =>
   }
 })
 
+test('enabled: false turns off the completion guard, the authority text and the goal hooks', () => {
+  const seen = { guards: [], listeners: new Map(), sections: [] }
+  const ctx = {
+    logger: { warn() {} },
+    inject(_n, cb) { cb({ effect(fn) { fn(); return () => {} } }) },
+    effect(fn) { const d = fn(); return typeof d === 'function' ? d : () => {} },
+    systemPrompt: { section() { return () => {} } },
+    tools: { guard(g) { seen.guards.push(g); return () => {} } },
+    on(type, fn) { seen.listeners.set(type, fn); return () => {} },
+    agents: { get() { return undefined } },
+    goals: { get() { return { id: 'g1', phase: 'active', activation: 'armed' } }, edit() { throw new Error('goal must not be edited while disabled') } },
+  }
+  mod.apply(ctx, { enabled: false })
+  const guard = seen.guards[0]
+  assert.equal(guard({ name: 'update_goal', agent: {}, arguments: { action: 'complete' } }), undefined)
+  assert.equal(guard({ name: 'update_goal', agent: {}, arguments: { action: 'pause' } }), undefined)
+  // The turn-end and goal-change hooks must not audit or rewrite the goal.
+  seen.listeners.get('goal/changed')({ agent: { session: { id: 's1' } }, change: { operation: 'create', goal: { id: 'g1', revision: 1, objective: 'x' } } })
+  seen.listeners.get('session/event')({ id: 's1' }, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+  // The per-agent authority section is empty while disabled.
+  const agent = { ctx: { systemPrompt: { section(section) { seen.sections.push(section); return () => {} } } } }
+  seen.listeners.get('agent/created')({ agent })
+  assert.equal(seen.sections[0].text(), '')
+})
+
 test('the configuration page binds exactly the hot-editable fields, and nothing that does not exist', () => {
   // A volatile field can change while the plugin stays mounted, which is the
   // only kind the Plugins page may edit; a page that bound a non-volatile field
@@ -248,5 +282,43 @@ test('loads the host packages from the CLI entry when DSH_INSTALL_DIR is absent'
     process.argv[1] = previousArgv
     if (previousInstall === undefined) delete process.env.DSH_INSTALL_DIR
     else process.env.DSH_INSTALL_DIR = previousInstall
+  }
+})
+
+test('every parking exit goes through the single parkGoal helper', () => {
+  // Once upon a time six exits each composed the objective, edited the goal
+  // and paused it in their own slightly different way. The invariant now: the
+  // actual pause lives in exactly one function, and every direct stop calls it.
+  const host = readFileSync(join(process.cwd(), 'index.js'), 'utf8')
+  const pauses = host.match(/ctx\.goals\.pause\(/g) ?? []
+  assert.equal(pauses.length, 1, 'ctx.goals.pause must be called from one place only')
+  const helperAt = host.indexOf('function parkGoal(agent, goal, spec = {})')
+  const pauseAt = host.indexOf('ctx.goals.pause(')
+  assert.ok(helperAt >= 0 && pauseAt > helperAt, 'the single pause lives inside parkGoal')
+  // Direct stops: broken round, over-budget anchor, applyVerdict stop branch,
+  // verifier failure. (Question-shaped stops go through applyVerdict, which
+  // ends in its stop branch.)
+  const calls = host.match(/parkGoal\(agent,/g) ?? []
+  assert.ok(calls.length >= 4, `expected >= 4 parkGoal call sites, found ${calls.length}`)
+  assert.equal(host.includes('editGoal(agent, current, parkPatch(current, objective))'), false,
+    'no leftover direct edit+pause path in the stop branch')
+})
+
+test('contract and criterion question parks share one forced-stop verdict helper', () => {
+  const host = readFileSync(join(process.cwd(), 'index.js'), 'utf8')
+  const helperAt = host.indexOf('function questionParkVerdict({')
+  assert.ok(helperAt >= 0, 'the shared questionParkVerdict helper exists')
+  assert.equal((host.match(/= questionParkVerdict\(\{/g) ?? []).length, 2, 'both question parks call the helper')
+  const contractAt = host.indexOf('function parkContractAmbiguity(')
+  const disputeAt = host.indexOf('function parkCriterionDispute(')
+  const servicesAt = host.indexOf('let defaultModel', disputeAt)
+  assert.ok(contractAt > helperAt && disputeAt > contractAt && servicesAt > disputeAt, 'helper and both parks are locatable')
+  for (const [label, start, end] of [
+    ['parkContractAmbiguity', contractAt, disputeAt],
+    ['parkCriterionDispute', disputeAt, servicesAt],
+  ]) {
+    const body = host.slice(start, end)
+    assert.ok(body.includes('= questionParkVerdict({'), `${label} builds its forced-stop verdict through the shared helper`)
+    assert.equal(body.includes('forcePark: true'), false, `${label} no longer hand-builds the repeated verdict`)
   }
 })

@@ -27,6 +27,7 @@ import {
   resolveSessionWorkspace,
   saveManifest,
   scanArtifacts,
+  shellResultStatus,
   shortHash,
   snapshotFile,
   sniffImageMediaType,
@@ -257,6 +258,11 @@ test('a file changed outside the audited round becomes stale and blocks the pass
       turn: 3, root, previous: [], round: 1,
     })
     writeFileSync(file, '<h1>two</h1>')
+    // Same byte length and an immediate rewrite can share the filesystem mtime
+    // tick; the manifest's size+mtime fast path is allowed to reuse the hash.
+    // Move the clock so the stale-file assertion tests the gate, not mtime granularity.
+    const later = new Date(Date.now() + 5000)
+    utimesSync(file, later, later)
     const second = scanArtifacts({
       events: eventsOf([{ name: 'write', args: { file_path: 'style.css' } }]),
       turn: 3, root, previous: first.manifest, round: 2,
@@ -311,6 +317,8 @@ test('a middle-byte change in a large file still becomes stale', () => {
     const bytes = Buffer.alloc(3 * 1024 * 1024, 97)
     bytes[1.5 * 1024 * 1024] = 98
     writeFileSync(file, bytes)
+    const later = new Date(Date.now() + 5000)
+    utimesSync(file, later, later)
     const second = scanArtifacts({ events: eventsOf([]), turn: 3, root, previous: first.manifest, round: 2 })
     assert.equal(second.manifest[0].status, 'stale')
   } finally { done() }
@@ -1370,7 +1378,46 @@ test('every relevant artifact survives maxArtifacts, and the gate still demands 
       'the gate asks for a read of every page it kept',
     )
     for (const problem of verdict.gate.problems) assert.ok(ids.has(problem.artifactId) || problem.code === 'REFS_MISSING')
+
+    // The display section must show every relevant row too: a verifier cannot
+    // read or cite an artifact it was never shown. maxArtifacts only trims
+    // non-relevant rows; it must not hide relevant pages the gate demands.
+    const shown = artifactSection(round2.manifest, { maxChars: 20000, maxArtifacts: 24 })
+    for (const item of relevant) assert.ok(shown.includes(item.id), `relevant ${item.id} missing from artifactSection`)
   } finally { done() }
+})
+
+test('bash/pwsh exit markers are failures even without a durable exitCode (real DSH result shape)', () => {
+  // DSH's bash/pwsh tools keep `isError: false` and do not persist exitCode for
+  // a non-zero exit; the rendered text ends with `[exit code: N]`. A failed
+  // test/build must not be recorded as a successful check or read-back.
+  assert.equal(shellResultStatus({ isError: false, content: [{ type: 'text', text: 'ok\n[exit code: 0]' }] }).ok, true)
+  const failed = shellResultStatus({ isError: false, content: [{ type: 'text', text: '1 failing\n[exit code: 1]' }] })
+  assert.equal(failed.ok, false)
+  assert.equal(failed.exitCode, 1)
+  assert.equal(shellResultStatus({ content: [{ type: 'text', text: 'x\n[killed by signal: SIGKILL]' }] }).ok, false)
+  assert.equal(shellResultStatus({ content: [{ type: 'text', text: 'x\n[timed out after 1000ms]' }] }).ok, false)
+  assert.equal(shellResultStatus({ content: [{ type: 'text', text: 'x\n[still running after 1000ms; moved to background job j1]' }] }).ok, false)
+  assert.equal(shellResultStatus({ content: [{ type: 'text', text: '[sandbox: file access denied under workspace-write mode]' }] }).ok, false)
+
+  const events = eventsOf(
+    [
+      { name: 'bash', args: { command: 'npm test' }, id: 'b1' },
+      { name: 'write', args: { path: 'verify.py' }, id: 'w1' },
+      { name: 'bash', args: { command: 'python verify.py' }, id: 'b2' },
+    ],
+    [
+      { id: 'b1', text: '1 failing\n[exit code: 1]', isError: false },
+      { id: 'b2', text: 'AssertionError\n[exit code: 1]', isError: false },
+    ],
+  )
+  const checks = collectChecks(events, 3)
+  const npm = checks.find(item => item.command === 'npm test')
+  assert.equal(npm?.ok, false)
+  assert.equal(npm?.exitCode, 1)
+  assert.equal(npm?.marker, 'exit')
+  const reads = collectReadbacks(events, 3, process.cwd())
+  assert.equal(reads.some(item => item.path.endsWith('verify.py')), false, 'a failed script run is not a read-back')
 })
 
 test('an apply_patch deletion of an earlier round deliverable keeps a missing row', () => {

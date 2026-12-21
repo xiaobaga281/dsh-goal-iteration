@@ -149,13 +149,27 @@ function turnResults(events, turn) {
   const end = turnEnd(events, turn)
   const results = new Map()
   if (start < 0) return results
+  // The durable `tool/result` message carries no tool name; resolve it from
+  // the call that produced it so callers can tell a read from a shell result.
+  const names = new Map()
+  for (const call of turnCalls(events, turn)) {
+    if (typeof call.callId === 'string' && call.callId !== '') names.set(call.callId, call.name)
+  }
   for (const event of events) {
     if (event.seq <= start) continue
     if (end >= 0 && event.seq > end) break
     if (event.type === 'tool/result') {
-      const id = event.data?.message?.toolCallId ?? event.data?.message?.callId ?? event.data?.callId
-      if (typeof id === 'string') results.set(id, event.data?.message)
-    } else if (event.type === 'tool/ptc-dispatch-end') {
+      const message = event.data?.message
+      const id = message?.toolCallId ?? message?.callId ?? event.data?.callId
+      if (typeof id === 'string') {
+        const name = typeof message?.name === 'string' && message.name !== '' ? message.name : names.get(id)
+        results.set(id, name === undefined ? message : { ...message, name })
+      }
+    } else if (event.type === 'tool/ptc-dispatch' || event.type === 'tool/ptc-dispatch-end') {
+      // DSH records a settled PTC sub-call as `tool/ptc-dispatch` (the same
+      // event that carries its result); older builds and a few logs used
+      // `tool/ptc-dispatch-end`. Accept both so neither version drops the
+      // output of a script/PTC write.
       const id = event.data?.subCallId ?? event.data?.callId
       if (typeof id === 'string') {
         results.set(id, {
@@ -472,7 +486,10 @@ function collectDeletes(events, turn, root, opts = {}) {
           lastUpdated = ''
         }
       }
-    } else if (shellTools.has(call.name) && message !== undefined && message !== null) {
+    } else if (shellTools.has(call.name) && message !== undefined && message !== null
+      && shellResultStatus(message).ok === true) {
+      // A failed `rm`/`mv` did not delete anything; counting its named paths
+      // as deleted would turn a live deliverable into a false `missing` row.
       const command = commandOf(call.arguments)
       let cwd = root
       for (const segment of splitShellSegments(command)) {
@@ -572,9 +589,43 @@ function isFailedToolResult(message) {
   return typeof message.exitCode === 'number' && message.exitCode !== 0
 }
 
+/**
+ * Exit status rendered into a shell result by the Host. DSH's bash/pwsh tools
+ * report a non-zero exit as `[exit code: N]` in the result text with
+ * `isError: false` and do not persist `exitCode`; timeouts, signals, sandbox
+ * denials and promoted background jobs carry their own trailing markers. Only
+ * the result text may be trusted for those: a write tool's file content is not
+ * a command outcome.
+ */
+export function shellResultStatus(message) {
+  if (message === undefined || message === null) return { ok: false, exitCode: undefined, marker: 'no-result' }
+  if (message.isError === true) {
+    return { ok: false, exitCode: typeof message.exitCode === 'number' ? message.exitCode : undefined, marker: 'error' }
+  }
+  if (typeof message.exitCode === 'number') {
+    return { ok: message.exitCode === 0, exitCode: message.exitCode, marker: message.exitCode === 0 ? '' : 'exit' }
+  }
+  const text = textOfMessage(message).replace(/\r\n/g, '\n').trimEnd()
+  const tail = text.slice(-400)
+  const exit = /\[exit code: (\d+)\]\s*$/.exec(tail)
+  if (exit !== null) {
+    const code = Number(exit[1])
+    return { ok: code === 0, exitCode: code, marker: code === 0 ? '' : 'exit' }
+  }
+  const signal = /\[killed by signal: [^\]\n]+\]\s*$/.exec(tail)
+  if (signal !== null) return { ok: false, exitCode: undefined, marker: 'signal' }
+  if (/\[timed out after [^\]\n]+\]\s*$/.test(tail)) return { ok: false, exitCode: undefined, marker: 'timeout' }
+  if (/\[stopped: [^\]\n]+\]\s*$/.test(tail)) return { ok: false, exitCode: undefined, marker: 'stopped' }
+  if (/\[still running after [^\]\n]+\]\s*$/.test(tail)) return { ok: false, exitCode: undefined, marker: 'running' }
+  if (/\[sandbox: (?:file access denied|the sandbox runner itself failed)[^\]\n]*\]\s*$/m.test(tail)) {
+    return { ok: false, exitCode: undefined, marker: 'sandbox' }
+  }
+  return { ok: true, exitCode: 0, marker: '' }
+}
+
 function isSucceededShellResult(message) {
   if (message === undefined || message === null) return false
-  return !isFailedToolResult(message)
+  return shellResultStatus(message).ok
 }
 
 /** Split a shell command on `&&`, `||`, `;`, or newlines while respecting quotes. */
@@ -937,8 +988,12 @@ export function collectChecks(events, turn, opts = {}) {
     // A call with no result did not run (or its result is outside this turn);
     // treating it as "ok" would let a write borrow a command it never finished.
     if (message === undefined || message === null) continue
-    const exitCode = typeof message.exitCode === 'number' ? message.exitCode : undefined
-    const ok = message.isError !== true && (exitCode === undefined || exitCode === 0)
+    // DSH reports a non-zero exit as `[exit code: N]` in the text with
+    // `isError: false` and no durable `exitCode`; use the shared shell status
+    // so a failed test/build never reads as a successful check.
+    const status = shellResultStatus(message)
+    const exitCode = status.exitCode
+    const ok = status.ok
     const rawOutput = textOfMessage(message)
     const trimmed = rawOutput.trim()
     const outputTail = trimmed === ''
@@ -948,6 +1003,7 @@ export function collectChecks(events, turn, opts = {}) {
       command: command.slice(0, 500),
       ok,
       exitCode,
+      ...(status.marker === '' ? {} : { marker: status.marker }),
       outputHash: shortHash(rawOutput),
       ...(outputTail !== '' ? { outputTail } : {}),
       round: opts.round ?? turn,
@@ -1974,11 +2030,16 @@ export function artifactSection(manifest, {
 } = {}) {
   // Relevant files lead: the section may have to drop rows, and a row the gate
   // will demand a reference to must not be the one that got dropped.
-  const list = (Array.isArray(manifest) ? manifest : [])
+  const sorted = (Array.isArray(manifest) ? manifest : [])
     .filter(item => item?.archived !== true || item.relevant === true)
     .slice()
     .sort((a, b) => (b.relevant === true ? 1 : 0) - (a.relevant === true ? 1 : 0))
-    .slice(0, maxArtifacts)
+  // Never drop a relevant row to honour the display cap: the pass gate will
+  // still demand a read/reference for it, and a verifier that cannot see the
+  // row cannot satisfy that demand. Only non-relevant rows are bounded.
+  const relevantRows = sorted.filter(item => item.relevant === true)
+  const otherBudget = Math.max(0, maxArtifacts - relevantRows.length)
+  const list = [...relevantRows, ...sorted.filter(item => item.relevant !== true).slice(0, otherBudget)]
   if (list.length === 0) return ''
   const headerHint = officeRenderCapable
     ? '当前磁盘上的状态，不是上一轮的口头结论；支持 read_artifact 读取文本/文档及视觉查验图片与 PDF/Office 页面'
@@ -2005,7 +2066,15 @@ export function artifactSection(manifest, {
     const head = `- ${item.id} ${item.kind} [${item.status}] ${item.path}`
     const meta = `(hash ${String(item.hash ?? 'none')}${item.size !== undefined ? `, ${item.size}B` : ''}, 第 ${item.round} 轮${item.readback ? ', 已回读' : ', 未回读'}${hint})`
     const line = `${head} ${meta}`
-    if (metaTotal + line.length + 1 > maxChars) break
+    if (metaTotal + line.length + 1 > maxChars) {
+      if (item.relevant !== true) break
+      // A relevant row is mandatory evidence even when its full metadata line
+      // no longer fits: fall back to the compact form instead of dropping it.
+      const compact = `${head} (hash ${String(item.hash ?? 'none')})`
+      rows.push({ item, line: compact })
+      metaTotal += compact.length + 1
+      continue
+    }
     rows.push({ item, line })
     metaTotal += line.length + 1
   }

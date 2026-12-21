@@ -1,4 +1,4 @@
-# 重新渲染 2.33.0 抖音竖版四张图（1200×1500，4:5）。
+# 重新渲染 2.34.0 抖音竖版四张图（1200×1500，4:5）。
 # 依赖：Python 3 + Pillow；Edge / Chrome / Chromium 任一。
 # 用法：pwsh -NoProfile -File .\render.ps1
 $ErrorActionPreference = 'Stop'

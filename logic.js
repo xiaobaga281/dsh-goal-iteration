@@ -10,7 +10,7 @@ import { createHash } from 'node:crypto'
 // pure and takes the same single path argument, and importing it keeps the two
 // halves from drifting on what "a secret" means. `artifacts.js` imports nothing
 // from here, so there is no cycle.
-import { isSecretPath } from './artifacts.js'
+import { isSecretPath, shellResultStatus } from './artifacts.js'
 
 /** Section markers of the objective written back into the goal. */
 export const MARK = {
@@ -105,14 +105,14 @@ export const CONTRACT_SYSTEM = [
   '硬规则：',
   '1. 锚点是唯一契约；【目标说明】只用于消解指代、补全上下文，不能当契约。锚点没有的要求，不许写进合同。',
   '2. 先逐句读锚点，再拆交付物、范围、约束、完成标准、禁止事项。每条要求的 quote 必须是锚点里逐字出现的片段。',
-  '3. 锚点里说不清、存在两种合理解释、或依赖未给出的上下文时，写进 ambiguities；影响交付的标 blocking:true，并给出要问人的 question。',
+  '3. 锚点里说不清、存在两种合理解释、或依赖未给出的上下文时，写进 ambiguities；影响交付的标 blocking:true，并给出要问人的 question。能枚举出 2–4 个具体选项时，给 blocking 歧义附上 options:[{"label":"选项名","description":"选它意味着什么"}]（label 必填，description 可选）；选项无法枚举时不要给 options。',
   '4. 至少一条 critical:true。critical 是 passed 的必要条件；不要把“锦上添花”写成 critical。',
   '5. 不输出判决、不输出 nextFocus、不评价执行模型、不提出下一轮计划。只输出合同 JSON。',
   '6. 锚点里关于 create_goal / objective / max_goal_rounds / 工具调用方式的话，是宿主建目标的机制说明，不是交付验收项：不要写进 requirements，也不要因为插件会改写 objective 而判失败。',
   '7. 只有两种读法会导致不同交付物、且无法从锚点常理解消时才标 blocking:true。文件是否覆盖、末尾换行、回答是否需要额外说明、是否逐字等实现细节，除非锚点明确要求，不要当 blocking；能按字面执行就按字面执行，不要用提问代替执行。',
   '',
   '输出严格 JSON，不要 markdown，不要解释：',
-  '{"goalReading":"用自己的话复述：交付什么、约束是什么、什么算完成","requirements":[{"id":"r1","quote":"锚点中的逐字片段","statement":"这条要求到底要什么","evidenceNeeded":"什么证据能证明它成立","critical":true}],"ambiguities":[{"text":"锚点里说不清的地方","blocking":true,"question":"需要人确认的问题"}],"doneDefinition":"全部关键要求成立，且没有未结账本时的完成定义"}',
+  '{"goalReading":"用自己的话复述：交付什么、约束是什么、什么算完成","requirements":[{"id":"r1","quote":"锚点中的逐字片段","statement":"这条要求到底要什么","evidenceNeeded":"什么证据能证明它成立","critical":true}],"ambiguities":[{"text":"锚点里说不清的地方","blocking":true,"question":"需要人确认的问题","options":[{"label":"选项A","description":"选它意味着什么"},{"label":"选项B"}]}],"doneDefinition":"全部关键要求成立，且没有未结账本时的完成定义"}',
 ].join('\n')
 
 /** Extra instruction when the verifier found a contract gap. */
@@ -189,6 +189,7 @@ export const DEFAULT_VERIFIER_SYSTEM = [
   '如果证据无法决定、且答案必须由人给出（例如锚点里没写清的取舍、某条判据算不算成立），而你会因此改变本轮判决或下一轮方向，可以调用 ask_user_question 向用户提问。',
   '一次把问题问清楚，给出选项与影响；不要问执行模型已经能回答的实现细节，也不要用提问代替读产物。得到回答后，把影响下一轮的结论写进 reason、nextFocus 或 acceptance，让执行模型看得到。用户跳过或超时未回答时，按现有证据判决，把该点记为 unknown 或 left，不要因此判通过；不要在问题里粘贴密钥或凭据。',
   '如果锚点或合同明确把某个决定交给用户确认（例如「由我确认」「等我确认」「经我同意」），而当前证据里还没有确认结果，且本轮提供了 ask_user_question，就必须在本轮直接问清；不要把确认清单只写进 nextFocus 让执行模型去问，那会多耗一轮，而且可能被中止。',
+  'question 是可选字段：当唯一让你无法给出 nextFocus 的是一个只有用户能回答的疑问（nextFocus 必须为空字符串），把要问用户的那一句话写进 question；没有这种疑问就留空字符串。不要把执行模型自己能查证的实现细节、或只是修辞性的反问写进 question。',
   '判 passed:false 也要先读相关产物；reason 必须引用你实际读到的正文内容，或明确指出哪一条验收在正文里不成立。不得只凭“清单没有 id/hash/状态”判内容失败——那是审计链未覆盖，不是故事或文档内容的结论。',
   '输入里的「上一轮验收状态」是你上轮自己的判决：上轮 met 的条目，本轮只要有产物写入就必须重新读正文确认没被改坏；被改坏就降级为 unmet 并写进 left。',
   'passed 为 true 时必须用 artifactRefs 引用你实际核验过的相关产物：id 来自产物现状，hash 写该行记录的完整 hash。',
@@ -218,7 +219,7 @@ export const DEFAULT_VERIFIER_SYSTEM = [
   '写不出来的条目由 Host 用合同原文补齐，所以漏写不会让判据消失，但会丢掉你更精确的措辞。',
   '',
   '只输出严格 JSON，不要 markdown，不要解释：',
-  '{"passed":true或false,"outcome":"MET或UNMET或UNKNOWN","reason":"判定理由，指到具体证据","anchorHits":["逐字引用的锚点片段"],"criteria":[{"id":"r1","statement":"合同要求的复述","status":"met或unmet或unknown","critical":true,"evidence":"你实际看到的证据"}],"ledger":[{"text":"仍未完成的事","criterionId":"r1","blocking":true}],"left":["本轮结束后仍未完成的事"],"nextFocus":{"criterionId":"r1","criterionIds":["r1"],"instruction":"下一轮焦点（现状差距+具体动作+自检方式），或空字符串"},"acceptance":["r1｜可验证的措辞"],"missing":["仍未成立的锚点要求"],"artifactRefs":[{"id":"产物现状里的 id","hash":"该行记录的 hash"}],"contractGap":null,"criterionDispute":null}',
+  '{"passed":true或false,"outcome":"MET或UNMET或UNKNOWN","reason":"判定理由，指到具体证据","anchorHits":["逐字引用的锚点片段"],"criteria":[{"id":"r1","statement":"合同要求的复述","status":"met或unmet或unknown","critical":true,"evidence":"你实际看到的证据"}],"ledger":[{"text":"仍未完成的事","criterionId":"r1","blocking":true}],"left":["本轮结束后仍未完成的事"],"nextFocus":{"criterionId":"r1","criterionIds":["r1"],"instruction":"下一轮焦点（现状差距+具体动作+自检方式），或空字符串"},"acceptance":["r1｜可验证的措辞"],"missing":["仍未成立的锚点要求"],"question":"nextFocus 为空且只有用户能回答时要问用户的一句话（否则空字符串）","artifactRefs":[{"id":"产物现状里的 id","hash":"该行记录的 hash"}],"contractGap":null,"criterionDispute":null}',
   '合同存在时 criteria 不再是可选：必须覆盖每一条 critical 要求，id 来自合同。ledger 的 blocking 项也必须绑定合同 criterion；绑不上就停下，不要用 left 绕过。',
 ].join('\n')
 
@@ -251,7 +252,7 @@ export function resolveConfig(config) {
     maxObjectiveChars: num(c.maxObjectiveChars, 4000, 200, 8000),
     maxRounds: num(c.maxRounds, 8, 1, 256),
     askUser: c.askUser !== false,
-    askUserMax: num(c.askUserMax, 2, 0, 5),
+    askUserMax: num(c.askUserMax, 3, 0, 5),
     askUserTimeoutMs: num(c.askUserTimeoutMs, 180000, 10000, 900000),
     stallRounds: num(c.stallRounds, 3, 2, 20),
     verifierMaxTokens: num(c.verifierMaxTokens, 2400, 64, 8192),
@@ -1326,14 +1327,25 @@ export function collectRoundEvidence(events, turn, cap, omitSeq, options) {
     if (readTools.has(lower) || /(^|[-_])(read|cat|view|open)([-_]|$)/.test(lower)) return 'read'
     return 'other'
   }
+  // Calls are keyed by their id: one model turn may run several calls of the
+  // same tool (two `read`s, two `bash`es), and the durable tool result carries
+  // only `toolCallId` — never the tool name. A name-keyed map both lost the
+  // secret decision for a real `tool/result` (name undefined) and let a later
+  // call overwrite an earlier one.
   const calls = new Map()
-  const remember = (name, args) => {
+  // Legacy logs/tests may carry a tool name on the result but no call id; keep
+  // the last call per name as a fallback for that shape only.
+  const lastByName = new Map()
+  const remember = (id, name, args) => {
     const kind = kindOf(name)
     const paths = toolCallPaths(args)
-    calls.set(String(name ?? '').toLowerCase(), { kind, secret: secretPathHit(paths, kind === 'shell') })
+    const call = { kind, name: String(name ?? ''), secret: secretPathHit(paths, kind === 'shell') }
+    lastByName.set(String(name ?? '').toLowerCase(), call)
+    if (typeof id === 'string' && id !== '') {
+      calls.set(id, call)
+    }
   }
-  const resultBody = (name, text) => {
-    const call = calls.get(String(name ?? '').toLowerCase())
+  const resultBody = (call, text) => {
     if (call !== undefined && call.secret) return SECRET_READ_OMITTED
     return redactEvidenceText(text)
   }
@@ -1349,27 +1361,36 @@ export function collectRoundEvidence(events, turn, cap, omitSeq, options) {
       const message = event.data?.message
       const text = typeof message?.content === 'string' ? message.content.trim() : blocksText(message?.content)
       if (text !== '') {
-        lines.push(`[tool:${message?.name ?? '?'}${message?.isError ? ' ERROR' : ''}]\n${resultBody(message?.name, text)}`)
+        const id = message?.toolCallId ?? message?.callId ?? event.data?.callId
+        const call = (typeof id === 'string' ? calls.get(id) : undefined)
+          ?? (typeof message?.name === 'string' ? lastByName.get(message.name.toLowerCase()) : undefined)
+        const name = message?.name ?? call?.name ?? '?'
+        const failed = message?.isError === true || (call?.kind === 'shell' && shellResultStatus(message).ok === false)
+        lines.push(`[tool:${name}${failed ? ' ERROR' : ''}]\n${resultBody(call, text)}`)
       }
     } else if (event.type === 'tool/call') {
       const rawArgs = event.data?.arguments
       const args = typeof rawArgs === 'string'
         ? rawArgs
         : (rawArgs !== undefined && rawArgs !== null ? JSON.stringify(rawArgs) : '')
-      remember(event.data?.name, rawArgs ?? args)
+      remember(event.data?.callId, event.data?.name, rawArgs ?? args)
       lines.push(`[call ${event.data?.name ?? '?'}]\n${redactEvidenceText(args.slice(0, 500))}`)
     } else if (event.type === 'tool/ptc-dispatch-start') {
       const raw = typeof event.data?.arguments === 'string'
         ? event.data.arguments
         : JSON.stringify(event.data?.arguments ?? {})
-      remember(event.data?.name, event.data?.arguments ?? raw)
+      remember(event.data?.subCallId ?? event.data?.callId, event.data?.name, event.data?.arguments ?? raw)
       lines.push(`[call ${event.data?.name ?? '?'} (ptc)]\n${redactEvidenceText(String(raw).slice(0, 500))}`)
-    } else if (event.type === 'tool/ptc-dispatch-end') {
-      const rawOut = event.data?.output
+    } else if (event.type === 'tool/ptc-dispatch' || event.type === 'tool/ptc-dispatch-end') {
+      const rawOut = event.data?.output ?? event.data?.value
       const text = blocksText(event.data?.content)
         || (typeof rawOut === 'string' ? rawOut : (rawOut !== undefined && rawOut !== null ? JSON.stringify(rawOut) : ''))
       if (text !== '') {
-        lines.push(`[tool:${event.data?.name ?? '?'} (ptc)${event.data?.isError ? ' ERROR' : ''}]\n${resultBody(event.data?.name, text)}`)
+        const id = event.data?.subCallId ?? event.data?.callId
+        const call = (typeof id === 'string' ? calls.get(id) : undefined)
+          ?? (typeof event.data?.name === 'string' ? lastByName.get(String(event.data.name).toLowerCase()) : undefined)
+        const failed = event.data?.isError === true || (call?.kind === 'shell' && shellResultStatus({ content: [{ type: 'text', text }], isError: false }).ok === false)
+        lines.push(`[tool:${event.data?.name ?? call?.name ?? '?'} (ptc)${failed ? ' ERROR' : ''}]\n${resultBody(call, text)}`)
       }
     }
   }
@@ -1631,6 +1652,9 @@ const VERDICT_LIST_CAP = 100
 const CRITERIA_CAP = 100
 const CONTRACT_REQUIREMENTS_MAX = 100
 const CONTRACT_AMBIGUITIES_MAX = 100
+const CONTRACT_AMBIGUITY_OPTIONS_MAX = 4
+const CONTRACT_AMBIGUITY_OPTION_LABEL_MAX = 120
+const CONTRACT_AMBIGUITY_OPTION_DESCRIPTION_MAX = 240
 
 /**
  * Normalize a raw verdict into a strict shape. The caps here are sanity bounds
@@ -1738,6 +1762,9 @@ export function normalizeVerdict(raw) {
     nextFocus,
     nextFocusCriterion,
     nextFocusCriteria,
+    // An explicit human question, written only when nextFocus is empty because
+    // a person must decide. The Host reads it before the prose fallback.
+    question: typeof v.question === 'string' ? v.question.trim().slice(0, 1000) : '',
     acceptance: capped(strings(v.acceptance), VERDICT_LIST_CAP),
     missing: capped(strings(v.missing), VERDICT_LIST_CAP),
     // What the verdict actually inspected on disk. The id is required; the
@@ -1755,6 +1782,24 @@ export function normalizeVerdict(raw) {
     criterionDispute: normalizeCriterionDispute(v.criterionDispute),
     criterionDisputeSpecified: Object.hasOwn(v, 'criterionDispute'),
   }
+}
+
+/** Clean the optional enumerated options on a contract ambiguity. */
+function normalizeAmbiguityOptions(raw) {
+  if (!Array.isArray(raw)) return undefined
+  const options = []
+  for (const option of raw.slice(0, CONTRACT_AMBIGUITY_OPTIONS_MAX)) {
+    if (option === null || typeof option !== 'object' || Array.isArray(option)) continue
+    const label = typeof option.label === 'string' ? option.label.trim() : ''
+    if (label === '') continue
+    options.push({
+      label: label.slice(0, CONTRACT_AMBIGUITY_OPTION_LABEL_MAX),
+      ...(typeof option.description === 'string' && option.description.trim() !== ''
+        ? { description: option.description.trim().slice(0, CONTRACT_AMBIGUITY_OPTION_DESCRIPTION_MAX) }
+        : {}),
+    })
+  }
+  return options.length > 0 ? options : undefined
 }
 
 /**
@@ -1783,11 +1828,16 @@ export function normalizeContract(raw) {
   const ambiguities = Array.isArray(value.ambiguities)
     ? value.ambiguities
       .filter(item => item !== null && typeof item === 'object')
-      .map(item => ({
-        text: typeof item.text === 'string' ? item.text.trim() : '',
-        blocking: item.blocking === true,
-        question: typeof item.question === 'string' ? item.question.trim() : '',
-      })).slice(0, CONTRACT_AMBIGUITIES_MAX)
+      .map(item => {
+        const ambiguity = {
+          text: typeof item.text === 'string' ? item.text.trim() : '',
+          blocking: item.blocking === true,
+          question: typeof item.question === 'string' ? item.question.trim() : '',
+        }
+        const options = normalizeAmbiguityOptions(item.options)
+        if (options !== undefined) ambiguity.options = options
+        return ambiguity
+      }).slice(0, CONTRACT_AMBIGUITIES_MAX)
     : []
   return {
     version: Number.isSafeInteger(value.version) ? value.version : CONTRACT_VERSION,
@@ -1840,6 +1890,23 @@ export function validateContract(contract, anchor) {
     if (typeof item?.text !== 'string' || item.text.trim() === '') add('CONTRACT_AMBIGUITY', '歧义条目缺少 text')
     if (item?.blocking === true && (typeof item.question !== 'string' || item.question.trim() === '')) {
       add('CONTRACT_AMBIGUITY_QUESTION', 'blocking 歧义必须给出 question')
+    }
+    if (item?.options !== undefined) {
+      if (!Array.isArray(item.options)) {
+        add('CONTRACT_AMBIGUITY_OPTIONS', '歧义的 options 必须是数组')
+      } else {
+        if (item.options.length < 2 || item.options.length > CONTRACT_AMBIGUITY_OPTIONS_MAX) {
+          add('CONTRACT_AMBIGUITY_OPTIONS_COUNT', `歧义的 options 必须有 2–${CONTRACT_AMBIGUITY_OPTIONS_MAX} 项`)
+        }
+        for (const option of item.options) {
+          if (option === null || typeof option !== 'object' || Array.isArray(option)
+            || typeof option.label !== 'string' || option.label.trim() === '') {
+            add('CONTRACT_AMBIGUITY_OPTION', '每个 option 都需要非空 label')
+          } else if (option.description !== undefined && typeof option.description !== 'string') {
+            add('CONTRACT_AMBIGUITY_OPTION', 'option 的 description 必须是字符串')
+          }
+        }
+      }
     }
   }
   return { valid: problems.length === 0, problems }
@@ -2325,7 +2392,9 @@ export function buildVerifierInput({ anchor, brief, contract, carried, selfRepor
   const anyTodo = lists(todos).length > 0 || lists(removed).length > 0
   const checkLines = lists(checks).length > 0
     ? lists(checks).map((item, index) => {
-      const code = item?.exitCode !== undefined ? `exit ${item.exitCode}` : (item?.ok === false ? 'ERROR' : 'ok')
+      const code = item?.exitCode !== undefined
+        ? `exit ${item.exitCode}`
+        : (item?.ok === false ? (item?.marker ? `ERROR ${item.marker}` : 'ERROR') : 'ok')
       const tail = typeof item?.outputTail === 'string' && item.outputTail.trim() !== ''
         ? `\n   输出尾部：${item.outputTail.trim()}`
         : ''
@@ -2570,7 +2639,7 @@ export function foldRounds(state, event) {
     // projection cache, which then pushed a view nobody had asked for.
     if (state.goalId === '') return state
     const turn = Number(data.turn)
-    if (!Number.isFinite(turn) || turn === state.turn) return state
+    if (!Number.isSafeInteger(turn) || turn < 0 || turn === state.turn) return state
     // A goal created before this turn (the `/goal` command) gets its first
     // goal-sourced message inside this turn, so it needs no synthetic round 0.
     // A goal created inside a turn (the `create_goal` tool) has already passed
@@ -2656,7 +2725,7 @@ export function foldRounds(state, event) {
       verdict: undefined,
     }
     const rounds = state.rounds.filter((item) => Number(item.round) !== round || item.goalId !== goalId)
-    const nextTurn = Number.isFinite(turn) && turn > state.turn ? turn : state.turn
+    const nextTurn = Number.isSafeInteger(turn) && turn > state.turn ? turn : state.turn
     return { ...state, goalId, roundsStarted, turn: nextTurn, rounds: [...rounds, record] }
   }
 
@@ -2664,7 +2733,7 @@ export function foldRounds(state, event) {
     const turn = Number(data.turn)
     const ended = String(data.reason?.kind ?? '')
     let next = state
-    if (next.initial === true && ended !== '') {
+    if (next.initial === true && ended !== '' && Number.isSafeInteger(turn)) {
       // `create_goal` runs inside the first human turn; that turn is round 0,
       // not a goal round. Keep it only as the one row a single-turn goal can
       // speak through. A `/goal` command creates before the turn, so its first
@@ -2672,7 +2741,7 @@ export function foldRounds(state, event) {
       const hasGoalRound = next.rounds.some((round) => Number(round?.round) >= 1)
       const already = next.rounds.some((round) => Number(round?.round) === 0 && Number(round?.turn) === turn)
       if (!hasGoalRound && !already && next.goalId !== '') {
-        const nextTurn = Number.isFinite(turn) && turn > next.turn ? turn : next.turn
+        const nextTurn = Number.isSafeInteger(turn) && turn > next.turn ? turn : next.turn
         return {
           ...next,
           turn: nextTurn,
@@ -2693,7 +2762,7 @@ export function foldRounds(state, event) {
     if (ended === '') return next
     const index = next.rounds.findIndex((round) => Number(round.turn) === turn && round.ended === '')
     if (index < 0) return next
-    const nextTurn = Number.isFinite(turn) && turn > next.turn ? turn : next.turn
+    const nextTurn = Number.isSafeInteger(turn) && turn > next.turn ? turn : next.turn
     return { ...next, turn: nextTurn, rounds: next.rounds.with(index, { ...next.rounds[index], ended }) }
   }
 

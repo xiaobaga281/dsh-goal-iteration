@@ -1,5 +1,48 @@
 # 变更记录
 
+## 2.34.0 — 提问优先于停车，并按真实宿主事件形状修复证据与门禁
+
+**这次更新后，你会看到**
+
+* **插件自己会先问你，不再只靠验证器「想起来」调用提问工具。** 原本四个会直接把目标暂停的地方，现在都先弹官方问答框：合同里必须由你确认的歧义（答案并入目标说明后重立合同，通常不用停）、验证器的 `criterionDispute`（答案带回同一轮重判）、验证器把疑问只写在理由里的空焦点停机、以及「目标已达成 · 证据待补」的产物缺口（明确接受即完成）。只有你跳过、超时，或宿主没有问答框 / 本轮提问次数用尽时才会停下，而且停下时一定写明是「问过没答」还是「无法提问」——不会再出现验证器自己有疑问却直接暂停、连问都没问的情况。
+* **「同意但还要改」不会被当成放行。** 证据缺口的确认要求明确接受；回答里带「但」「还要改」「不过」等反对或修改要求时一律按未接受处理，目标照常停下等你补证据。
+* **Host 的提问与验证器的工具调用共用一轮的提问额度。** `askUserMax` 现在是整轮的总预算；需要更多余量时在 profile 里调高。
+
+**这一轮（结构化疑问、合同歧义选项与模块拆分）**
+
+* **验证器可以直接写「要问你什么」。** 判决 JSON 新增可选 `question`：`DEFAULT_VERIFIER_SYSTEM` 说明只在 `nextFocus` 为空、唯一障碍是只有用户能回答的疑问时填写；`normalizeVerdict` 保留并清洗它（trim，上限 1000 字）。`questionFromVerdict` 优先用显式 `question`；没有时才从 `reason` / `left` / `missing` 做收紧的启发式回退——要有明确请人确认／决定／选择／告诉我的措辞，或同时带问号与选择／是否问句；光有问号或「这能算完成吗？」这类反问不再触发提问。空焦点停机前 Host 会用 `verdict-doubt` 先问一次，有回答就带着它重问同一轮，没回答才停车。
+* **合同的 blocking 歧义可以带选项。** `CONTRACT_SYSTEM` 要求能枚举时给 2–4 个 `options`（`label` 必填、`description` 可选），不能枚举就不给；`normalizeContract` 保留并清洗（label ≤120 字、description ≤240 字、最多 4 项），`validateContract` 校验形状。`questionsFromAmbiguities` 把 options 原样映射进 `ask_user_question` 的选项；`resolveContractQuestions` 改为 `askSession.runQuestions(questionsFromAmbiguities(contract, 'contract'), signal)`：每条 blocking 歧义一张独立问题卡（id `contract-1`、`contract-2`…，最多 3 张），不再拼「问题1/2」文本，回答照旧并入目标说明后重立合同。
+* **两个强制停车判决收进 `questionParkVerdict`。** `parkContractAmbiguity` / `parkCriterionDispute` 共用它（`forcePark: true`、空 `nextFocus`、带 `auditNotice` / `auditFocus`），不会因为 carried 账本被兜底焦点续轮；停车理由保持原样。
+* **`askUserMax` 默认从 2 调到 3**（`index.js` Config `.default(3)` 与 `logic.js` `resolveConfig` fallback 3，两处一致）。
+* **删掉 `createAskSession` 未用的 `lastOutcome` 状态与 accessor。**
+* **模块拆分（行为不变）。** `createArtifactToolkit` 搬到 `artifact-toolkit.js`（564 行）；`streamVerifier` / `callVerifier` 搬进 `verifier-runtime.js` 的 `createVerifierRuntime` 工厂（191 行，宿主消息构造器由 `index.js` 注入）；`index.js` 只剩装配与判决落地；`package.json` 的 `exports` / `files` 加入这两个模块。
+
+* **`git diff --check` 不再对 CRLF 改动行报警。** 新增 `.gitattributes`，对本来以 CRLF 存储的 `client.js`、`tests/client.test.mjs` 声明 `whitespace=cr-at-eol`；此前这两个文件的新增行被 git 的空白检查当成 17 处 trailing whitespace（只是行尾 CR，无功能影响）。
+
+**修复**
+
+* **停车出口收拢为一个 `parkGoal`。** 之前 `applyVerdict` 的 stopped 分支、`parkBrokenRound`、`parkObjectiveOverBudget`、验证器失败的 catch 各写各的 `composeObjective` + `editGoal` + `pause`；现在这四个直接停车点（以及经由 `applyVerdict` 的合同歧义、判据异议、证据缺口、未回答疑问）都走同一个 `parkGoal(agent, goal, spec)`：合成 objective、`parkPatch` 留一轮余量、CAS 编辑、仅在仍 active 时暂停。源码里 `ctx.goals.pause(` 只出现一处，`host.test.mjs` 加了结构断言。
+* **闭包失败后的提问也被接上了。** 收口（closure）模型这一轮答坏时，原本即使你明确选了「接受当前产物，完成目标」，流程仍然会走到 `parkEvidenceGap` 把目标暂停（且 `decision.note` 是 undefined，停车理由不带提问结果）。现在 accepted 分支会像闭包正常失败/门拒绝两条路径一样设为通过并 `complete`；补了「闭包回答不可读 → 提问 → 用户接受 → 目标完成」的回归用例。
+* **提问逻辑拆成独立模块。** 新增 `questions.js`（`ask_user_question` schema、问题/答案归一化、`createAskSession`、疑问识别与提问措辞）与 `sidecar.js`（每目标 JSON sidecar 存储）；`index.js` 不再内联这两块，模型工具调用与 Host 强制提问走同一个会话，预算与超时不会漂移。
+* **未回答的疑问会停车而不是自己继续跑。** 验证器明确说需要人决定、而问题没得到回答时，Host 不再把账本当兜底焦点续轮（那等于替用户做了决定并烧掉一轮预算），而是带着账本停车，点播放从原处继续。
+* **PTC 结果不再丢。** DSH 0.3.0-rc.4 的 PTC 结算事件是 `tool/ptc-dispatch`（载荷 `subCallId/name/content/isError`），不是 `tool/ptc-dispatch-end`。`turnResults` 与 `collectRoundEvidence` 两者都认（兼容旧日志）；失败的 PTC 调用不再被当成成功写入。
+* **证据按 callId 关联。** 真实 `tool/result` 消息只有 `toolCallId`、没有工具名；`collectRoundEvidence` 改用 callId 关联 `tool/call` / `tool/ptc-dispatch-start`，修掉读 `.env` 的原始正文漏进验证器、以及同名调用互相覆盖的问题（旧的无 callId 日志保留按名回退）。
+* **shell 非零退出不再当成功。** bash/pwsh 对失败命令保持 `isError:false` 且不持久化 `exitCode`，只在文本尾部写 `[exit code: N]`（以及 timeout / signal / still-running / sandbox 标记）。新增 `shellResultStatus`，`collectChecks`、回读、观察与删除判断统一使用；失败测试不再计为成功检查或回读，失败的 `rm`/`mv` 不再产生假 `missing`。
+* **`enabled:false` 真正停用。** 完成权守卫、每 agent 提示段、`goal/changed` 的预算/锚点同步与 `turn/end` 审计全部尊重开关。
+* **CAS 跳过不再卡死目标。** `applyVerdict` 在目标切换、revision 变化或 phase 非 active 时 `unsee` 该轮，避免 active+disarmed 永远不再被审。
+* **门禁与展示一致。** `artifactSection` 与清单一样保留全部 relevant 行（元数据超长降级为紧凑行），不再出现门禁要求读、验证器却看不到的死结。
+* **验证器问答走宿主超时协议。** `userQuestions.ask` 传入 `timeoutMs`（宿主显示倒计时并返回 `ASK_TIMED_OUT`，本地计时器仅作旧宿主兜底）；subagent 来源会话不再提供注定被 `DELEGATED_CALLER` 拒绝的提问工具。
+* **浏览器半。** `finishClose` 先取消仍在 paused/fill:both 的 WAAPI 动画再丢引用；`aria-controls` 只在面板实际挂载时设置；`foldRounds` 的 turn 域统一为安全非负整数，避免异常事件让整张投影视图被 schema 归一为空。
+* **测试。** 331 条通过（七个测试文件逐个 `node` 实测：`logic` 90 / `artifacts` 53 / `host` 11 / `verdict` 105 / `projection` 24 / `client` 35 / `questions` 13；2.34.0 新增 31 条 = 前一轮 24 + 本轮 7）。前一轮新增了 `tests/questions.test.mjs`，以及用真实 `tool/result` 形状（无 name / 无 exitCode）的回归测试，`tool/ptc-dispatch`、CAS unsee、`enabled:false`、`artifactSection` relevant 上限的用例，提问优先四个出口的端到端用例（合同歧义先问后停、判据异议先问后重判、理由里的疑问先问、未回答则停车并写明原因、证据缺口被明确接受后完成、拒绝或含糊回答则停车），旧宿主忽略 `timeoutMs` 时提问超时仍返回 `timeout` 而不是抛成「验证器故障」，以及提问会话共享预算 / 跳过 / 超时 / 失败、明确接受与「同意但要求修改」的区分、sidecar 作用域与原子读回的单元测试，以及「所有停车走同一个 parkGoal、`ctx.goals.pause` 只出现一处」的结构断言；本轮 7 条覆盖判决 `question` 字段的提示词与归一化、显式 `question` 优先与收紧的启发式回退、合同歧义 `options` 的提示词／保留／拒绝坏形状／映射进问题卡、`askUserMax` 默认 3（loader schema 与 `resolveConfig` 两处）、合同歧义与判据异议共用 `questionParkVerdict` 的结构断言，以及 blocking 歧义按独立问题卡提问的端到端用例；两条 mtime 依赖测试补了 `utimesSync` 以消除同刻重写的抖动。
+* **宣传图更新到 2.34 版，新增 2.33.0 → 2.34.0 版本对比图。** 四张竖版宣传图与 README 图床链接同步到 `v2.34.0` / 331 条测试（`promo/douyin-234/`，旧的 `douyin-233` 套图已撤下）；新增 `promo/compare-234/compare.png`（1600×1600）与 `compare@2x.png`（3200×3200）版本对比图，一图说明 2.33.0 → 2.34.0 的六层进步（先问 / 问准 / 问完 / 证据 / 门禁 / 结构）与四个前后数字，并附 `render.ps1` 可重渲染。npm 包只带 `compare.png`，`@2x` 留在 GitHub 仓库。
+
+**验证**
+
+* `npm test`：**331 / 331 通过**（`logic` 90 / `artifacts` 53 / `host` 11 / `verdict` 105 / `projection` 24 / `client` 35 / `questions` 13）。
+* `npm run replay`：`tests/fixtures/stream-park-resume.jsonl` 逐事件回放通过。
+* `git diff --check` 通过（`.gitattributes` 只忽略这两个原以 CRLF 存储的文件的行尾 CR）。
+* `npm pack`：46 个文件、7.0 MB（解压 8.0 MB），包内为 2.34 套图与 `compare.png`，不含旧版 `douyin-233` 与 `compare@2x.png`。
+
 ## 2.33.0 — 审判模型问答框与全量 P1/P2 修复
 
 **这次更新后，你会看到**

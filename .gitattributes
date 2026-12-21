@@ -1,0 +1,4 @@
+# 这两个文件在仓库里本来以 CRLF 存储（i/crlf）。没有这条声明时，
+# git diff --check 会把新增行末尾的 CR 当作 trailing whitespace 报错。
+client.js whitespace=cr-at-eol
+tests/client.test.mjs whitespace=cr-at-eol

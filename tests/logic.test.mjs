@@ -34,6 +34,7 @@ import {
   citedPaths,
   verifyCitedPaths,
   DEFAULT_VERIFIER_SYSTEM,
+  CONTRACT_SYSTEM,
   ANCHOR_RETRY_NOTE,
   isContinuation,
   findCreationAnchorMessages,
@@ -340,6 +341,11 @@ test('normalizeVerdict defaults safely and bounds lists', () => {
   // criterion for every one of them, or a valid contract becomes unsatisfiable.
   const many = normalizeVerdict({ criteria: Array.from({ length: 24 }, (_, i) => ({ id: `r${i + 1}`, status: 'met' })) })
   assert.equal(many.criteria.length, 24)
+  // The explicit human question is kept, trimmed and bounded; absent is ''.
+  assert.equal(out.question, '')
+  assert.equal(normalizeVerdict({ passed: false, question: '  口径按哪个？  ' }).question, '口径按哪个？')
+  assert.equal(normalizeVerdict({ passed: false, question: 42 }).question, '')
+  assert.equal(normalizeVerdict({ question: '问'.repeat(1200) }).question.length, 1000)
 })
 
 test('the verifier prompt asks for the anchor clauses it checked, and says what a drift looks like', () => {
@@ -349,6 +355,12 @@ test('the verifier prompt asks for the anchor clauses it checked, and says what 
   assert.match(DEFAULT_VERIFIER_SYSTEM, /机制说明，不是合同漏项/)
   assert.match(DEFAULT_VERIFIER_SYSTEM, /"anchorHits":\["逐字引用的锚点片段"\]/)
   assert.match(ANCHOR_RETRY_NOTE, /anchorHits 必须逐字引用锚点原文/)
+})
+
+test('the verifier prompt documents the optional structured question', () => {
+  assert.match(DEFAULT_VERIFIER_SYSTEM, /question 是可选字段/)
+  assert.match(DEFAULT_VERIFIER_SYSTEM, /nextFocus 必须为空字符串/)
+  assert.match(DEFAULT_VERIFIER_SYSTEM, /"question":"nextFocus 为空且只有用户能回答时要问用户的一句话/)
 })
 
 test('lastAssistantMessage returns the newest prose of its own round, not a later turn', () => {
@@ -411,7 +423,7 @@ test('resolveConfig applies defaults and clamps', () => {
   assert.equal(d.maxObjectiveChars, 4000)
   assert.equal(d.maxRounds, 8)
   assert.equal(d.askUser, true)
-  assert.equal(d.askUserMax, 2)
+  assert.equal(d.askUserMax, 3)
   assert.equal(d.askUserTimeoutMs, 180000)
   assert.equal(d.artifactCheck, true)
   assert.equal(d.maxArtifacts, 24)
@@ -928,6 +940,59 @@ test('a contract must quote the anchor and keep one critical requirement', () =>
   assert.equal(validateContract(blocking, anchor).valid, false)
 })
 
+test('a contract ambiguity may carry 2–4 bounded options and bad shapes are rejected', () => {
+  const anchor = '把结果写成 JSON，并读回验证'
+  const base = {
+    version: 1,
+    goalReading: '写 JSON 并读回',
+    doneDefinition: 'JSON 有效且读回成功',
+    requirements: [{ id: 'r1', quote: '把结果写成 JSON', statement: '写 JSON', evidenceNeeded: '文件内容', critical: true }],
+  }
+  const contract = normalizeContract({
+    ...base,
+    ambiguities: [{
+      text: '输出格式',
+      blocking: true,
+      question: '用 JSON 对象还是数组？',
+      options: [
+        { label: ' JSON 对象 ', description: ' 顶层是对象 ' },
+        { label: 'JSON 数组' },
+        { label: '   ' },
+        'junk',
+      ],
+    }],
+  })
+  assert.deepEqual(contract.ambiguities[0].options, [
+    { label: 'JSON 对象', description: '顶层是对象' },
+    { label: 'JSON 数组' },
+  ])
+  assert.equal(validateContract(contract, anchor).valid, true)
+
+  // One real option is not a choice; malformed raw shapes are refused too.
+  const one = normalizeContract({ ...base, ambiguities: [{ text: '格式', blocking: true, question: '选哪个？', options: [{ label: 'A' }, { label: ' ' }] }] })
+  assert.equal(one.ambiguities[0].options.length, 1)
+  assert.ok(validateContract(one, anchor).problems.some(item => item.code === 'CONTRACT_AMBIGUITY_OPTIONS_COUNT'))
+  assert.ok(validateContract({ ...contract, ambiguities: [{ text: '格式', blocking: true, question: '选哪个？', options: 'A,B' }] }, anchor)
+    .problems.some(item => item.code === 'CONTRACT_AMBIGUITY_OPTIONS'))
+  assert.ok(validateContract({ ...contract, ambiguities: [{ text: '格式', blocking: true, question: '选哪个？', options: [{ label: 'A' }, { label: '' }] }] }, anchor)
+    .problems.some(item => item.code === 'CONTRACT_AMBIGUITY_OPTION'))
+
+  // Length and count are bounded; blank descriptions are dropped.
+  const huge = normalizeContract({ ...base, ambiguities: [{
+    text: '格式', blocking: true, question: 'q',
+    options: Array.from({ length: 6 }, (_, i) => ({ label: `${i}${'长'.repeat(200)}`, description: '述'.repeat(400) })),
+  }] })
+  assert.equal(huge.ambiguities[0].options.length, 4)
+  assert.equal(huge.ambiguities[0].options[0].label.length, 120)
+  assert.equal(huge.ambiguities[0].options[0].description.length, 240)
+})
+
+test('the contract prompt tells the model to offer options only when it can enumerate them', () => {
+  assert.match(CONTRACT_SYSTEM, /2–4 个具体选项/)
+  assert.match(CONTRACT_SYSTEM, /选项无法枚举时不要给 options/)
+  assert.match(CONTRACT_SYSTEM, /"options":\[\{"label":"选项A"/)
+})
+
 test('the contract input carries the anchor and brief, never the round evidence', () => {
   const input = buildContractInput({ anchor: '把 12 个指标接上真实数据源', brief: '先接 3 个核心指标' })
   assert.ok(input.includes('把 12 个指标接上真实数据源'))
@@ -1184,7 +1249,9 @@ test('collectRoundEvidence preserves closing test outputs on truncation and incl
     evt(1, 'turn/start', { turn: 1 }),
     evt(2, 'tool/result', { message: { name: 'read', content: [{ type: 'text', text: 'OPENING ' + 'a'.repeat(1200) }] } }),
     evt(3, 'tool/ptc-dispatch-start', { name: 'write', arguments: { path: 'app.js' }, subCallId: 'p1' }),
-    evt(4, 'tool/ptc-dispatch-end', { name: 'write', output: 'ptc wrote app.js', subCallId: 'p1' }),
+    // The Host's settled PTC event is `tool/ptc-dispatch`; the payload has
+    // content blocks, not a top-level `output` string.
+    evt(4, 'tool/ptc-dispatch', { name: 'write', content: [{ type: 'text', text: 'ptc wrote app.js' }], subCallId: 'p1' }),
     evt(5, 'tool/result', { message: { name: 'bash', content: [{ type: 'text', text: 'FINAL TEST RESULT: 12 passed, 0 failed' }] } }),
     evt(6, 'turn/end', { turn: 1, reason: { kind: 'completed' } }),
   ]
@@ -1195,6 +1262,36 @@ test('collectRoundEvidence preserves closing test outputs on truncation and incl
   const full = collectRoundEvidence(events, 1, 5000)
   assert.match(full, /\[call write \(ptc\)\]/)
   assert.match(full, /ptc wrote app\.js/)
+})
+
+test('evidence correlates real tool results by callId and redacts a secret read', () => {
+  // Real DSH tool/result messages carry toolCallId but no tool name; the old
+  // name-keyed map let a `.env` read leak its raw body and let a later call of
+  // the same tool overwrite an earlier one.
+  const events = [
+    evt(1, 'turn/start', { turn: 1 }),
+    evt(2, 'tool/call', { name: 'read', callId: 'c1', arguments: JSON.stringify({ file_path: 'C:/work/.env' }) }),
+    evt(3, 'tool/call', { name: 'read', callId: 'c2', arguments: JSON.stringify({ file_path: 'C:/work/notes.md' }) }),
+    evt(4, 'tool/result', { message: { toolCallId: 'c1', isError: false, content: [{ type: 'text', text: 'rawsecretvalue1234567890' }] } }),
+    evt(5, 'tool/result', { message: { toolCallId: 'c2', isError: false, content: [{ type: 'text', text: 'normal notes' }] } }),
+    evt(6, 'turn/end', { turn: 1, reason: { kind: 'completed' } }),
+  ]
+  const text = collectRoundEvidence(events, 1, 4000)
+  assert.match(text, /\[tool:read\]\n\[已省略密钥类文件\]/)
+  assert.doesNotMatch(text, /rawsecretvalue1234567890/)
+  assert.match(text, /normal notes/, 'the ordinary read of the same tool is not hidden')
+  assert.equal(text.match(/\[tool:read\]/g)?.length, 2, 'the result keeps its tool name from the call')
+})
+
+test('evidence treats a non-zero bash exit marker as a failed result', () => {
+  const events = [
+    evt(1, 'turn/start', { turn: 1 }),
+    evt(2, 'tool/call', { name: 'bash', callId: 'b1', arguments: JSON.stringify({ command: 'npm test' }) }),
+    evt(3, 'tool/result', { message: { toolCallId: 'b1', isError: false, content: [{ type: 'text', text: '1 failing\n[exit code: 1]' }] } }),
+    evt(4, 'turn/end', { turn: 1, reason: { kind: 'completed' } }),
+  ]
+  const text = collectRoundEvidence(events, 1, 4000)
+  assert.match(text, /\[tool:bash ERROR\]/)
 })
 
 test('citedPaths excludes Chinese quotes and brackets around paths', () => {
