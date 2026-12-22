@@ -65,6 +65,12 @@ import {
   buildContractInput,
   normalizeContract,
   validateContract,
+  clarificationsFromAnswers,
+  ambiguityAnswersMatch,
+  mergeClarifications,
+  findAnsweredAmbiguities,
+  findAnsweredBlocking,
+  stripAnsweredBlocking,
   normalizeContractGap,
   validateContractGap,
   normalizeCriterionDispute,
@@ -570,34 +576,113 @@ export function apply(ctx, config) {
    * regenerate the contract once. Only when no answer arrives — or the ambiguity
    * survives it — is the goal parked, with the ask outcome in its notice.
    */
-  async function resolveContractQuestions({ goalId, contract, anchor, brief, hash, routes, cfg, sessionId, signal, askSession }) {
-    const blocking = (contract.ambiguities ?? []).filter(item => item.blocking === true)
-    if (blocking.length === 0) return { contract, brief, asked: null }
+  async function resolveContractQuestions({ goalId, contract, anchor, brief, hash, routes, cfg, sessionId, signal, askSession, onClarified }) {
+    const blockingOf = (value) => (Array.isArray(value?.ambiguities) ? value.ambiguities : [])
+      .filter(item => item.blocking === true)
+    if (blockingOf(contract).length === 0) return { contract, brief, asked: null, askNote: '' }
     if (askSession === undefined || askSession.available !== true) {
-      return { contract, brief, asked: { status: 'unavailable', reason: '宿主未提供官方问答框或本轮未启用提问' } }
+      const asked = { status: 'unavailable', reason: '宿主未提供官方问答框或本轮未启用提问' }
+      return { contract, brief, asked, askNote: `${askOutcomePhrase(asked)}；合同歧义仍待确认` }
     }
-    // One structured card per blocking ambiguity, with any enumerated options
-    // intact; the stable ids (`contract-1`…) come back with the answers.
-    const outcome = await askSession.runQuestions(questionsFromAmbiguities(contract, 'contract'), signal)
-    if (outcome.status !== 'answered') return { contract, brief, asked: outcome }
-    const summary = answersSummary(outcome.answers)
-    if (summary === '') return { contract, brief, asked: { ...outcome, status: 'skipped' } }
-    // The answer becomes part of the interpreted brief, not the anchor: the
-    // user's literal words still stay verbatim. Regenerating with the enlarged
-    // brief lets the contract resolve its own ambiguity.
-    const nextBrief = `${brief}${brief === '' ? '' : ' '}【用户确认】${summary}`.trim()
-    const regenerated = await generateContract({
-      goalId,
-      anchor,
-      brief: nextBrief,
-      hash,
-      routes,
-      cfg,
-      sessionId,
-      parentSignal: signal,
-      base: contract,
+    // The same ask may surface a second, genuinely new ambiguity after the
+    // answer is folded in (or the model re-asks one the person skipped). Keep
+    // the person in the same card flow while the question budget lasts instead
+    // of parking after every single rephrase; never re-ask a question that was
+    // explicitly left blank in this audit.
+    const skippedClarification = (ambiguity) => ({
+      question: String(ambiguity.question ?? '').trim(),
+      text: String(ambiguity.text ?? '').trim(),
+      options: (Array.isArray(ambiguity.options) ? ambiguity.options : [])
+        .map(option => String(option?.label ?? '').trim())
+        .filter(Boolean),
+      answer: '',
     })
-    return { contract: regenerated, brief: nextBrief, asked: { ...outcome, status: 'answered' } }
+    let current = contract
+    let currentBrief = brief
+    let asked = null
+    let answeredRounds = 0
+    const sessionClarifications = []
+    const skipped = []
+    for (let step = 0; step < 5; step += 1) {
+      const blocking = blockingOf(current)
+      if (blocking.length === 0) break
+      const fresh = step === 0
+        ? blocking
+        : blocking.filter(item => !skipped.some(old => ambiguityAnswersMatch(item, skippedClarification(old))))
+      if (fresh.length === 0) break
+      const askContract = fresh.length === blocking.length
+        ? current
+        : { ...current, ambiguities: (current.ambiguities ?? []).filter(item => item.blocking !== true || fresh.includes(item)) }
+      const outcome = await askSession.runQuestions(questionsFromAmbiguities(askContract, 'contract'), signal)
+      asked = outcome
+      if (outcome.status !== 'answered') break
+      const summary = answersSummary(outcome.answers)
+      if (summary === '') {
+        asked = { ...outcome, status: 'skipped' }
+        break
+      }
+      const clarifications = clarificationsFromAnswers(askContract, outcome.answers)
+      if (clarifications.length === 0) {
+        asked = { ...outcome, status: 'skipped' }
+        break
+      }
+      const answeredIds = new Set(clarifications.map(item => item.id))
+      blockingOf(askContract).slice(0, 3).forEach((item, index) => {
+        if (!answeredIds.has(`contract-${index + 1}`)) skipped.push(item)
+      })
+      sessionClarifications.push(...clarifications)
+      // The answer becomes part of the interpreted brief, not the anchor: the
+      // user's literal words still stay verbatim. Regenerating with the enlarged
+      // brief lets the contract resolve its own ambiguity.
+      const nextBrief = `${currentBrief}${currentBrief === '' ? '' : ' '}【用户确认】${summary}`.trim()
+      // The answer settles this blocking ambiguity for good. Pass it explicitly
+      // (not only inside the brief) so the model resolves it instead of listing
+      // the same question again, and so the Host can check the reply against it.
+      const regenerated = await generateContract({
+        goalId,
+        anchor,
+        brief: nextBrief,
+        hash,
+        routes,
+        cfg,
+        sessionId,
+        parentSignal: signal,
+        base: current,
+        clarifications,
+      })
+      current = regenerated
+      currentBrief = nextBrief
+      answeredRounds += 1
+      // A later round in this same loop (or the verifier call after it) may
+      // fail. Tell the caller now so the parked objective/diagnostics keep the
+      // answer already resolved, matching the contract revision on disk,
+      // instead of reverting to the pre-answer brief and losing that answer on
+      // resume.
+      if (typeof onClarified === 'function') {
+        try { onClarified({ contract: current, brief: currentBrief }) } catch { /* progress only */ }
+      }
+    }
+    const remaining = blockingOf(current)
+    if (remaining.length === 0) {
+      return { contract: current, brief: currentBrief, asked, askNote: '' }
+    }
+    // Say what actually happened: a timeout/unavailable ask never regenerated
+    // the contract, and a rephrased or brand-new question is not the same
+    // "该歧义仍在" as the one the person just answered.
+    const phrase = askOutcomePhrase(asked, { timeoutMs: cfg.askUserTimeoutMs })
+    let askNote
+    if (answeredRounds === 0) {
+      askNote = phrase === '' ? '目标合同仍存在必须向你确认的歧义' : `${phrase}；合同歧义仍待确认`
+    } else if (asked?.status !== 'answered') {
+      askNote = `${phrase === '' ? '未能继续向你提问' : phrase}；重立后的合同仍有待确认歧义`
+    } else if (remaining.some(item => skipped.some(old => ambiguityAnswersMatch(item, skippedClarification(old))))) {
+      askNote = `${phrase}；你未回答的歧义仍待确认`
+    } else if (findAnsweredBlocking(current, sessionClarifications).length > 0) {
+      askNote = `${phrase}；重立合同后该歧义仍在`
+    } else {
+      askNote = `${phrase}；重立合同后仍有待确认的歧义`
+    }
+    return { contract: current, brief: currentBrief, asked, askNote }
   }
 
   function saveContractFor(goalId, contract, sessionId = '') {
@@ -616,8 +701,12 @@ export function apply(ctx, config) {
     return error
   }
 
-  async function generateContract({ goalId, anchor, brief, hash, routes, cfg, gap, base, sessionId, parentSignal }) {
-    const baseInput = buildContractInput({ anchor, brief, gap, base })
+  async function generateContract({ goalId, anchor, brief, hash, routes, cfg, gap, base, sessionId, parentSignal, clarifications }) {
+    // Any answer already given to an earlier blocking ambiguity stays part of
+    // the contract's authoritative input — including when this call is a
+    // contractGap repair or a retry after a rejected reply.
+    const allClarifications = mergeClarifications(base?.clarifications, clarifications)
+    const baseInput = buildContractInput({ anchor, brief, gap, base, clarifications: allClarifications })
     // The contract asks the model to read the whole anchor and produce a
     // structured list; on reasoning routes the default verdict budget can be
     // spent before the first visible token. Give it a floor, still bounded by
@@ -666,19 +755,50 @@ export function apply(ctx, config) {
           contract.anchorHash = hash
           contract.brief = String(brief ?? '').trim()
           contract.revision = base === undefined ? 1 : Number(base.revision ?? 1) + 1
+          // Carry the gap-repair count explicitly. Ambiguity resolution also
+          // regenerates on top of `base` (adding to history), so history length
+          // cannot stand in for "this contract already used its gap repair".
+          const legacyGrown = base?.gapRepairs === undefined
+            && Array.isArray(base?.history) && base.history.length > 0 ? 1 : 0
+          const priorGapRepairs = Number.isSafeInteger(base?.gapRepairs) ? base.gapRepairs : legacyGrown
+          contract.gapRepairs = Math.max(0, priorGapRepairs) + (gap === undefined ? 0 : 1)
+          // Only Host-collected answers are trusted here; ignore any
+          // clarification field the model itself tried to put in its JSON.
+          if (allClarifications.length > 0) contract.clarifications = allClarifications
+          else delete contract.clarifications
           if (base !== undefined) {
             const { history, ...previous } = base
             contract.history = [...(Array.isArray(history) ? history : []), previous].slice(-3)
           }
+          const answeredHits = findAnsweredAmbiguities(contract, allClarifications)
           const check = validateContract(contract, anchor)
-          if (!check.valid) {
-            diag({ step: 'contract-invalid', goalId, attempt: attempt + 1, problems: check.problems })
+          const problems = [
+            ...check.problems,
+            ...answeredHits.map(hit => ({
+              code: 'CONTRACT_AMBIGUITY_ANSWERED',
+              message: hit.ambiguity.blocking === true
+                ? `用户已回答 ${hit.clarification.id}「${hit.clarification.answer}」，但重立的合同仍把等价歧义列为 blocking（${hit.ambiguity.question || hit.ambiguity.text}）：必须按回答消解并删除这条歧义，不得再问用户`
+                : `用户已回答 ${hit.clarification.id}「${hit.clarification.answer}」，但重立的合同仍把等价问题列为待确认歧义（${hit.ambiguity.question || hit.ambiguity.text}）：必须按回答消解并删除这条歧义`,
+            })),
+          ]
+          if (problems.length > 0) {
+            diag({ step: 'contract-invalid', goalId, attempt: attempt + 1, problems })
             if (attempt === 0) {
-              diag({ step: 'contract-retry-feedback', goalId, codes: check.problems.map(item => item.code) })
-              input = buildContractInput({ anchor, brief, gap, base, problems: check.problems, rejected: contract })
+              diag({ step: 'contract-retry-feedback', goalId, codes: problems.map(item => item.code) })
+              input = buildContractInput({ anchor, brief, gap, base, problems, rejected: contract, clarifications: allClarifications })
               continue
             }
-            failure = contractInvalidError(check.problems)
+            // The model still re-listed an ambiguity the person already
+            // answered. The answer wins: drop the stale blocking ambiguity
+            // rather than park the goal on a question that was answered.
+            if (check.valid && answeredHits.length > 0) {
+              const stripped = stripAnsweredBlocking(contract, allClarifications)
+              diag({ step: 'contract-ambiguity-dropped', goalId, removed: stripped.removed })
+              saveContractFor(goalId, stripped.contract, sessionId)
+              diag({ step: 'contract-created', goalId, revision: stripped.contract.revision, requirements: stripped.contract.requirements.length })
+              return stripped.contract
+            }
+            failure = contractInvalidError(problems)
             break
           }
           saveContractFor(goalId, contract, sessionId)
@@ -1459,9 +1579,7 @@ export function apply(ctx, config) {
     const sessionId = agent?.session?.id ?? ''
     const existing = loadAnchorSnapshot(goal.id, sessionId)
     const events = agent?.session?.snapshotEvents?.() ?? []
-    const pendingQSeq = Number(findPendingQuestionSeq(events, goal.id)?.seq ?? 0)
     const prevResolvedSeq = Number(existing?.resolvedQuestionSeq ?? 0)
-    const nextResolvedSeq = Math.max(prevResolvedSeq, sourceOp === 'edit' ? pendingQSeq : 0)
     if (existing === undefined) {
       // Without a prior snapshot on disk, `resume` should let `resolveAnchor`
       // capture from the original creation messages, and a structured/parked
@@ -1491,7 +1609,6 @@ export function apply(ctx, config) {
           brief: nextBrief,
           briefEdited: true,
           objective: obj,
-          ...(nextResolvedSeq > 0 ? { resolvedQuestionSeq: nextResolvedSeq } : {}),
           updatedAt: new Date().toISOString(),
         }
         if (writeSidecar('goal-iteration-anchors', goal.id, updated, sessionId)) {
@@ -2271,13 +2388,16 @@ export function apply(ctx, config) {
           sessionId: session.id,
           signal: maintenanceSignal,
           askSession,
+          onClarified: ({ contract: clarifiedContract, brief: clarifiedBrief }) => {
+            contract = clarifiedContract
+            brief = clarifiedBrief
+          },
         })
         contract = resolved.contract
         brief = resolved.brief
         const blocking = (contract.ambiguities ?? []).filter(item => item.blocking === true)
         if (blocking.length > 0) {
-          const phrase = askOutcomePhrase(resolved.asked, { timeoutMs: cfg.askUserTimeoutMs })
-          const askNote = phrase === '' ? '目标合同仍存在必须向你确认的歧义' : `${phrase}；重立合同后该歧义仍在`
+          const askNote = resolved.askNote || '目标合同仍存在必须向你确认的歧义'
           const parked = parkContractAmbiguity(agent, goalId, expectedRevision, contract, effectiveAnchor, brief, carried, acceptance, round, auditedTurn, turn, askNote)
           trace({ step: 'contract-parked', turn, round, questions: blocking.length, ask: resolved.asked?.status ?? 'none', outcome: parked })
           warn(parked)
@@ -2638,12 +2758,16 @@ export function apply(ctx, config) {
               if (!gapCheck.valid) throw new Error(`invalid contractGap: ${gapCheck.problems.map(item => item.code).join(', ')}`)
               // One repair per anchor, not one per turn: a contract that has
               // already grown once is frozen for the rest of this anchor. The
-              // history length is the durable marker, so a resumed session
-              // cannot quietly buy a second enlargement.
-              const alreadyGrown = Array.isArray(contract.history) && contract.history.length > 0
+              // explicit `gapRepairs` count is the durable marker; a legacy
+              // sidecar written before that field fell back to a non-empty
+              // history, so a resumed session cannot quietly buy a second
+              // enlargement.
+              const alreadyGrown = Number.isSafeInteger(contract.gapRepairs)
+                ? contract.gapRepairs > 0
+                : (Array.isArray(contract.history) && contract.history.length > 0)
               if (contractRepaired || alreadyGrown) throw new Error('contractGap repeated; refusing to enlarge the contract twice')
               diag({ step: 'contract-gap', goalId, revision: contract.revision, quote: gap.quote.slice(0, 120) })
-              contract = await generateContract({
+              const gapContract = await generateContract({
                 goalId,
                 anchor: effectiveAnchor,
                 brief,
@@ -2655,10 +2779,32 @@ export function apply(ctx, config) {
                 sessionId: session.id,
                 parentSignal: maintenanceSignal,
               })
+              // A gap repair can surface a blocking ambiguity of its own; it is
+              // still a question for the person, so go through the same
+              // ask-first flow as the initial contract instead of parking cold.
+              const gapResolved = await resolveContractQuestions({
+                goalId,
+                contract: gapContract,
+                anchor: effectiveAnchor,
+                brief,
+                hash: anchorSignature,
+                routes: attempts,
+                cfg,
+                sessionId: session.id,
+                signal: maintenanceSignal,
+                askSession,
+                onClarified: ({ contract: clarifiedContract, brief: clarifiedBrief }) => {
+                  contract = clarifiedContract
+                  brief = clarifiedBrief
+                },
+              })
+              contract = gapResolved.contract
+              brief = gapResolved.brief
               const stillBlocking = (contract.ambiguities ?? []).filter(item => item.blocking === true)
               if (stillBlocking.length > 0) {
-                const parked = parkContractAmbiguity(agent, goalId, expectedRevision, contract, effectiveAnchor, brief, carried, acceptance, round, auditedTurn, turn)
-                trace({ step: 'contract-parked', turn, round, questions: stillBlocking.length, outcome: parked })
+                const askNote = gapResolved.askNote || '目标合同仍存在必须向你确认的歧义'
+                const parked = parkContractAmbiguity(agent, goalId, expectedRevision, contract, effectiveAnchor, brief, carried, acceptance, round, auditedTurn, turn, askNote)
+                trace({ step: 'contract-parked', turn, round, questions: stillBlocking.length, ask: gapResolved.asked?.status ?? 'none', outcome: parked })
                 warn(parked)
                 return
               }
@@ -3029,13 +3175,31 @@ export function apply(ctx, config) {
             const closureInput = `${input}\n\n【收口】你上一轮已经判定目标满足（passed=true），但 Host 的产物闸门发现以下证据缺口：\n${detail}\n\n这不是新的工作轮次。只允许做三件事：\n1. 用 read_artifact 读取或视觉渲染上面点名的缺失产物；\n2. 核对 artifactRefs 的 id 与当前 hash；\n3. 对同一个目标重新给出最终判决。\n不要提出新工作、不要扩大范围、不要写文件、不要重写验收清单。\n如果补读后目标仍成立，passed=true，left 必须是空数组；如果发现目标其实不成立，passed=false 并在 reason 说明哪条验收不成立。\n输出与上一轮相同的 JSON。`
             const closureController = new AbortController()
             const closureTimeout = attemptTimeoutMs(cfg, closureInput.length)
-            const closureTimer = setTimeout(() => closureController.abort(), closureTimeout)
+            let closureTimer
+            const armClosureTimer = () => {
+              if (closureTimer !== undefined) clearTimeout(closureTimer)
+              closureTimer = setTimeout(() => closureController.abort(), closureTimeout)
+            }
+            armClosureTimer()
+            // A tool read/render inside the closure is its own phase: the
+            // route must not be billed (or aborted) for work it was told to do.
+            const closureHooks = {
+              onToolStart: () => {
+                if (closureTimer !== undefined) {
+                  clearTimeout(closureTimer)
+                  closureTimer = undefined
+                }
+              },
+              onToolExecuted: () => {
+                if (!closureController.signal.aborted && !maintenanceSignal?.aborted) armClosureTimer()
+              },
+            }
             try {
               let closureCfg = usedMaxTokens > cfg.verifierMaxTokens
                 ? { ...cfg, verifierMaxTokens: usedMaxTokens }
                 : cfg
               const closureSignal = linkSignal(closureController.signal, maintenanceSignal)
-              let reply = await callVerifier(ctx, used, closureCfg, closureInput, closureSignal, closureToolkit, session.id)
+              let reply = await callVerifier(ctx, used, closureCfg, closureInput, closureSignal, closureToolkit, session.id, closureHooks)
               if (maintenanceSignal?.aborted) throw new Error('closure aborted')
               if (closureController.signal.aborted) throw new Error(`closure timed out after ${closureTimeout}ms`)
               let closedParsed = extractJson(reply.text)
@@ -3043,7 +3207,7 @@ export function apply(ctx, config) {
               if (closedParsed === undefined && (reply.text.trim() === '' || closureTruncated) && closureCfg.verifierMaxTokens < 8192) {
                 closureCfg = { ...closureCfg, verifierMaxTokens: 8192 }
                 trace({ step: 'closure-retry', turn, round, finish: reply.finish, maxTokens: 8192 })
-                reply = await callVerifier(ctx, used, closureCfg, closureInput, closureSignal, closureToolkit, session.id)
+                reply = await callVerifier(ctx, used, closureCfg, closureInput, closureSignal, closureToolkit, session.id, closureHooks)
                 if (maintenanceSignal?.aborted) throw new Error('closure aborted')
                 if (closureController.signal.aborted) throw new Error(`closure timed out after ${closureTimeout}ms`)
                 closedParsed = extractJson(reply.text)

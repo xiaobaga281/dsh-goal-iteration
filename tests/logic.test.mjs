@@ -43,6 +43,13 @@ import {
   makeAnchorSnapshot,
   normalizeContract,
   validateContract,
+  clarificationsFromAnswers,
+  normalizeClarifications,
+  mergeClarifications,
+  ambiguityAnswersMatch,
+  findAnsweredAmbiguities,
+  findAnsweredBlocking,
+  stripAnsweredBlocking,
   buildContractInput,
   normalizeContractGap,
   validateContractGap,
@@ -963,6 +970,145 @@ test('a rejected contract is shown its own problems and bad quote back for corre
   assert.match(retry, /quote 必须是「锚点」里的逐字连续片段/)
   assert.match(retry, /"r5"/, 'the rejected contract is handed back for the model to fix')
   assert.doesNotMatch(buildContractInput({ anchor, brief }), /上一版合同未通过校验/, 'a first attempt carries no feedback block')
+})
+
+test('answered ambiguities are passed back and stale repeats are recognised and dropped', () => {
+  const prev = normalizeContract({
+    version: 1,
+    goalReading: '给下一版本的优化建议',
+    doneDefinition: '给出优化建议',
+    requirements: [{ id: 'r1', quote: '这是下一版本的优化', statement: '给优化内容', evidenceNeeded: '清单', critical: true }],
+    ambiguities: [
+      {
+        text: '只给建议还是直接改',
+        blocking: true,
+        question: '本轮要的是优化建议还是直接实施改动？',
+        options: [{ label: '只给优化建议', description: '只给建议' }, { label: '直接实施优化' }],
+      },
+      { text: '范围未定', blocking: true, question: '优化范围是什么？' },
+      { text: '非阻塞格式', blocking: false, question: '格式？' },
+    ],
+  })
+  const clarifications = clarificationsFromAnswers(prev, [
+    { id: 'contract-1', selected: ['只给优化建议'] },
+    { id: 'contract-2', custom: '只做性能与稳定性' },
+  ])
+  assert.deepEqual(clarifications.map(item => [item.id, item.answer]), [
+    ['contract-1', '只给优化建议'],
+    ['contract-2', '只做性能与稳定性'],
+  ])
+  const input = buildContractInput({ anchor: '我已经发布，这是下一版本的优化', brief: '【用户确认】contract-1：只给优化建议', clarifications })
+  assert.match(input, /用户已确认/)
+  assert.match(input, /contract-1：问「本轮要的是优化建议还是直接实施改动？」→ 答：只给优化建议/)
+  assert.match(input, /不得再把这些问题或等价问题写进 ambiguities/)
+  assert.match(input, /quote 仍然必须逐字取自锚点/)
+
+  const reworded = normalizeContract({
+    ...prev,
+    ambiguities: [{
+      blocking: true,
+      text: '下一版本的优化可以是给建议也可以是直接改',
+      question: '本轮要的是只给下一版本的优化建议，还是直接实施下一版本的优化改动？',
+      options: [{ label: '只给优化建议' }, { label: '直接实施优化' }],
+    }],
+  })
+  assert.equal(ambiguityAnswersMatch(reworded.ambiguities[0], clarifications[0]), true, 'the same choice reworded is still the answered question')
+  const unrelated = normalizeContract({
+    ...prev,
+    ambiguities: [{
+      blocking: true,
+      text: '交付格式未定',
+      question: '交付物用 Markdown 还是 JSON？',
+      options: [{ label: 'Markdown' }, { label: 'JSON' }],
+    }],
+  })
+  assert.equal(ambiguityAnswersMatch(unrelated.ambiguities[0], clarifications[0]), false, 'a genuinely new question is not treated as answered')
+
+  const mixed = normalizeContract({ ...prev, ambiguities: [...reworded.ambiguities, ...unrelated.ambiguities] })
+  const stripped = stripAnsweredBlocking(mixed, clarifications)
+  assert.equal(stripped.removed.length, 1)
+  assert.equal(stripped.removed[0].id, 'contract-1')
+  assert.deepEqual(stripped.contract.ambiguities.map(item => item.question), ['交付物用 Markdown 还是 JSON？'], 'only the stale answered ambiguity is dropped')
+
+  const downgraded = normalizeContract({
+    ...prev,
+    ambiguities: [{ ...reworded.ambiguities[0], blocking: false }, unrelated.ambiguities[0]],
+  })
+  assert.equal(findAnsweredAmbiguities(downgraded, clarifications).length, 1)
+  assert.equal(findAnsweredBlocking(downgraded, clarifications).length, 0)
+  const downgradedStrip = stripAnsweredBlocking(downgraded, clarifications)
+  assert.equal(downgradedStrip.removed.length, 1, 'a stale copy downgraded to non-blocking is still dropped')
+  assert.deepEqual(downgradedStrip.contract.ambiguities.map(item => item.question), ['交付物用 Markdown 还是 JSON？'])
+})
+
+test('contract clarifications persist across revisions and stay visible to the verifier', () => {
+  const anchor = '把结果写成 JSON，并读回验证'
+  const contract = normalizeContract({
+    version: 1,
+    goalReading: '写 JSON 并读回',
+    doneDefinition: 'JSON 有效且读回成功',
+    requirements: [{ id: 'r1', quote: '把结果写成 JSON', statement: '写 JSON', evidenceNeeded: '文件内容', critical: true }],
+    clarifications: [
+      { id: 'contract-1', question: '写对象还是数组？', options: [{ label: 'JSON 对象' }, { label: 'JSON 数组' }], answer: 'JSON 对象' },
+      { id: 'contract-2', question: '空的？', answer: '' },
+    ],
+  })
+  assert.deepEqual(contract.clarifications, [{
+    id: 'contract-1',
+    question: '写对象还是数组？',
+    options: ['JSON 对象', 'JSON 数组'],
+    answer: 'JSON 对象',
+  }])
+  const merged = mergeClarifications(contract.clarifications, [
+    { id: 'contract-1', question: '写对象还是数组？', answer: 'JSON 对象' },
+    { id: 'contract-1', question: '需要缩进吗？', answer: '两空格' },
+  ])
+  assert.equal(merged.length, 2, 'same question+answer is deduped, a new pair is kept')
+  assert.equal(merged[1].question, '需要缩进吗？')
+  const normalized = normalizeClarifications([null, 'junk', { question: 'q', answer: ' 按 A 口径 ' }])
+  assert.deepEqual(normalized, [{ question: 'q', answer: '按 A 口径' }])
+
+  const input = buildVerifierInput({
+    anchor,
+    brief: '目标说明',
+    contract: { ...contract, clarifications: merged },
+    carried: [],
+    selfReport: '',
+    focus: '写 JSON',
+    acceptance: [],
+    todos: [],
+    removed: [],
+    history: [],
+    round: 1,
+    maxRounds: 8,
+    evidence: '已写文件',
+    artifacts: '',
+    checks: [],
+  })
+  assert.match(input, /用户已确认（合同歧义的正式回答/)
+  assert.match(input, /写对象还是数组？」→ 答：JSON 对象/)
+  assert.match(input, /需要缩进吗？」→ 答：两空格/)
+})
+
+test('a contract cannot list more blocking ambiguities than one question card can ask', () => {
+  const anchor = '把结果写成 JSON，并读回验证'
+  const base = {
+    version: 1,
+    goalReading: '写 JSON 并读回',
+    doneDefinition: 'JSON 有效且读回成功',
+    requirements: [{ id: 'r1', quote: '把结果写成 JSON', statement: '写 JSON', evidenceNeeded: '文件内容', critical: true }],
+  }
+  const blocking = (n) => Array.from({ length: n }, (_, index) => ({
+    text: `歧义 ${index + 1}`,
+    blocking: true,
+    question: `问题 ${index + 1}？`,
+  }))
+  const three = normalizeContract({ ...base, ambiguities: blocking(3) })
+  assert.equal(validateContract(three, anchor).valid, true, 'three blocking questions fit one card')
+  const four = normalizeContract({ ...base, ambiguities: blocking(4) })
+  const check = validateContract(four, anchor)
+  assert.equal(check.valid, false)
+  assert.ok(check.problems.some(item => item.code === 'CONTRACT_AMBIGUITY_BLOCKING_MAX'))
 })
 
 test('a contract ambiguity may carry 2–4 bounded options and bad shapes are rejected', () => {

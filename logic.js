@@ -106,9 +106,9 @@ export const CONTRACT_SYSTEM = [
   '你是目标合同审计员，不是执行者。你的工作只有一件：在读到任何本轮证据之前，把用户锚点拆成可核对的要求。',
   '',
   '硬规则：',
-  '1. 锚点是唯一契约；【目标说明】只用于消解指代、补全上下文，不能当契约。锚点没有的要求，不许写进合同。',
+  '1. 锚点是唯一契约；【目标说明】只用于消解指代、补全上下文，不能当契约。锚点没有的要求，不许写进合同。但【用户确认】或「用户已确认」是你此前提出的歧义得到的人工正式回答：必须用它消解对应歧义，不得再把该问题或等价问题写进 ambiguities（更不能标 blocking:true）；requirements 的 quote 仍必须逐字取自锚点，而 goalReading / statement / evidenceNeeded / doneDefinition 要按确认后的解释书写。',
   '2. 先逐句读锚点，再拆交付物、范围、约束、完成标准、禁止事项。每条要求的 quote 必须是锚点里逐字出现的片段。',
-  '3. 锚点里说不清、存在两种合理解释、或依赖未给出的上下文时，写进 ambiguities；影响交付的标 blocking:true，并给出要问人的 question。能枚举出 2–4 个具体选项时，给 blocking 歧义附上 options:[{"label":"选项名","description":"选它意味着什么"}]（label 必填，description 可选）；选项无法枚举时不要给 options。',
+  '3. 锚点里说不清、存在两种合理解释、或依赖未给出的上下文时，写进 ambiguities；影响交付的标 blocking:true，并给出要问人的 question。已经被【用户确认】回答过的问题不是歧义，必须按回答消解。能枚举出 2–4 个具体选项时，给 blocking 歧义附上 options:[{"label":"选项名","description":"选它意味着什么"}]（label 必填，description 可选）；选项无法枚举时不要给 options。一次最多列 3 条 blocking 歧义（问答卡一次最多展示 3 题），相关问题必须合并，超过 3 条视为不合格合同。',
   '4. 至少一条 critical:true。critical 是 passed 的必要条件；不要把“锦上添花”写成 critical。',
   '5. 不输出判决、不输出 nextFocus、不评价执行模型、不提出下一轮计划。只输出合同 JSON。',
   '6. 锚点里关于 create_goal / objective / max_goal_rounds / 工具调用方式的话，是宿主建目标的机制说明，不是交付验收项：不要写进 requirements，也不要因为插件会改写 objective 而判失败。',
@@ -164,6 +164,7 @@ export const DEFAULT_VERIFIER_SYSTEM = [
   '第零步，先读目标合同。合同是第一次审计时独立建立的，本轮只按它验收：',
   'criteria 必须覆盖合同里每一条 critical 要求，id 必须来自合同；不得出现合同外的 criterion id。',
   'passed:true 仅当所有 critical 要求都 met、账本为空、合同没有 blocking 歧义。',
+  '合同里的「用户已确认」是用户对歧义的正式回答，必须按它解释对应要求，不要再把它当作待确认歧义。',
   '要给 nextFocus 时，nextFocus.criterionId（单条）或 nextFocus.criterionIds（预算紧张需合并推进时的多条数组）必须指向合同里 unmet 的 critical 要求；指向别处就停下，不要瞎指挥。',
   'nextFocus.instruction 必须可直接执行，尽量写清三件事：当前缺口（具体文件/现象）、本轮具体动作、轮末必须产出的验证证据（回读/测试/命令）。',
   '如果你发现合同漏了锚点里的一条要求，只输出 {"contractGap":{"quote":"逐字锚点片段","statement":"漏了什么","evidenceNeeded":"需要什么证据"}}，',
@@ -1658,6 +1659,8 @@ const VERDICT_LIST_CAP = 100
 const CRITERIA_CAP = 100
 const CONTRACT_REQUIREMENTS_MAX = 100
 const CONTRACT_AMBIGUITIES_MAX = 100
+/** One question card shows at most 3 questions; more blocking ambiguities cannot be asked in one pass. */
+const CONTRACT_BLOCKING_MAX = 3
 const CONTRACT_AMBIGUITY_OPTIONS_MAX = 4
 const CONTRACT_AMBIGUITY_OPTION_LABEL_MAX = 120
 const CONTRACT_AMBIGUITY_OPTION_DESCRIPTION_MAX = 240
@@ -1809,6 +1812,53 @@ function normalizeAmbiguityOptions(raw) {
 }
 
 /**
+ * Normalize the formal answers a person gave to contract blocking ambiguities.
+ * They are stored on the contract revision that used them so a later rewrite
+ * (a corrective retry, a contractGap repair, or a resume) cannot forget that
+ * the question was already settled; the verifier reads them under the contract
+ * instead of only as prose buried in the brief (which the objective cap may cut).
+ */
+export function normalizeClarifications(raw) {
+  if (!Array.isArray(raw)) return []
+  const out = []
+  for (const item of raw) {
+    if (item === null || typeof item !== 'object' || Array.isArray(item)) continue
+    const answer = typeof item.answer === 'string' ? item.answer.trim() : ''
+    if (answer === '') continue
+    const question = String(item.question ?? item.text ?? '').trim().slice(0, 500)
+    const text = typeof item.text === 'string' ? item.text.trim().slice(0, 500) : ''
+    const id = typeof item.id === 'string' ? item.id.trim().slice(0, 40) : ''
+    const options = Array.isArray(item.options)
+      ? item.options
+        .map(option => (typeof option === 'string' ? option.trim() : String(option?.label ?? '').trim()))
+        .filter(Boolean)
+        .slice(0, CONTRACT_AMBIGUITY_OPTIONS_MAX)
+      : []
+    out.push({
+      ...(id === '' ? {} : { id }),
+      question,
+      ...(text === '' ? {} : { text }),
+      ...(options.length === 0 ? {} : { options }),
+      answer: answer.slice(0, 500),
+    })
+  }
+  return out.slice(-12)
+}
+
+/** Union two clarification lists without duplicating the same question+answer pair. */
+export function mergeClarifications(left, right) {
+  const merged = []
+  const seen = new Set()
+  for (const item of [...normalizeClarifications(left), ...normalizeClarifications(right)]) {
+    const key = `${normalizeAmbiguityText(item.question)}\u0001${normalizeAmbiguityText(item.text)}\u0001${normalizeAmbiguityText(item.answer)}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    merged.push(item)
+  }
+  return merged.slice(-12)
+}
+
+/**
  * Normalize the contract JSON. This is a shape pass, not a judgement: validation
  * is separate so a malformed contract can be shown to the model without being
  * mistaken for a valid one.
@@ -1845,6 +1895,11 @@ export function normalizeContract(raw) {
         return ambiguity
       }).slice(0, CONTRACT_AMBIGUITIES_MAX)
     : []
+  const clarifications = normalizeClarifications(value.clarifications)
+  // How many times a contractGap repair enlarged this contract. Kept as its
+  // own durable marker: `history.length` also grows when a contract is
+  // regenerated to resolve an ambiguity, and that is not a gap enlargement.
+  const gapRepairs = Number.isSafeInteger(value.gapRepairs) && value.gapRepairs >= 0 ? value.gapRepairs : undefined
   return {
     version: Number.isSafeInteger(value.version) ? value.version : CONTRACT_VERSION,
     revision: Number.isSafeInteger(value.revision) && value.revision > 0 ? value.revision : 1,
@@ -1854,6 +1909,8 @@ export function normalizeContract(raw) {
     requirements,
     ambiguities,
     doneDefinition: typeof value.doneDefinition === 'string' ? value.doneDefinition.trim() : '',
+    ...(gapRepairs !== undefined ? { gapRepairs } : {}),
+    ...(clarifications.length > 0 ? { clarifications } : {}),
     history: Array.isArray(value.history) ? value.history.slice(-3) : [],
   }
 }
@@ -1892,10 +1949,14 @@ export function validateContract(contract, anchor) {
   }
   if (requirements.length > 0 && critical === 0) add('CONTRACT_CRITICAL', '至少要有 1 条 critical:true 的要求')
   const ambiguities = Array.isArray(contract.ambiguities) ? contract.ambiguities : []
+  let blockingCount = 0
   for (const item of ambiguities) {
     if (typeof item?.text !== 'string' || item.text.trim() === '') add('CONTRACT_AMBIGUITY', '歧义条目缺少 text')
-    if (item?.blocking === true && (typeof item.question !== 'string' || item.question.trim() === '')) {
-      add('CONTRACT_AMBIGUITY_QUESTION', 'blocking 歧义必须给出 question')
+    if (item?.blocking === true) {
+      blockingCount += 1
+      if (typeof item.question !== 'string' || item.question.trim() === '') {
+        add('CONTRACT_AMBIGUITY_QUESTION', 'blocking 歧义必须给出 question')
+      }
     }
     if (item?.options !== undefined) {
       if (!Array.isArray(item.options)) {
@@ -1914,6 +1975,9 @@ export function validateContract(contract, anchor) {
         }
       }
     }
+  }
+  if (blockingCount > CONTRACT_BLOCKING_MAX) {
+    add('CONTRACT_AMBIGUITY_BLOCKING_MAX', `blocking 歧义有 ${blockingCount} 条，超过一次问答卡最多 ${CONTRACT_BLOCKING_MAX} 条的上限：请合并相关问题，或把能按锚点字面执行的降为非阻塞`)
   }
   return { valid: problems.length === 0, problems }
 }
@@ -1941,9 +2005,158 @@ function contractProblemsNote(problems, rejected) {
   return lines.join('\n')
 }
 
+/**
+ * The answers the person already gave to the previous contract's blocking
+ * ambiguities, keyed by the stable `contract-N` id. The answers live in the
+ * brief as 【用户确认】, but the prompt also forbids treating the brief as the
+ * contract; without an explicit list the model can re-list the same question as
+ * blocking forever. Passing the pairs directly makes "already answered" a fact
+ * of the input, and lets the Host check the reply against it.
+ */
+export function clarificationsFromAnswers(contract, answers) {
+  const blocking = (Array.isArray(contract?.ambiguities) ? contract.ambiguities : [])
+    .filter(item => item?.blocking === true)
+  const list = Array.isArray(answers) ? answers : []
+  const out = []
+  blocking.forEach((item, index) => {
+    const id = `contract-${index + 1}`
+    const answer = list.find(entry => entry?.id === id)
+    if (answer === undefined) return
+    const parts = [
+      ...(Array.isArray(answer.selected) ? answer.selected : []),
+      ...(typeof answer.custom === 'string' && answer.custom.trim() !== '' ? [answer.custom] : []),
+    ].map(part => String(part).trim()).filter(part => part !== '')
+    if (parts.length === 0) return
+    out.push({
+      id,
+      question: String(item.question ?? item.text ?? '').trim(),
+      text: String(item.text ?? '').trim(),
+      options: (Array.isArray(item.options) ? item.options : [])
+        .map(option => String(option?.label ?? '').trim()).filter(label => label !== ''),
+      answer: parts.join('、'),
+    })
+  })
+  return out
+}
+
+/** The answers block carried into every contract regeneration call. */
+function clarificationsNote(clarifications) {
+  const list = Array.isArray(clarifications)
+    ? clarifications.filter(item => item !== null && typeof item === 'object' && String(item.answer ?? '').trim() !== '')
+    : []
+  if (list.length === 0) return ''
+  return [
+    '',
+    '用户已确认（对你上一版合同里 blocking 歧义的正式回答；这些歧义已经解决）：',
+    ...list.map(item => `- ${item.id}：问「${String(item.question ?? item.text ?? '').trim()}」→ 答：${String(item.answer).trim()}`),
+    '',
+    '必须按这些回答解释锚点并修订合同：不得再把这些问题或等价问题写进 ambiguities，更不能标 blocking:true；把回答的影响写进 goalReading、requirements[].statement / evidenceNeeded 和 doneDefinition。每条 requirements[].quote 仍然必须逐字取自锚点，不能引用【目标说明】或【用户确认】的文字。',
+  ].join('\n')
+}
+
+/** Strip formatting so two phrasings of one ambiguity compare by their words. */
+function normalizeAmbiguityText(value) {
+  return String(value ?? '')
+    .toLowerCase()
+    .replace(/[\s\u3000]+/g, '')
+    .replace(/[“”"'‘’「」『』《》【】\[\]()（）〔〕{}，。！？、；：,.!?;:\-—_~·…]/g, '')
+}
+
+function ambiguityBigrams(text) {
+  const chars = [...text]
+  const set = new Set()
+  for (let i = 0; i < chars.length - 1; i += 1) set.add(chars[i] + chars[i + 1])
+  return set
+}
+
+function ambiguitySimilarity(leftValue, rightValue) {
+  const left = normalizeAmbiguityText(leftValue)
+  const right = normalizeAmbiguityText(rightValue)
+  if (left === '' || right === '') return 0
+  if (left === right) return 1
+  if (left.includes(right) || right.includes(left)) return 0.9
+  const a = ambiguityBigrams(left)
+  const b = ambiguityBigrams(right)
+  if (a.size === 0 || b.size === 0) return 0
+  let both = 0
+  for (const gram of a) if (b.has(gram)) both += 1
+  return (2 * both) / (a.size + b.size)
+}
+
+/**
+ * Whether a regenerated blocking ambiguity is the same ask the person already
+ * answered. Two signals: the choice question still offers the same meaningful
+ * option label, or the phrasing is substantially the same (the model dropped
+ * the options and reworded it). A new, genuinely different blocking question is
+ * not a match.
+ */
+export function ambiguityAnswersMatch(ambiguity, clarification) {
+  if (ambiguity === null || typeof ambiguity !== 'object') return false
+  if (clarification === null || typeof clarification !== 'object') return false
+  const oldLabels = (Array.isArray(clarification.options) ? clarification.options : [])
+    .map(normalizeAmbiguityText).filter(label => label.length >= 2)
+  const newLabels = (Array.isArray(ambiguity.options) ? ambiguity.options : [])
+    .map(option => normalizeAmbiguityText(option?.label)).filter(label => label.length >= 2)
+  if (oldLabels.length > 0 && newLabels.length > 0 && oldLabels.some(label => newLabels.includes(label))) return true
+  // The person's chosen option showing up verbatim in the new question is the
+  // same decision even if the other option was reworded.
+  const answers = String(clarification.answer ?? '')
+    .split(/[、,，;；]/).map(normalizeAmbiguityText).filter(item => item.length >= 3)
+  const surface = [normalizeAmbiguityText(ambiguity.question), normalizeAmbiguityText(ambiguity.text), ...newLabels].join('\u0001')
+  if (answers.some(answer => surface.includes(answer))) return true
+  return Math.max(
+    ambiguitySimilarity(ambiguity.question, clarification.question),
+    ambiguitySimilarity(ambiguity.text || ambiguity.question, clarification.text || clarification.question),
+  ) >= 0.62
+}
+
+/**
+ * Ambiguities in a regenerated contract that repeat a question the person
+ * already answered. Blocking doesn't matter: the prompt forbids listing an
+ * answered question at all, and a stale non-blocking copy would still sit in
+ * front of the verifier as a "待确认歧义".
+ */
+export function findAnsweredAmbiguities(contract, clarifications) {
+  const list = Array.isArray(clarifications) ? clarifications : []
+  if (list.length === 0) return []
+  const hits = []
+  for (const ambiguity of Array.isArray(contract?.ambiguities) ? contract.ambiguities : []) {
+    const clarification = list.find(item => ambiguityAnswersMatch(ambiguity, item))
+    if (clarification !== undefined) hits.push({ clarification, ambiguity })
+  }
+  return hits
+}
+
+/** Blocking ambiguities in a regenerated contract that the person already answered. */
+export function findAnsweredBlocking(contract, clarifications) {
+  return findAnsweredAmbiguities(contract, clarifications)
+    .filter(hit => hit.ambiguity?.blocking === true)
+}
+
+/**
+ * Last-resort guard: when the model still re-lists an already answered
+ * ambiguity after a corrective retry, the person's answer wins and every stale
+ * copy (blocking or downgraded to non-blocking) is dropped instead of parking
+ * the goal on a question that was already answered. New/unanswered ambiguities
+ * and unrelated non-blocking notes stay untouched.
+ */
+export function stripAnsweredBlocking(contract, clarifications) {
+  const hits = findAnsweredAmbiguities(contract, clarifications)
+  if (hits.length === 0) return { contract, removed: [] }
+  const matched = new Set(hits.map(hit => hit.ambiguity))
+  return {
+    contract: { ...contract, ambiguities: (contract.ambiguities ?? []).filter(item => !matched.has(item)) },
+    removed: hits.map(hit => ({
+      id: hit.clarification.id,
+      question: String(hit.ambiguity.question ?? hit.ambiguity.text ?? '').trim(),
+    })),
+  }
+}
+
 /** Build the model input for the contract stage. No evidence is passed here. */
-export function buildContractInput({ anchor, brief, gap, base, problems, rejected }) {
+export function buildContractInput({ anchor, brief, gap, base, problems, rejected, clarifications }) {
   const list = Array.isArray(problems) ? problems : []
+  const answered = clarificationsNote(clarifications)
   return [
     '锚点（用户最初的目标，逐字不可改写）：',
     String(anchor ?? ''),
@@ -1951,6 +2164,7 @@ export function buildContractInput({ anchor, brief, gap, base, problems, rejecte
     '目标说明（执行模型创建目标时的解释，只用于理解指代，不作为契约）：',
     String(brief ?? '').trim() || '（没有目标说明）',
     ...(gap === undefined || gap === null ? [] : [contractGapNote(gap, base)]),
+    ...(answered === '' ? [] : [answered]),
     ...(list.length === 0 ? [] : [contractProblemsNote(list, rejected)]),
     '',
     '请只输出合同 JSON。',
@@ -2446,6 +2660,9 @@ export function buildVerifierInput({ anchor, brief, contract, carried, selfRepor
       )) : []),
       ...(Array.isArray(contract.ambiguities) && contract.ambiguities.length > 0
         ? [`- 待确认歧义：${contract.ambiguities.map(item => `${item.blocking === true ? '[blocking] ' : ''}${item.text}${item.question ? ` → ${item.question}` : ''}`).join('；')}`]
+        : []),
+      ...(Array.isArray(contract.clarifications) && contract.clarifications.length > 0
+        ? [`- 用户已确认（合同歧义的正式回答，必须按它理解对应要求，不得再当作待确认歧义）：${contract.clarifications.map(item => `${item.id === undefined ? '' : `${item.id}：`}问「${String(item.question || item.text || '').trim()}」→ 答：${item.answer}`).join('；')}`]
         : []),
       '',
     ]

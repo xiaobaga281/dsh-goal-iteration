@@ -6,6 +6,18 @@
 
 ## 最近更新
 
+**2.34.5**
+
+- **问答与收尾边角漏洞补齐。** 补合同次数改为单独计数，回答过合同问题不再误占唯一一次补合同机会；合同问答中途生成失败停车时保留已经给出的确认；收口复验读文件/渲染期间暂停计时，避免读得久被误判证据不足；问题卡返回空批次或全空白答案按「未回答」处理；暂停时只改目标说明不再跳过你在聊天里给出的回答。
+
+**2.34.4**
+
+- **合同问答细节打磨。** 回答后重立合同若出现真正的新阻塞歧义，会在同一轮继续弹卡追问；留空没答的问题不重复追问并如实提示；没作答/超时/无法提问时暂停理由改为「合同歧义仍待确认」；你的确认随合同修订保存并在验收输入中明确展示（模型把已答问题降级成非阻塞歧义也会被清掉）；补合同补出阻塞歧义同样先走问答卡；单份合同最多列 3 条阻塞歧义。
+
+**2.34.3**
+
+- **回答过的歧义不再重问。** 问题卡的回答会明确交回模型并用于消解对应歧义；模型重立合同时若仍把同一个问题标成阻塞，会先带着「你已回答的内容」纠正一次，仍改不过来就删掉这条已解决的歧义继续验证，不再停车重复提问。
+
 **2.34.2**
 
 - **合同写错时先自动纠正一次，不再误报「验证器故障」。** 模型重立合同时若引用了锚点之外的文字（例如你的确认回答），插件会把具体问题和上一版合同回喂给同一模型改一次；连续两次不合格才停车，判决显示「合同未通过校验」并写明出错的要求，恢复后重新生成合同。
@@ -242,7 +254,7 @@ npm test      # node --test tests/{logic,artifacts,host,verdict,projection,clien
 npm run replay  # node tools/replay.mjs tests/fixtures/stream-park-resume.jsonl，按真实日志逐事件打印每行说什么
 ```
 
-336 条（2.34.0 在 2.33.0 的 300 条上新增 31 条，其中本轮 7 条；2.34.1 新增 2 条；2.34.2 新增 3 条；逐文件 `node` 实测：`logic` 91 / `artifacts` 53 / `host` 11 / `verdict` 107 / `projection` 24 / `client` 37 / `questions` 13，全部通过 / 0 失败）：前一轮 24 条覆盖真实宿主事件形状的 shell 退出标记、callId 证据关联与密钥过滤、PTC `tool/ptc-dispatch` 结果、CAS 跳过交回轮次、`enabled:false` 完整停用、提问优先的四个出口（合同歧义先问、判据异议先问、理由里的疑问先问、未回答则停车并写明）、证据缺口被明确接受后完成、拒绝或含糊回答则停车、旧宿主忽略 `timeoutMs` 时超时仍按「问过没答」处理、`questions.js` / `sidecar.js` 的单元测试、停车出口结构断言（`ctx.goals.pause` 只出现一处且位于 `parkGoal` 内）；本轮 7 条覆盖判决 `question` 字段的提示词与归一化、显式 `question` 优先与收紧的启发式回退、合同歧义 `options` 的提示词／保留／拒绝坏形状／映射进问题卡、`askUserMax` 默认 3（loader schema 与 `resolveConfig` 两处）、合同歧义与判据异议共用 `questionParkVerdict` 的结构断言，以及 blocking 歧义按独立问题卡提问的端到端用例：`logic` 纯函数（含 2.31 新增：非首轮 `/goal` 不劫持旧聊天、多轮回指续写与 `findHumanMessagesAfter`、证据尾优先截断与 PTC 采集、`citedPaths` 排除中文引号/方括号、`nextFocus.criterionIds` 多条款合并、`contractAcceptance` 实时状态标记、大条款产物改动且账本缩减时的停滞豁免，以及原有全套六段式/锚点/合同/门禁/回归/停滞测试）、`artifacts` 产物审计（含 2.31 新增：`str_replace_editor(view)` 归读、写入后执行校验脚本回读与非零退出拒绝、裸中文文件名识别、`.pptx`/`.xlsx` OOXML 解析与自闭合 XML 标签容错、显式删除临时脚本解绑 `relevant`、`workspaceChangedFiles` 静默脚本追踪、`readArtifactSlice` 行号与关键词定位、`visionCapable` / `officeRenderCapable` 视觉读取通过门，以及原有全套写入/回读/stale/missing/DOCX/sidecar 测试）、`host` 装配与守卫、`verdict` 判决全分支（含 2.31 新增：合同阻塞歧义澄清解死锁、人工 `/goal edit` 锚点同步、closure 合同与引文防穿透、`runMaintenance` 中止信号联动、主验证器 `max-tokens` 8192 扩容重试、未通过理由缺失路径不误报、多模态图片与 `officeKit` PDF/PPTX 视觉渲染端到端链路、大文档与单页超大 PDF 自动降级、不支持图片格式防空转收口、路由回退重建 `toolkit`，以及原有全套回退/收口/合同/回归/停滞测试）、`projection` 投影（含 480 字判决上限、显式 200 上限及合同/证据停车归一化验证）、`client` 浏览器半契约（含 2.32.1 新增：历史静态行 `data-settled` 防重播、实时多状态双层节点与手风琴抽屉开关卸载、纯 GPU 样式校验，及两轮 `create_goal` 完成行 `共 2 轮` 副标题、暂停/故障行 `目标已暂停` 与 `create_goal` 首轮暂停展示验证）。2.33.0 新增覆盖：`active+disarmed` 守卫与破轮末停车、`parseObjective` 严格模式与锚点内标记、清单上限只裁摘录 / 忽略目录收窄 / 跨轮删除、密钥正则与 diff/证据/摘录统一过滤、截断判决 8192 扩容、工具循环超时不计入路由熔断、`size+mtime` 哈希复用、OOXML 线性预剪、100 条上限与 `CONTRACT_TOO_MANY`、账本溢出保留、锚点超预算停车、不可信数据围栏、显式人工确认与仅 image、`previous` 历史行、目录载荷形状校验、`quoteAnchor` 同页与最小长度、manifest `.bak` 与行寻址。2.34.2 新增覆盖：合同校验失败回喂问题后同路由重试一次并成功、连续两次不合格按 `contract` 判决停车并给出可读理由、`buildContractInput` 的问题反馈块，以及 `contract` 判决词的往返与投影。
+346 条（2.34.0 在 2.33.0 的 300 条上新增 31 条，其中本轮 7 条；2.34.1 新增 2 条；2.34.2 新增 3 条；2.34.3 新增 3 条；2.34.4 新增 5 条；2.34.5 新增 2 条；逐文件 `node` 实测：`logic` 94 / `artifacts` 53 / `host` 11 / `verdict` 114 / `projection` 24 / `client` 37 / `questions` 13，全部通过 / 0 失败）：前一轮 24 条覆盖真实宿主事件形状的 shell 退出标记、callId 证据关联与密钥过滤、PTC `tool/ptc-dispatch` 结果、CAS 跳过交回轮次、`enabled:false` 完整停用、提问优先的四个出口（合同歧义先问、判据异议先问、理由里的疑问先问、未回答则停车并写明）、证据缺口被明确接受后完成、拒绝或含糊回答则停车、旧宿主忽略 `timeoutMs` 时超时仍按「问过没答」处理、`questions.js` / `sidecar.js` 的单元测试、停车出口结构断言（`ctx.goals.pause` 只出现一处且位于 `parkGoal` 内）；本轮 7 条覆盖判决 `question` 字段的提示词与归一化、显式 `question` 优先与收紧的启发式回退、合同歧义 `options` 的提示词／保留／拒绝坏形状／映射进问题卡、`askUserMax` 默认 3（loader schema 与 `resolveConfig` 两处）、合同歧义与判据异议共用 `questionParkVerdict` 的结构断言，以及 blocking 歧义按独立问题卡提问的端到端用例：`logic` 纯函数（含 2.31 新增：非首轮 `/goal` 不劫持旧聊天、多轮回指续写与 `findHumanMessagesAfter`、证据尾优先截断与 PTC 采集、`citedPaths` 排除中文引号/方括号、`nextFocus.criterionIds` 多条款合并、`contractAcceptance` 实时状态标记、大条款产物改动且账本缩减时的停滞豁免，以及原有全套六段式/锚点/合同/门禁/回归/停滞测试）、`artifacts` 产物审计（含 2.31 新增：`str_replace_editor(view)` 归读、写入后执行校验脚本回读与非零退出拒绝、裸中文文件名识别、`.pptx`/`.xlsx` OOXML 解析与自闭合 XML 标签容错、显式删除临时脚本解绑 `relevant`、`workspaceChangedFiles` 静默脚本追踪、`readArtifactSlice` 行号与关键词定位、`visionCapable` / `officeRenderCapable` 视觉读取通过门，以及原有全套写入/回读/stale/missing/DOCX/sidecar 测试）、`host` 装配与守卫、`verdict` 判决全分支（含 2.31 新增：合同阻塞歧义澄清解死锁、人工 `/goal edit` 锚点同步、closure 合同与引文防穿透、`runMaintenance` 中止信号联动、主验证器 `max-tokens` 8192 扩容重试、未通过理由缺失路径不误报、多模态图片与 `officeKit` PDF/PPTX 视觉渲染端到端链路、大文档与单页超大 PDF 自动降级、不支持图片格式防空转收口、路由回退重建 `toolkit`，以及原有全套回退/收口/合同/回归/停滞测试）、`projection` 投影（含 480 字判决上限、显式 200 上限及合同/证据停车归一化验证）、`client` 浏览器半契约（含 2.32.1 新增：历史静态行 `data-settled` 防重播、实时多状态双层节点与手风琴抽屉开关卸载、纯 GPU 样式校验，及两轮 `create_goal` 完成行 `共 2 轮` 副标题、暂停/故障行 `目标已暂停` 与 `create_goal` 首轮暂停展示验证）。2.33.0 新增覆盖：`active+disarmed` 守卫与破轮末停车、`parseObjective` 严格模式与锚点内标记、清单上限只裁摘录 / 忽略目录收窄 / 跨轮删除、密钥正则与 diff/证据/摘录统一过滤、截断判决 8192 扩容、工具循环超时不计入路由熔断、`size+mtime` 哈希复用、OOXML 线性预剪、100 条上限与 `CONTRACT_TOO_MANY`、账本溢出保留、锚点超预算停车、不可信数据围栏、显式人工确认与仅 image、`previous` 历史行、目录载荷形状校验、`quoteAnchor` 同页与最小长度、manifest `.bak` 与行寻址。2.34.2 新增覆盖：合同校验失败回喂问题后同路由重试一次并成功、连续两次不合格按 `contract` 判决停车并给出可读理由、`buildContractInput` 的问题反馈块，以及 `contract` 判决词的往返与投影。2.34.3 新增覆盖：问题卡回答作为显式「用户已确认」块传入重立合同、重立合同重复已答 blocking 歧义会被识别并回喂纠正、模型两次都重复时删掉该已解决歧义继续验证，以及真正的新阻塞歧义不被误删。2.34.4 新增覆盖：确认随合同版本保存并在验收输入中展示、阻塞歧义上限 3 条校验、回答后出现的新阻塞歧义在同一轮追问、部分作答（留空）不重复追问并正确提示「你未回答的歧义仍待确认」、补合同（contractGap）补出的阻塞歧义先走问答卡；同时已答问题被模型降级为非阻塞歧义也会在兜底时清掉。2.34.5 新增覆盖：回答合同歧义不消耗唯一一次补合同机会（合同显式 `gapRepairs` 计数）、合同问答中途第二次生成失败时停车目标与磁盘合同仍保留第一条已答确认；并扩展问答卡空批次/全空白答案按跳过处理、`normalizeAskAnswers` 裁剪空白答案的断言。
 
 ## 兼容
 

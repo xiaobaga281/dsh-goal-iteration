@@ -63,6 +63,10 @@ test('answers are trimmed to the model-facing fields and skips are recognisable'
   ] })
   assert.deepEqual(answers, [{ id: 'q1', selected: ['A'], custom: '补充' }, { id: 'q2', selected: [] }])
   assert.equal(normalizeAskAnswers({}), undefined)
+  assert.deepEqual(normalizeAskAnswers({ answers: [
+    { id: 'q1', selected: [' A ', '  '], custom: '  补充  ' },
+    { id: 'q2', selected: ['  '], custom: '   ' },
+  ] }), [{ id: 'q1', selected: ['A'], custom: '补充' }, { id: 'q2', selected: [] }])
   assert.equal(answersAreSkipped([{ id: 'q', selected: [] }]), true)
   assert.equal(answersAreSkipped([{ id: 'q', selected: [], custom: '' }]), true)
   assert.equal(answersAreSkipped([{ id: 'q', selected: ['A'] }]), false)
@@ -239,6 +243,14 @@ test('ask session reports skip, timeout and failure without throwing', async () 
 
   const empty = await make(async () => ({})).askForDoubt({ id: 'q', question: '?' })
   assert.equal(empty.status, 'failed')
+
+  // An empty answer batch or whitespace-only answers are a skip, not an
+  // "answered" turn that leaves the caller with no usable answer.
+  const emptyBatch = await make(async () => ({ answers: [] })).askForDoubt({ id: 'q', question: '?' })
+  assert.equal(emptyBatch.status, 'skipped')
+  const blank = await make(async () => ({ answers: [{ id: 'q', selected: ['  '], custom: '   ' }] }))
+    .askForDoubt({ id: 'q', question: '?' })
+  assert.equal(blank.status, 'skipped')
 
   // Without a usable question box nothing is offered and nothing is thrown.
   const none = createAskSession({ ask: undefined, agent: {}, askMax: 2 })

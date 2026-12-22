@@ -487,6 +487,95 @@ test('a contract cut off by the token ceiling is retried before the goal is park
   assert.equal(h.state.goal.phase, 'complete', 'the retried contract is accepted')
 })
 
+test('answering a contract ambiguity does not consume the one contractGap repair', async () => {
+  const asks = []
+  let contracts = 0
+  let verdicts = 0
+  const blocked = JSON.parse(contractReply(ANCHOR))
+  blocked.ambiguities = [{
+    text: '本轮范围未定',
+    blocking: true,
+    question: '12 个指标本轮全接，还是只接一半？',
+    options: [{ label: '全部接上' }, { label: '只接一半' }],
+  }]
+  const h = harness({
+    events: makeEvents(1, 1),
+    userQuestions: {
+      async ask(request) {
+        asks.push(request)
+        return { answers: [{ id: request.questions[0].id, selected: ['全部接上'] }] }
+      },
+    },
+    contract: (input) => {
+      contracts += 1
+      if (contracts === 1) return JSON.stringify(blocked)
+      if (contracts === 3) return contractWith(input, ['c1', 'c2'])
+      return contractReply(input)
+    },
+    reply: () => {
+      verdicts += 1
+      if (verdicts === 1) {
+        return JSON.stringify({ contractGap: { quote: HIT, statement: '合同漏了回读验证', evidenceNeeded: '回读记录' } })
+      }
+      return JSON.stringify({
+        passed: true,
+        reason: '全部接上并核对',
+        anchorHits: [HIT],
+        criteria: [
+          { id: 'c1', status: 'met', critical: true },
+          { id: 'c2', status: 'met', critical: true },
+        ],
+        left: [],
+      })
+    },
+  })
+  await runTurn(h)
+  assert.equal(asks.length, 1, 'the ambiguity is asked once and answered')
+  assert.equal(contracts, 3, 'initial contract, post-answer revision, and the gap repair')
+  assert.equal(verdicts, 2, 'the gap is not a verdict')
+  assert.equal(h.state.goal.phase, 'complete', 'the later gap repair is not mistaken for a repeated gap')
+})
+
+test('a failure after an earlier contract answer keeps that resolved answer in the parked objective', async () => {
+  const asks = []
+  let contracts = 0
+  const base = JSON.parse(contractReply(ANCHOR))
+  const first = {
+    text: '只给建议还是直接改',
+    blocking: true,
+    question: '本轮要的是优化建议还是直接实施改动？',
+    options: [{ label: '只给优化建议' }, { label: '直接实施优化' }],
+  }
+  const second = { text: '范围未定', blocking: true, question: '只做性能还是性能与稳定性？' }
+  const h = harness({
+    events: makeEvents(1, 1),
+    userQuestions: {
+      async ask(request) {
+        asks.push(request)
+        if (asks.length === 1) return { answers: [{ id: request.questions[0].id, selected: ['只给优化建议'] }] }
+        return { answers: [{ id: request.questions[0].id, custom: '性能与稳定性' }] }
+      },
+    },
+    contract: () => {
+      contracts += 1
+      if (contracts === 1) return JSON.stringify({ ...base, ambiguities: [first] })
+      if (contracts === 2) return JSON.stringify({ ...base, ambiguities: [second] })
+      // The regeneration after the second answer stays invalid through its retry.
+      return JSON.stringify({ version: 1 })
+    },
+    reply: JSON.stringify({ passed: true, reason: '不该到这里', anchorHits: [HIT] }),
+  })
+  await runTurn(h)
+  assert.equal(asks.length, 2)
+  assert.equal(h.state.goal.phase, 'paused')
+  assert.match(h.state.goal.objective, /目标合同未通过校验/)
+  assert.match(h.state.goal.objective, /只给优化建议/, 'the first answered clarification survives the later failure')
+  const stored = JSON.parse(readFileSync(join(process.env.DSH_GOAL_ITERATION_HOME, 'goal-iteration-contracts', 's1__goal-1.json'), 'utf8'))
+  assert.equal(stored.revision, 2, 'the contract revision that already used the first answer remains on disk')
+  assert.equal(stored.clarifications.length, 1)
+  assert.match(stored.clarifications[0].answer, /只给优化建议/)
+})
+
 test('a contract gap is repaired at most once per anchor', async () => {
   let contractCalls = 0
   const grown = JSON.parse(contractReply(ANCHOR))
@@ -562,6 +651,8 @@ test('blocking contract ambiguities ask the user as independent questions, then 
   assert.match(written, /请确认 12 个指标的口径/)
   assert.match(written, /本轮只交接入说明，还是同时交看板？/)
   assert.match(written, /跳过了全部问题/)
+  assert.match(written, /合同歧义仍待确认/)
+  assert.doesNotMatch(written, /重立合同后该歧义仍在/, 'nothing was regenerated when the user did not answer')
 })
 
 test('a contract ambiguity the user answers regenerates the contract and continues the audit', async () => {
@@ -667,6 +758,211 @@ test('a contract that stays invalid after the retry parks as 合同未通过校�
   assert.equal(written?.verdict?.reason, '合同未通过校验：要求 r5 的 quote 不在锚点里')
   assert.match(h.state.goal.objective, /（目标合同未通过校验：/)
   assert.match(h.state.goal.objective, /恢复后会重新生成合同/)
+})
+
+test('an answered ambiguity that the regenerated contract repeats is corrected with explicit feedback', async () => {
+  const contractCalls = []
+  const base = {
+    version: 1,
+    goalReading: ANCHOR,
+    doneDefinition: '完成',
+    requirements: [{ id: 'c1', quote: HIT, statement: '接上指标', evidenceNeeded: '证据', critical: true }],
+  }
+  const stale = {
+    text: '只给建议还是直接改',
+    blocking: true,
+    question: '本轮要的是优化建议还是直接实施改动？',
+    options: [{ label: '只给优化建议', description: '只给建议' }, { label: '直接实施优化' }],
+  }
+  const h = harness({
+    events: makeEvents(1, 1),
+    userQuestions: {
+      async ask(request) {
+        return { answers: [{ id: request.questions[0].id, selected: ['只给优化建议'] }] }
+      },
+    },
+    contract: (input) => {
+      contractCalls.push(input)
+      if (contractCalls.length === 1) return JSON.stringify({ ...base, ambiguities: [stale] })
+      if (contractCalls.length === 2) {
+        return JSON.stringify({
+          ...base,
+          ambiguities: [{
+            ...stale,
+            question: '本轮要的是只给下一版本的优化建议，还是直接实施下一版本的优化改动？',
+            options: [{ label: '只给优化建议' }, { label: '直接实施优化' }],
+          }],
+        })
+      }
+      return JSON.stringify({ ...base, ambiguities: [] })
+    },
+    reply: JSON.stringify({ passed: true, reason: '给出建议，已完成', anchorHits: [HIT], criteria: [{ id: 'c1', status: 'met', critical: true }], left: [] }),
+  })
+  await runTurn(h)
+  assert.equal(contractCalls.length, 3, 'the repeated ambiguity triggers one corrective retry')
+  assert.match(contractCalls[1], /用户已确认/)
+  assert.match(contractCalls[1], /contract-1：问「本轮要的是优化建议还是直接实施改动？」→ 答：只给优化建议/)
+  assert.match(contractCalls[2], /用户已回答 contract-1「只给优化建议」/)
+  assert.match(contractCalls[2], /不得再问用户/)
+  assert.equal(h.state.goal.phase, 'complete', 'the corrected contract unblocks the audit')
+})
+
+test('a stubborn repeat of an answered ambiguity is dropped instead of parking the goal', async () => {
+  let contractCalls = 0
+  const stale = {
+    text: '只给建议还是直接改',
+    blocking: true,
+    question: '本轮要的是优化建议还是直接实施改动？',
+    options: [{ label: '只给优化建议' }, { label: '直接实施优化' }],
+  }
+  const contract = JSON.stringify({
+    version: 1,
+    goalReading: ANCHOR,
+    doneDefinition: '完成',
+    requirements: [{ id: 'c1', quote: HIT, statement: '接上指标', evidenceNeeded: '证据', critical: true }],
+    ambiguities: [stale],
+  })
+  const h = harness({
+    events: makeEvents(1, 1),
+    userQuestions: {
+      async ask(request) {
+        return { answers: [{ id: request.questions[0].id, selected: ['只给优化建议'] }] }
+      },
+    },
+    contract: () => {
+      contractCalls += 1
+      return contract
+    },
+    reply: JSON.stringify({ passed: true, reason: '给出建议，已完成', anchorHits: [HIT], criteria: [{ id: 'c1', status: 'met', critical: true }], left: [] }),
+  })
+  await runTurn(h)
+  assert.equal(contractCalls, 3, 'initial contract, regeneration and one corrective retry')
+  assert.equal(h.state.goal.phase, 'complete', 'the answered question is not asked again via a park')
+  assert.equal(h.state.input.includes('只给优化建议'), true)
+})
+
+test('a new blocking ambiguity surfaced after the answer is asked in the same card flow', async () => {
+  const asks = []
+  const contractCalls = []
+  const base = {
+    version: 1,
+    goalReading: ANCHOR,
+    doneDefinition: '完成',
+    requirements: [{ id: 'c1', quote: HIT, statement: '接上指标', evidenceNeeded: '证据', critical: true }],
+  }
+  const first = {
+    text: '只给建议还是直接改',
+    blocking: true,
+    question: '本轮要的是优化建议还是直接实施改动？',
+    options: [{ label: '只给优化建议' }, { label: '直接实施优化' }],
+  }
+  const second = { text: '优化范围未定', blocking: true, question: '优化范围是性能还是稳定性？' }
+  const h = harness({
+    events: makeEvents(1, 1),
+    userQuestions: {
+      async ask(request) {
+        asks.push(request)
+        if (asks.length === 1) {
+          return { answers: [{ id: request.questions[0].id, selected: ['只给优化建议'] }] }
+        }
+        return { answers: [{ id: request.questions[0].id, custom: '只做性能与稳定性' }] }
+      },
+    },
+    contract: (input) => {
+      contractCalls.push(input)
+      if (contractCalls.length === 1) return JSON.stringify({ ...base, ambiguities: [first] })
+      if (contractCalls.length === 2) return JSON.stringify({ ...base, ambiguities: [second] })
+      return JSON.stringify({ ...base, ambiguities: [] })
+    },
+    reply: JSON.stringify({ passed: true, reason: '已给出优化建议', anchorHits: [HIT], criteria: [{ id: 'c1', status: 'met', critical: true }], left: [] }),
+  })
+  await runTurn(h)
+  assert.equal(asks.length, 2, 'the fresh ambiguity is asked immediately instead of parking after the first answer')
+  assert.match(asks[1].questions[0].question, /优化范围是性能还是稳定性/)
+  assert.equal(contractCalls.length, 3, 'the contract is regenerated after each answer')
+  assert.match(contractCalls[2], /只给优化建议/)
+  assert.match(contractCalls[2], /只做性能与稳定性/)
+  assert.match(contractCalls[2], /用户已确认/)
+  assert.equal(h.state.goal.phase, 'complete')
+  assert.match(h.state.input, /用户已确认（合同歧义的正式回答/)
+  assert.match(h.state.input, /只做性能与稳定性/)
+})
+
+test('a partially answered contract card parks for the unanswered ambiguity without re-asking it', async () => {
+  const asks = []
+  let contractCalls = 0
+  const base = {
+    version: 1,
+    goalReading: ANCHOR,
+    doneDefinition: '完成',
+    requirements: [{ id: 'c1', quote: HIT, statement: '接上指标', evidenceNeeded: '证据', critical: true }],
+  }
+  const first = {
+    text: '指标口径未定',
+    blocking: true,
+    question: '12 个指标按哪种口径？',
+    options: [{ label: '统一口径' }, { label: '各部门口径' }],
+  }
+  const second = { text: '交付范围未定', blocking: true, question: '本轮只交接入说明，还是同时交看板？' }
+  const h = harness({
+    events: makeEvents(1, 1),
+    userQuestions: {
+      async ask(request) {
+        asks.push(request)
+        return { answers: [{ id: 'contract-1', selected: ['统一口径'] }] }
+      },
+    },
+    contract: () => {
+      contractCalls += 1
+      if (contractCalls === 1) return JSON.stringify({ ...base, ambiguities: [first, second] })
+      return JSON.stringify({ ...base, ambiguities: [second] })
+    },
+    reply: JSON.stringify({ passed: true, reason: '不该到这里', anchorHits: [HIT] }),
+  })
+  await runTurn(h)
+  assert.equal(asks.length, 1, 'the skipped question is not immediately asked again')
+  assert.equal(contractCalls, 2, 'the partial answer still regenerates the contract once')
+  assert.equal(h.state.goal.phase, 'paused')
+  assert.match(h.state.goal.objective, /你未回答的歧义仍待确认/)
+  assert.doesNotMatch(h.state.goal.objective, /重立合同后该歧义仍在/)
+  assert.equal(h.state.input, '', 'the verifier is not called while a blocking ambiguity remains')
+})
+
+test('a blocking ambiguity surfaced by a contractGap repair is asked before parking', async () => {
+  const asks = []
+  let contracts = 0
+  let verdicts = 0
+  const second = { text: '补充范围未定', blocking: true, question: '补充要求是否也纳入本轮？' }
+  const h = harness({
+    events: makeEvents(1, 1),
+    userQuestions: {
+      async ask(request) {
+        asks.push(request)
+        return { answers: [{ id: request.questions[0].id, custom: '只补最终回答' }] }
+      },
+    },
+    contract: (input) => {
+      contracts += 1
+      const base = JSON.parse(contractReply(input))
+      if (contracts === 2) return JSON.stringify({ ...base, ambiguities: [second] })
+      return JSON.stringify(base)
+    },
+    reply: () => {
+      verdicts += 1
+      if (verdicts === 1) {
+        return JSON.stringify({ contractGap: { quote: HIT, statement: '漏了回读证据', evidenceNeeded: '回读记录' } })
+      }
+      return JSON.stringify({ passed: true, reason: '证据齐全', anchorHits: [HIT], criteria: [{ id: 'c1', status: 'met', critical: true }], left: [] })
+    },
+  })
+  await runTurn(h)
+  assert.equal(asks.length, 1, 'the gap repair asks its blocking ambiguity through the card')
+  assert.match(asks[0].questions[0].question, /补充要求是否也纳入本轮/)
+  assert.equal(contracts, 3, 'initial contract, gap repair and the post-answer regeneration')
+  assert.equal(verdicts, 2, 'the verifier is re-asked after the regenerated contract')
+  assert.equal(h.state.goal.phase, 'complete')
+  assert.match(h.state.input, /用户已确认（合同歧义的正式回答/)
+  assert.match(h.state.input, /只补最终回答/)
 })
 
 test('a passing verdict completes the goal and never asks for another round', async () => {

@@ -100,11 +100,16 @@ export function normalizeAskAnswers(value) {
     const id = typeof item.id === 'string' ? item.id.trim() : ''
     if (id === '') continue
     const selected = Array.isArray(item.selected)
-      ? item.selected.filter(choice => typeof choice === 'string').slice(0, 8)
+      ? item.selected
+        .filter(choice => typeof choice === 'string')
+        .map(choice => choice.trim())
+        .filter(choice => choice !== '')
+        .slice(0, 8)
       : []
     const answer = { id, selected }
-    if (typeof item.custom === 'string' && item.custom !== '') {
-      answer.custom = item.custom.slice(0, 2000)
+    const custom = typeof item.custom === 'string' ? item.custom.trim() : ''
+    if (custom !== '') {
+      answer.custom = custom.slice(0, 2000)
     }
     answers.push(answer)
   }
@@ -320,7 +325,10 @@ export function createAskSession({
         ids: built.questions.map(question => question.id),
         answers: answers.map(answer => ({ id: answer.id, selected: answer.selected.length, custom: answer.custom !== undefined })),
       })
-      if (answersAreSkipped(answers)) {
+      // An empty batch is not an answer: a Host that returns `answers: []`
+      // (card dismissed without entries) must read as skipped, not as an
+      // "answered" turn with nothing in it that then loops the verifier.
+      if (answers.length === 0 || answersAreSkipped(answers)) {
         return { status: 'skipped', answers }
       }
       return { status: 'answered', answers }
