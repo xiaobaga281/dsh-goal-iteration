@@ -25,6 +25,12 @@ window.__ModuleLoader__.load({
     const { memo, useCallback, useEffect, useMemo, useState } = React
 
     const NS = 'goalIteration'
+    // A soft, balanced ease: no dead start (the 0-velocity material curve read
+// as sticky), no front-loaded snap (the fast-start curve read as hard), and
+// a longer gliding tail so the panel settles instead of stopping abruptly.
+    const DRAWER_OPEN_MS = 400
+    const DRAWER_CLOSE_MS = 320
+    const DRAWER_EASE = 'cubic-bezier(0.25, 0.1, 0.25, 1)'
     const zh = {
       'label.iterating': '目标自迭代',
       'label.done': '目标已迭代',
@@ -193,7 +199,11 @@ window.__ModuleLoader__.load({
       // box is exactly as wide as the words look — the rules on either side end
       // up the same distance from them. Avoid filter blur/drop-shadow during
       // transitions so long conversation scrolls stay on GPU compositor layers.
-      `.${P}t{grid-area:1/1;display:block;letter-spacing:.34em;margin-right:-.34em;`,
+      // A clipped-text gradient only paints inside this box. With line-height 1 the
+// box is narrower than CJK glyph ink, so descenders/bottom strokes fall outside
+// the painted background and vanish. The taller line box stays centered in the
+// 32px row and gives the `background-clip:text` sweep the full glyph height.
+      `.${P}t{grid-area:1/1;display:block;line-height:1.5;letter-spacing:.34em;margin-right:-.34em;`,
       `transition:opacity .3s cubic-bezier(.22,.8,.24,1),`,
       `transform .34s cubic-bezier(.22,.8,.24,1)}`,
       `.${P}t.${P}nxt{opacity:0;transform:translateY(5px);`,
@@ -264,7 +274,7 @@ window.__ModuleLoader__.load({
       // Its hierarchy comes from being a size down and tracked out, not from
       // being dimmed twice: a 10.5px sentence at 3.7:1 × .72 is unreadable.
       `.${P}sub{flex:0 0 auto;color:var(--gi-label-secondary);font-size:10.5px;`,
-      `letter-spacing:.06em;margin-left:-6px}`,
+      `line-height:1.5;letter-spacing:.06em;margin-left:-6px}`,
       `.${P}box[data-from-live] .${P}row[data-complete] .${P}sub:not(.${P}ghost){animation:${P}subin .32s cubic-bezier(.22,1,.36,1) .12s both}`,
       // Ends at full opacity: `fill: both` would otherwise leave the settled
       // sentence permanently dimmed to whatever the last keyframe said.
@@ -715,29 +725,11 @@ window.__ModuleLoader__.load({
         closeTimer: null,
         drawerEl: null,
         drawerAnim: null,
-        drawerRaf: null,
       })
       const stopDrawerAnim = useCallback(() => {
-        if (motion.drawerRaf !== null && typeof cancelAnimationFrame === 'function') {
-          cancelAnimationFrame(motion.drawerRaf)
-          motion.drawerRaf = null
-        }
         if (motion.drawerAnim !== null) {
           try { motion.drawerAnim.cancel() } catch { /* already finished */ }
           motion.drawerAnim = null
-        }
-      }, [motion])
-      const playOnNextFrame = useCallback((anim) => {
-        // Align WAAPI t=0 with the first freshly painted vsync so React commit
-        // and scrollHeight measurement never eat the opening frames of the curve.
-        if (typeof anim.pause === 'function' && typeof anim.play === 'function'
-          && typeof requestAnimationFrame === 'function') {
-          anim.pause()
-          anim.currentTime = 0
-          motion.drawerRaf = requestAnimationFrame(() => {
-            motion.drawerRaf = null
-            if (motion.drawerAnim === anim) anim.play()
-          })
         }
       }, [motion])
       const finishClose = useCallback(() => {
@@ -745,17 +737,13 @@ window.__ModuleLoader__.load({
           clearTimeout(motion.closeTimer)
           motion.closeTimer = null
         }
-        if (motion.drawerRaf !== null && typeof cancelAnimationFrame === 'function') {
-          cancelAnimationFrame(motion.drawerRaf)
-          motion.drawerRaf = null
-        }
-        // Cancel the paused/fill:both animation before dropping the reference:
-        // the 340ms fallback exists for a backgrounded tab where rAF/onfinish
-        // never fires, and a bare null would leave that animation alive while
-        // the unmount cleanup can no longer find it.
-        stopDrawerAnim()
+        // Do not cancel the close animation before React removes the drawer:
+        // its `fill: 'both'` holds the element at height 0 / opacity 0 while
+        // unmounting. Canceling first drops that fill and snaps the full panel
+        // back for a frame (the collapse "pop/flash"). The unmount clears the
+        // animation in drawerRef(null) / cleanup after the node is gone.
         setClosing(false)
-      }, [motion, stopDrawerAnim])
+      }, [motion])
       const animateDrawerOpen = useCallback((el, fromHeight = 0, fromOpacity = 0) => {
         if (el === null || prefersReducedMotion() || typeof el.animate !== 'function') return
         const target = el.scrollHeight
@@ -766,14 +754,13 @@ window.__ModuleLoader__.load({
             { height: `${fromHeight}px`, opacity: fromOpacity },
             { height: `${target}px`, opacity: 1 },
           ],
-          { duration: 260, easing: 'cubic-bezier(0.4, 0, 0.2, 1)', fill: 'backwards' },
+          { duration: DRAWER_OPEN_MS, easing: DRAWER_EASE, fill: 'both' },
         )
         motion.drawerAnim = anim
         const clear = () => { if (motion.drawerAnim === anim) motion.drawerAnim = null }
         anim.onfinish = clear
         anim.oncancel = clear
-        playOnNextFrame(anim)
-      }, [motion, stopDrawerAnim, playOnNextFrame])
+      }, [motion, stopDrawerAnim])
       const drawerRef = useCallback((el) => {
         if (el === null) {
           stopDrawerAnim()
@@ -821,19 +808,21 @@ window.__ModuleLoader__.load({
                 { height: `${curHeight}px`, opacity: curOpacity },
                 { height: '0px', opacity: 0 },
               ],
-              { duration: 220, easing: 'cubic-bezier(0.4, 0, 0.2, 1)', fill: 'both' },
+              { duration: DRAWER_CLOSE_MS, easing: DRAWER_EASE, fill: 'both' },
             )
             motion.drawerAnim = anim
             anim.onfinish = () => {
               if (motion.drawerAnim === anim) finishClose()
             }
-            playOnNextFrame(anim)
+            // Play right away: the drawer is already on screen at
+            // curHeight/curOpacity, so waiting a frame made the click feel
+            // glued before the collapse started.
             // Safety fallback in case a backgrounded tab suppresses `onfinish`.
-            motion.closeTimer = setTimeout(finishClose, 340)
+            motion.closeTimer = setTimeout(finishClose, DRAWER_CLOSE_MS + 120)
             return
           }
           setClosing(true)
-          motion.closeTimer = setTimeout(finishClose, 220)
+          motion.closeTimer = setTimeout(finishClose, DRAWER_CLOSE_MS)
         } else {
           const el = motion.drawerEl
           if (el !== null && motion.drawerAnim !== null && typeof el.animate === 'function') {
@@ -853,7 +842,7 @@ window.__ModuleLoader__.load({
           setClosing(false)
           setOpen(true)
         }
-      }, [open, motion, finishClose, stopDrawerAnim, animateDrawerOpen, playOnNextFrame])
+      }, [open, motion, finishClose, stopDrawerAnim, animateDrawerOpen])
       useEffect(() => () => {
         stopDrawerAnim()
         if (motion.closeTimer !== null) {
@@ -904,8 +893,8 @@ window.__ModuleLoader__.load({
       }
 
       // Which round this turn ran, or nothing at all: a turn the person typed
-      // themselves has no goal round, except the initial turn of a `create_goal`
-      // goal that never iterated. That one is kept as round 0 and says so.
+      // themselves has no goal round. A `create_goal` human turn is kept as
+      // round 0 so its post-turn audit row and history stay visible.
       //
       // The face only speaks for the goal on screen. A session that created a
       // second goal folds the earlier ones into `previous`, so this row looks
@@ -917,11 +906,14 @@ window.__ModuleLoader__.load({
       const roundsStarted = sameGoal ? Number(roundsFace.roundsStarted) : NaN
       const goalRounds = rounds.filter((item) => Number(item?.round) > 0)
       const initial = rounds.find((item) => Number(item?.turn) === turn && Number(item?.round) === 0)
-      const round = goalRounds.find((item) => Number(item?.turn) === turn)
-        ?? (roundsStarted === 0 && goalRounds.length === 0
-          && (phase === 'complete' || phase === 'paused' || phase === 'blocked')
-          ? initial
-          : undefined)
+      // A round's row is drawn on its own `turn/end`, so the first user goal
+      // turn has no row while it runs; the moment the round finishes and the
+      // audit starts, the row appears above the next round's header. Look up
+      // the record by this node's turn — a completed round keeps its row for
+      // the rest of the goal's life, including round 0 after a formal goal
+      // round has opened. Disabling the round-0 lookup once a goal round
+      // exists is what erased the row above the new round's header.
+      const round = goalRounds.find((item) => Number(item?.turn) === turn) ?? initial
       const archive = round === undefined ? archivedRound(roundsFace, turn, goalId) : null
       if (round === undefined && archive === null) return null
 
@@ -1388,7 +1380,9 @@ window.__ModuleLoader__.load({
 
         // The row itself: one round, one line, drawn on the round's `turn/end`.
         // It therefore sits above the next round's header instead of under it —
-        // the words read as the sentence that introduces the round below.
+        // the words read as the sentence that introduces the round below. A
+        // user goal turn never shows a row while it is running; the row starts
+        // the moment that round ends and the goal begins iterating.
         ctx.uiConversation.events.register({
           kind: 'goal-iteration-end',
           target: 'chat',

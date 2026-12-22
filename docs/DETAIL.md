@@ -150,14 +150,14 @@ ctx.uiConversation.events.register({
   kind: 'goal-iteration-end',
   target: 'chat',
   match: {
-    'turn/end'(event) { /* 合法 turn 才铸 id `goal-iteration-end#${turn}` */ },
+    'turn/end'(event) { /* 合法 turn 才铸 id `round-end#${turn}` */ },
   },
   start(_context, match) { /* 返回 { turn }；不是合法轮次返回 { silent: true } */ },
   update(context) { return context.state },
   buildViewNode(context) { /* anchorSeq = start.event.seq + 0.2，groupTree: 'turn'：落在页脚之后、下一轮条之上 */ },
 })
 ctx.slots.inject('conversation.chat.node', () => ctx.slots.register({
-  name: 'conversation.chat.node', key: 'goal-iteration-end', locale: NS,
+  name: 'conversation.chat.node', key: 'goal-iteration-divider', locale: NS,
 }, Divider))
 ```
 
@@ -196,9 +196,9 @@ Host 侧读同一份折叠：`roundFacts(session, events)` 返回 `{ last, turn,
 | `data-blocked`（红） | `!landed && newest && blocked` |
 | 不画 | `!landed && !newest` |
 
-`iterated` 默认 `roundsStarted >= 2`；`create_goal` 的投影有 round 0 时改为 `roundsStarted >= 1`。行选择先找当前 turn 的 goal round；找不到且 `complete`、`roundsStarted === 0`、没有任何 goal round 时，才使用当前 turn 的 round 0。`/目标` 先 create 再开 turn，不会生成 round 0；`create_goal` 多轮时人类首轮（round 0）不画，goal round 仍按 `roundsStarted >= 1` 判「已完成」。
+`iterated` 默认 `roundsStarted >= 2`；`create_goal` 的投影有 round 0 时改为 `roundsStarted >= 1`。行选择只按这个节点所属的 `turn` 查表：先找 `rounds` 里该 turn 的 goal round，找不到再找该 turn 的 round 0（`create_goal` 人类首轮）。**不要**在开了 goal round 后禁用 round 0 的查找，也不要在 `active` 阶段排除 round 0——2.34.6 前这两条让审计/合同问答期间和下一轮「继续执行目标」头上那一行都消失。`/目标` 先 create 再开 turn，不会生成 round 0；`create_goal` 多轮时人类首轮 round 0 的行继续留在下一轮 header 上方（落地后显示「目标已迭代」），goal round 仍按 `roundsStarted >= 1` 判「已完成」。
 
-首轮不特判（2.24.1 撤回了 2.23.1 的 `first` 分支）：`/目标` 的第 1 轮结束后同样先「自迭代」、落地后「已迭代」，这一行就落在第 2 轮「继续执行目标」条的正上方。`create_goal` 的人类初始 turn 只在单轮无迭代时以 round 0 显示「无需迭代」。
+首轮不特判（2.24.1 撤回了 2.23.1 的 `first` 分支）：`/目标` 的第 1 轮跑完、目标开始迭代时立刻「自迭代」，落地后「已迭代」，这一行就落在第 2 轮「继续执行目标」条的正上方；running 期间没有任何 `turn/end` 节点，所以首轮用户目标在执行中不渲染。`create_goal` 的人类初始 turn（round 0）在轮结束时以同样方式显示「目标自迭代」，单轮无迭代收口时显示「无需迭代 / 暂停 / 已完成」。
 
 `landed` 现在由折叠算好、随视图下发：这一轮 `ended` 非空且不在 `{aborted, max-tokens, error}` 里（与 `logic.js` 的 `isBrokenReason` 同一组；`interrupted` / `forked` 宿主照审）**且**审计落地时目标的 `objective` 确实被改写了。折叠在判决落下的那一刻把 `landed` 记在该轮；旧 checkpoint 没有这个字段时才退回「与当前 objective 比较」的兜底。开轮时的 objective 由折叠从 goal 源消息里存进该轮记录，最新的是折叠里那一个 `objective`——**浏览器不再解析 `<goal_round>`**。组件额外做两件事：按 `round.turn === turn` 找记录，并核对 `roundsFace.goalId === goal.id`（当前目标不匹配时改走 `previous` 归档）。
 
@@ -208,7 +208,7 @@ Host 侧读同一份折叠：`roundFacts(session, events)` 返回 `{ last, turn,
 - **`roundsStarted > round` 也不能。** 手动中止 + 手动恢复开的下一轮同样满足，被中止的轮会被判落地。
 - **最新行只按轮次号认**（`round === roundsStarted`）。`roundsStarted` 只随每条 goal 源的 `user/message` 自增，开轮不动 revision；视图里的 `roundsStarted` 就是它。
 - **同一会话的第二个目标不擦掉第一段历史**（2.33）：`foldRounds` 遇到新 goalId 时把旧目标的行降级收进 `state.previous`（最多两个旧目标，每个带自己的 `rounds`），`roundsView` 原样下发；客户端先查当前目标的 `rounds`，查不到再用 `archivedRound` 按 turn 去 `previous` 里找。旧轮按自己的事实说话（通过 → 已完成、落地且有判决 → 已迭代、其余 → 目标已归档），不看屏幕上新目标的 phase，也不再整段消失。
-- **扫光只属于审计窗口。** 一轮在跑时这一行是稳定的：一轮能开始，就证明它的目标早就迭代完了；喊"正在迭代"是撒谎。
+- **扫光只属于迭代（审计）窗口。** 首轮用户目标在跑时没有节点、不渲染；轮结束后节点出现并「目标自迭代」扫光，落地切薄荷绿；下一轮跑的时候稳定显示上一轮的「目标已迭代」。2.34.6 修掉的是 round 0 在 active 审计窗口被排除、以及 goal round 开启后被查表条件抹掉的两个空窗。
 - **`roundsStarted` 未知时 fail-open**（照画，只是无法排除历史行）。
 - **中断类的轮照样建这一行**：如果它是最新轮，那正是目标停下的地方；不是最新轮且判决没落地，就不画。
 - 判决落地后 `landed` 变真，`data-live` 自然消失、`data-done` 接管，没有任何「等 1.45 秒再切」的编码定时；如果这一轮同时把目标收口且目标真的迭代过，`data-complete` 接管，字落到「已完成」。

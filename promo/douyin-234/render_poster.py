@@ -23,6 +23,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 
@@ -85,14 +86,37 @@ def find_chrome(explicit: str | None) -> str:
     )
 
 
+def wait_for_screenshot(screenshot: Path, timeout: float = 20.0) -> bool:
+    # On Windows the Chromium launcher can return before the renderer child
+    # has finished writing the PNG. Wait for a non-empty, stable file instead
+    # of checking once right after the process exits.
+    deadline = time.monotonic() + timeout
+    last_size = -1
+    while time.monotonic() < deadline:
+        if screenshot.exists():
+            size = screenshot.stat().st_size
+            if size > 0 and size == last_size:
+                return True
+            last_size = size
+        time.sleep(0.25)
+    return screenshot.exists() and screenshot.stat().st_size > 0
+
+
 def run_chrome(chrome: str, html_uri: str, screenshot: Path, width: int, height: int, scale: int) -> None:
     # Headless Chrome reserves some window chrome in some builds. A small pad
     # keeps the entire fixed canvas inside the viewport; the pad is cropped.
     viewport_height = height + 96
+    profile_dir = screenshot.parent / "chromium-profile"
     base = [
         chrome,
         "--headless=new",
         "--disable-gpu",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-background-mode",
+        "--disable-extensions",
+        "--disable-component-update",
+        f"--user-data-dir={profile_dir}",
         "--hide-scrollbars",
         "--disable-lcd-text",
         "--force-color-profile=srgb",
@@ -106,14 +130,16 @@ def run_chrome(chrome: str, html_uri: str, screenshot: Path, width: int, height:
         base.insert(1, "--no-sandbox")
 
     result = subprocess.run(base, capture_output=True, text=True)
-    if result.returncode != 0 or not screenshot.exists():
-        # Older Chromium builds may not know --headless=new.
-        fallback = [x for x in base if x != "--headless=new"]
-        fallback.insert(1, "--headless")
-        result = subprocess.run(fallback, capture_output=True, text=True)
-        if result.returncode != 0 or not screenshot.exists():
-            detail = (result.stderr or result.stdout or "").strip()
-            raise SystemExit(f"Chromium screenshot failed.\n{detail}")
+    if wait_for_screenshot(screenshot):
+        return
+    # Older Chromium builds may not know --headless=new.
+    fallback = [x for x in base if x != "--headless=new"]
+    fallback.insert(1, "--headless")
+    result = subprocess.run(fallback, capture_output=True, text=True)
+    if wait_for_screenshot(screenshot):
+        return
+    detail = (result.stderr or result.stdout or "").strip()
+    raise SystemExit(f"Chromium screenshot failed.\n{detail}")
 
 
 def render(
@@ -138,7 +164,7 @@ def render(
     out = out.resolve()
     out.parent.mkdir(parents=True, exist_ok=True)
 
-    with tempfile.TemporaryDirectory(prefix="poster-render-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="poster-render-", ignore_cleanup_errors=True) as tmp:
         raw = Path(tmp) / "raw.png"
         run_chrome(chrome, html.as_uri(), raw, width, height, render_scale)
         image = Image.open(raw).convert("RGB")

@@ -6,6 +6,12 @@
 
 ## 最近更新
 
+**2.34.6**
+
+- **上一轮结束、下一轮开始后，头顶那一行不会再消失。** 修复了两个漏画点：`create_goal` 人类首轮在「目标还在迭代 / 合同问答」期间被阶段条件挡住不显示；以及开了正式迭代轮后首轮那一行被查表条件抹掉，导致新一轮「继续执行目标」上方空白。首轮用户目标执行中仍不渲染；轮一结束立刻显示「目标自迭代」并扫光，问答期间保留，落地切「目标已迭代」，下一轮从它下面开始。
+- **判决明细展开、收起更柔和跟手。** 收起动画保持到面板卸载后再释放，展开/收起都点击当帧起播并改用平缓加速、长尾滑入的柔和曲线（400ms / 320ms），不再卡一下、闪一下、发黏或生硬。
+- **迭代状态文字不再被截掉底部。** 给主标签和副标题留足行高，扫光渐变能覆盖完整汉字，不会只显示上半截。
+
 **2.34.5**
 
 - **问答与收尾边角漏洞补齐。** 补合同次数改为单独计数，回答过合同问题不再误占唯一一次补合同机会；合同问答中途生成失败停车时保留已经给出的确认；收口复验读文件/渲染期间暂停计时，避免读得久被误判证据不足；问题卡返回空批次或全空白答案按「未回答」处理；暂停时只改目标说明不再跳过你在聊天里给出的回答。
@@ -75,17 +81,17 @@
 
 ## 宣传图
 
-四张 2.34 竖版宣传图同时收进 npm 包（`promo/douyin-234/*.png`）和 GitHub 仓库；下面用 GitHub 固定版本图床引用，避免插件市场把 jsDelivr 图当成站外图过滤。图源说明见 `promo/README.md`。
+四张 2.34.6 竖版宣传图同时收进 npm 包（`promo/douyin-234/*.png`）和 GitHub 仓库；下面用 GitHub 固定版本图床引用，避免插件市场把 jsDelivr 图当成站外图过滤。图源说明见 `promo/README.md`。
 
 | 迭代不失忆 | 上一轮，这一轮算数 |
 | --- | --- |
-| ![迭代不失忆](https://raw.githubusercontent.com/xiaobaga281/dsh-goal-iteration/v2.34.0/promo/douyin-234/01-cover.png) | ![上一轮，这一轮算数](https://raw.githubusercontent.com/xiaobaga281/dsh-goal-iteration/v2.34.0/promo/douyin-234/02-mechanism.png) |
+| ![迭代不失忆](https://raw.githubusercontent.com/xiaobaga281/dsh-goal-iteration/v2.34.6/promo/douyin-234/01-cover.png) | ![上一轮，这一轮算数](https://raw.githubusercontent.com/xiaobaga281/dsh-goal-iteration/v2.34.6/promo/douyin-234/02-mechanism.png) |
 
 | 暂停，不是失败 | 不是多跑，是少错 |
 | --- | --- |
-| ![暂停，不是失败](https://raw.githubusercontent.com/xiaobaga281/dsh-goal-iteration/v2.34.0/promo/douyin-234/03-ui.png) | ![不是多跑，是少错](https://raw.githubusercontent.com/xiaobaga281/dsh-goal-iteration/v2.34.0/promo/douyin-234/04-contrast.png) |
+| ![暂停，不是失败](https://raw.githubusercontent.com/xiaobaga281/dsh-goal-iteration/v2.34.6/promo/douyin-234/03-ui.png) | ![不是多跑，是少错](https://raw.githubusercontent.com/xiaobaga281/dsh-goal-iteration/v2.34.6/promo/douyin-234/04-contrast.png) |
 
-**2.33.0 → 2.34.0 版本对比图**（一图看清这次更新相对上一个版本的六层进步）：
+**2.33.0 → 2.34.0 版本对比图（历史对比）**：
 
 ![2.33.0 → 2.34.0 版本对比](https://raw.githubusercontent.com/xiaobaga281/dsh-goal-iteration/v2.34.0/promo/compare-234/compare.png)
 
@@ -208,7 +214,7 @@
 
 ## 对话流里的那一行
 
-先有迭代，再有下一轮。运行时每续开一轮都会写一条带目标来源的 `user/message`（`source = {kind:'goal', goalId, round, revision}`），这一行就画在**那一轮结束之后**——挂在它自己的 `turn/end` 上（锚点取 `turn/end.seq + 0.2`，宿主给一轮留的 seq 邻域：条 `start−0.1`、max-tokens `+0.05`、页脚 `+0.1`、本行 `+0.2`，`groupTree: 'turn'`），正好在下一轮的「继续执行目标」条之上，读起来就是引出下一轮的那句话。完整流程见 [docs/FLOW.md](docs/FLOW.md)。
+首轮用户目标运行时不渲染，等这一轮执行完、目标开始迭代（审计）时，迭代行才出现。运行时每轮结束都会触发 `turn/end`，这一行就挂在**那一轮的 `turn/end` 上**（锚点取 `turn/end.seq + 0.2`，宿主给一轮留的 seq 邻域：条 `start−0.1`、max-tokens `+0.05`、页脚 `+0.1`、本行 `+0.2`，`groupTree: 'turn'`）：轮刚结束就出现在下一轮「继续执行目标」条的正上方并亮起「目标自迭代」，不需要等整轮结束才挂节点；审计期内需要合同问答时，问题框出现期间这一行继续保留，用户填完后审计落地切「目标已迭代」。完整流程见 [docs/FLOW.md](docs/FLOW.md)。
 
 | 状态 | 判据 | 表现 |
 | --- | --- | --- |
@@ -219,13 +225,13 @@
 | 目标受阻 | phase=blocked，同上 | 红，执行模型自己说走不下去 |
 | 目标已归档 | 这一轮属于本会话更早的一个目标（Host 的 `previous` 视图），不是当前目标 | 淡色，按该轮自己的判决说「已完成 / 已迭代」，不再整段消失 |
 | 目标无需迭代 | 单轮目标没有开启 goal round：`/目标` 的 `roundsStarted = 1`，或 `create_goal` 的人类首轮 round 0 且 `roundsStarted = 0` | 薄荷绿，无扫光；单轮不写轮次 |
-| （不画） | 非最新的未落地轮、没结束的轮 | 无 |
+| （不画） | 本轮还没结束（没有 `turn/end` 节点）；非最新、未落地且无停机判决的旧轮；没有轮记录的人类 turn | 无 |
 
 「已迭代」要两个事实同时成立，缺一不可：轮被审计过，objective 确实变了。少了前者，被人中途停下的 r2 会把 r3 的落地冒认成自己的；少了后者，审计停了目标却没改写的轮会谎称迭代。revision 不用作判据——它在每次 durable 变更时都动，说不出是谁动的。
 
-「已完成」只写在**最新那一轮**上：更早的落地轮仍然是「目标已迭代」，那是它们真实做过的事；最新轮不再重复说「已迭代」，而是把整个目标的结束说出来。它不另起一行——一行回答里只留一个目标信息。单轮目标没有迭代史：`/目标` 的首轮直接收口仍说「目标无需迭代」；`create_goal` 则把人类的初始 turn 记为 round 0，单轮直接收口时在那一轮说「目标无需迭代」，有 goal round 后 round 0 不再画面。
+「已完成」只写在**最新那一轮**上：更早的落地轮仍然是「目标已迭代」，那是它们真实做过的事；最新轮不再重复说「已迭代」，而是把整个目标的结束说出来。它不另起一行——一行回答里只留一个目标信息。单轮目标没有迭代史：`/目标` 的首轮直接收口仍说「目标无需迭代」；`create_goal` 则把人类的初始 turn 记为 round 0，单轮直接收口时在那一轮说「目标无需迭代」；一旦开了 goal round，round 0 这一行仍然保留在下一轮「继续执行目标」条的正上方（审计落地后说「目标已迭代」），不会消失。
 
-- **`/目标` 的首轮和别的轮一样走这张表。** 第 1 轮结束后立刻是「目标自迭代」，审计落地切「目标已迭代」，然后才有第 2 轮——第 2 轮「继续执行目标」条上面那一行就是首轮的。第 N 轮的行永远在第 N 轮内容末尾、第 N+1 轮条的正上方；每一轮都有自己的一行。若目标在最新轮收口，最新轮就从「自迭代」直接落到「已完成」。`create_goal` 的人类初始 turn 不是 goal round，只在单轮没有迭代时以 round 0 显示「无需迭代」。
+- **每一轮执行时都不画自己的行，轮结束、目标开始迭代时才画。** `/目标` 的首轮和别的轮一样：第 1 轮跑完立刻出现「目标自迭代」并开始扫光，审计落地切「目标已迭代」，然后第 2 轮才开始——第 2 轮「继续执行目标」条上面那一行就是首轮的。第 N 轮的行永远在第 N 轮内容末尾、第 N+1 轮条的正上方；每一轮都有自己的一行。若目标在最新轮收口，最新轮就从「自迭代」直接落到「已完成」。`create_goal` 的人类初始 turn 不是 goal round，但同样在 `turn/end` 后以 round 0 画行：审计窗口（包括合同问答）显示「目标自迭代」，落地后即使进入正式 goal round 也继续保留为「目标已迭代」；该行曾因 active 窗口被排除、以及开了 goal round 后被条件屏蔽而消失，2.34.6 已修。
 - 判决没落地时不写「已迭代」；暂停时绝不显示「已迭代」；被人停下的轮永远不认下一轮的落地。
 - **整行可点开**：有判决的行是可聚焦的按钮（`Enter` / 空格 / 点击），展开出「判决 / 对应锚点 / 理由 / 路由」——这就是目标判决段那份记录，不用去翻诊断文件。「对应锚点」是验证器本轮对照过的用户原话（没有就不显示这一行）。没有判决的行仍是不可展开的分隔符，键盘 Tab 也跳不过去（它本来就不是控件）。
 - 左右线到字的间距对称：字距挂在文字层并用负 margin 抵消尾隙，盒子宽度等于视觉宽度；展开时盒子只往下长，折叠态几何不变。
@@ -254,7 +260,7 @@ npm test      # node --test tests/{logic,artifacts,host,verdict,projection,clien
 npm run replay  # node tools/replay.mjs tests/fixtures/stream-park-resume.jsonl，按真实日志逐事件打印每行说什么
 ```
 
-346 条（2.34.0 在 2.33.0 的 300 条上新增 31 条，其中本轮 7 条；2.34.1 新增 2 条；2.34.2 新增 3 条；2.34.3 新增 3 条；2.34.4 新增 5 条；2.34.5 新增 2 条；逐文件 `node` 实测：`logic` 94 / `artifacts` 53 / `host` 11 / `verdict` 114 / `projection` 24 / `client` 37 / `questions` 13，全部通过 / 0 失败）：前一轮 24 条覆盖真实宿主事件形状的 shell 退出标记、callId 证据关联与密钥过滤、PTC `tool/ptc-dispatch` 结果、CAS 跳过交回轮次、`enabled:false` 完整停用、提问优先的四个出口（合同歧义先问、判据异议先问、理由里的疑问先问、未回答则停车并写明）、证据缺口被明确接受后完成、拒绝或含糊回答则停车、旧宿主忽略 `timeoutMs` 时超时仍按「问过没答」处理、`questions.js` / `sidecar.js` 的单元测试、停车出口结构断言（`ctx.goals.pause` 只出现一处且位于 `parkGoal` 内）；本轮 7 条覆盖判决 `question` 字段的提示词与归一化、显式 `question` 优先与收紧的启发式回退、合同歧义 `options` 的提示词／保留／拒绝坏形状／映射进问题卡、`askUserMax` 默认 3（loader schema 与 `resolveConfig` 两处）、合同歧义与判据异议共用 `questionParkVerdict` 的结构断言，以及 blocking 歧义按独立问题卡提问的端到端用例：`logic` 纯函数（含 2.31 新增：非首轮 `/goal` 不劫持旧聊天、多轮回指续写与 `findHumanMessagesAfter`、证据尾优先截断与 PTC 采集、`citedPaths` 排除中文引号/方括号、`nextFocus.criterionIds` 多条款合并、`contractAcceptance` 实时状态标记、大条款产物改动且账本缩减时的停滞豁免，以及原有全套六段式/锚点/合同/门禁/回归/停滞测试）、`artifacts` 产物审计（含 2.31 新增：`str_replace_editor(view)` 归读、写入后执行校验脚本回读与非零退出拒绝、裸中文文件名识别、`.pptx`/`.xlsx` OOXML 解析与自闭合 XML 标签容错、显式删除临时脚本解绑 `relevant`、`workspaceChangedFiles` 静默脚本追踪、`readArtifactSlice` 行号与关键词定位、`visionCapable` / `officeRenderCapable` 视觉读取通过门，以及原有全套写入/回读/stale/missing/DOCX/sidecar 测试）、`host` 装配与守卫、`verdict` 判决全分支（含 2.31 新增：合同阻塞歧义澄清解死锁、人工 `/goal edit` 锚点同步、closure 合同与引文防穿透、`runMaintenance` 中止信号联动、主验证器 `max-tokens` 8192 扩容重试、未通过理由缺失路径不误报、多模态图片与 `officeKit` PDF/PPTX 视觉渲染端到端链路、大文档与单页超大 PDF 自动降级、不支持图片格式防空转收口、路由回退重建 `toolkit`，以及原有全套回退/收口/合同/回归/停滞测试）、`projection` 投影（含 480 字判决上限、显式 200 上限及合同/证据停车归一化验证）、`client` 浏览器半契约（含 2.32.1 新增：历史静态行 `data-settled` 防重播、实时多状态双层节点与手风琴抽屉开关卸载、纯 GPU 样式校验，及两轮 `create_goal` 完成行 `共 2 轮` 副标题、暂停/故障行 `目标已暂停` 与 `create_goal` 首轮暂停展示验证）。2.33.0 新增覆盖：`active+disarmed` 守卫与破轮末停车、`parseObjective` 严格模式与锚点内标记、清单上限只裁摘录 / 忽略目录收窄 / 跨轮删除、密钥正则与 diff/证据/摘录统一过滤、截断判决 8192 扩容、工具循环超时不计入路由熔断、`size+mtime` 哈希复用、OOXML 线性预剪、100 条上限与 `CONTRACT_TOO_MANY`、账本溢出保留、锚点超预算停车、不可信数据围栏、显式人工确认与仅 image、`previous` 历史行、目录载荷形状校验、`quoteAnchor` 同页与最小长度、manifest `.bak` 与行寻址。2.34.2 新增覆盖：合同校验失败回喂问题后同路由重试一次并成功、连续两次不合格按 `contract` 判决停车并给出可读理由、`buildContractInput` 的问题反馈块，以及 `contract` 判决词的往返与投影。2.34.3 新增覆盖：问题卡回答作为显式「用户已确认」块传入重立合同、重立合同重复已答 blocking 歧义会被识别并回喂纠正、模型两次都重复时删掉该已解决歧义继续验证，以及真正的新阻塞歧义不被误删。2.34.4 新增覆盖：确认随合同版本保存并在验收输入中展示、阻塞歧义上限 3 条校验、回答后出现的新阻塞歧义在同一轮追问、部分作答（留空）不重复追问并正确提示「你未回答的歧义仍待确认」、补合同（contractGap）补出的阻塞歧义先走问答卡；同时已答问题被模型降级为非阻塞歧义也会在兜底时清掉。2.34.5 新增覆盖：回答合同歧义不消耗唯一一次补合同机会（合同显式 `gapRepairs` 计数）、合同问答中途第二次生成失败时停车目标与磁盘合同仍保留第一条已答确认；并扩展问答卡空批次/全空白答案按跳过处理、`normalizeAskAnswers` 裁剪空白答案的断言。
+349 条（2.34.0 在 2.33.0 的 300 条上新增 31 条，其中本轮 7 条；2.34.1 新增 2 条；2.34.2 新增 3 条；2.34.3 新增 3 条；2.34.4 新增 5 条；2.34.5 新增 2 条；2.34.6 新增 3 条；逐文件 `node` 实测：`logic` 94 / `artifacts` 53 / `host` 11 / `verdict` 114 / `projection` 25 / `client` 39 / `questions` 13，全部通过 / 0 失败）：前一轮 24 条覆盖真实宿主事件形状的 shell 退出标记、callId 证据关联与密钥过滤、PTC `tool/ptc-dispatch` 结果、CAS 跳过交回轮次、`enabled:false` 完整停用、提问优先的四个出口（合同歧义先问、判据异议先问、理由里的疑问先问、未回答则停车并写明）、证据缺口被明确接受后完成、拒绝或含糊回答则停车、旧宿主忽略 `timeoutMs` 时超时仍按「问过没答」处理、`questions.js` / `sidecar.js` 的单元测试、停车出口结构断言（`ctx.goals.pause` 只出现一处且位于 `parkGoal` 内）；本轮 7 条覆盖判决 `question` 字段的提示词与归一化、显式 `question` 优先与收紧的启发式回退、合同歧义 `options` 的提示词／保留／拒绝坏形状／映射进问题卡、`askUserMax` 默认 3（loader schema 与 `resolveConfig` 两处）、合同歧义与判据异议共用 `questionParkVerdict` 的结构断言，以及 blocking 歧义按独立问题卡提问的端到端用例：`logic` 纯函数（含 2.31 新增：非首轮 `/goal` 不劫持旧聊天、多轮回指续写与 `findHumanMessagesAfter`、证据尾优先截断与 PTC 采集、`citedPaths` 排除中文引号/方括号、`nextFocus.criterionIds` 多条款合并、`contractAcceptance` 实时状态标记、大条款产物改动且账本缩减时的停滞豁免，以及原有全套六段式/锚点/合同/门禁/回归/停滞测试）、`artifacts` 产物审计（含 2.31 新增：`str_replace_editor(view)` 归读、写入后执行校验脚本回读与非零退出拒绝、裸中文文件名识别、`.pptx`/`.xlsx` OOXML 解析与自闭合 XML 标签容错、显式删除临时脚本解绑 `relevant`、`workspaceChangedFiles` 静默脚本追踪、`readArtifactSlice` 行号与关键词定位、`visionCapable` / `officeRenderCapable` 视觉读取通过门，以及原有全套写入/回读/stale/missing/DOCX/sidecar 测试）、`host` 装配与守卫、`verdict` 判决全分支（含 2.31 新增：合同阻塞歧义澄清解死锁、人工 `/goal edit` 锚点同步、closure 合同与引文防穿透、`runMaintenance` 中止信号联动、主验证器 `max-tokens` 8192 扩容重试、未通过理由缺失路径不误报、多模态图片与 `officeKit` PDF/PPTX 视觉渲染端到端链路、大文档与单页超大 PDF 自动降级、不支持图片格式防空转收口、路由回退重建 `toolkit`，以及原有全套回退/收口/合同/回归/停滞测试）、`projection` 投影（含 480 字判决上限、显式 200 上限及合同/证据停车归一化验证）、`client` 浏览器半契约（含 2.32.1 新增：历史静态行 `data-settled` 防重播、实时多状态双层节点与手风琴抽屉开关卸载、纯 GPU 样式校验，及两轮 `create_goal` 完成行 `共 2 轮` 副标题、暂停/故障行 `目标已暂停` 与 `create_goal` 首轮暂停展示验证）。2.33.0 新增覆盖：`active+disarmed` 守卫与破轮末停车、`parseObjective` 严格模式与锚点内标记、清单上限只裁摘录 / 忽略目录收窄 / 跨轮删除、密钥正则与 diff/证据/摘录统一过滤、截断判决 8192 扩容、工具循环超时不计入路由熔断、`size+mtime` 哈希复用、OOXML 线性预剪、100 条上限与 `CONTRACT_TOO_MANY`、账本溢出保留、锚点超预算停车、不可信数据围栏、显式人工确认与仅 image、`previous` 历史行、目录载荷形状校验、`quoteAnchor` 同页与最小长度、manifest `.bak` 与行寻址。2.34.2 新增覆盖：合同校验失败回喂问题后同路由重试一次并成功、连续两次不合格按 `contract` 判决停车并给出可读理由、`buildContractInput` 的问题反馈块，以及 `contract` 判决词的往返与投影。2.34.3 新增覆盖：问题卡回答作为显式「用户已确认」块传入重立合同、重立合同重复已答 blocking 歧义会被识别并回喂纠正、模型两次都重复时删掉该已解决歧义继续验证，以及真正的新阻塞歧义不被误删。2.34.4 新增覆盖：确认随合同版本保存并在验收输入中展示、阻塞歧义上限 3 条校验、回答后出现的新阻塞歧义在同一轮追问、部分作答（留空）不重复追问并正确提示「你未回答的歧义仍待确认」、补合同（contractGap）补出的阻塞歧义先走问答卡；同时已答问题被模型降级为非阻塞歧义也会在兜底时清掉。2.34.5 新增覆盖：回答合同歧义不消耗唯一一次补合同机会（合同显式 `gapRepairs` 计数）、合同问答中途第二次生成失败时停车目标与磁盘合同仍保留第一条已答确认；并扩展问答卡空批次/全空白答案按跳过处理、`normalizeAskAnswers` 裁剪空白答案的断言。2.34.6 新增覆盖：`create_goal` 审计期显示「目标自迭代」并落地保留、目标轮运行时不出行且轮末审计开始后出行、以及按真实会话事件回放的 round 0 在 goal round 1 打开后仍命中并显示「目标已迭代」。
 
 ## 兼容
 
@@ -268,4 +274,5 @@ npm run replay  # node tools/replay.mjs tests/fixtures/stream-park-resume.jsonl�
 - [docs/FLOW.md](docs/FLOW.md) — 宿主目标 / 轮次 / 完成权的完整流程与本插件的介入点
 - [docs/DESIGN.md](docs/DESIGN.md) — 判决表、位置的机制、被否决与已接受的做法
 - [docs/DETAIL.md](docs/DETAIL.md) — 代码落点、时序、踩过的坑（维护者）
+- [project.md](project.md) — 项目志：插件目标、历史问题全录、DSH 规范与本插件遵循方式
 - [CHANGELOG.md](CHANGELOG.md) — 从 2.18.2 起

@@ -70,18 +70,15 @@ DSH 原生 goal 有三件事同时成立，导致它形同虚设：
 
 这是被纠正最多次的部分，逐条都是你的原话落成的规则：
 
-1. **那一行的生命周期跟着"目标重写"走，不跟着轮走。** 一轮跑完之后到下一轮开始之前，中间那段是审计期——目标正在被重写，这时候才叫「目标自迭代」。
-2. **一轮结束的那一刻就要显示「目标自迭代」并闪**，不是提前显示，而是立刻。轮结束 → 审计开始 → 字亮起来闪。
+1. **那一行的生命周期跟着"目标和轮"走：首轮用户目标执行中不渲染。** 轮跑完之后、下一轮开始之前是审计期——目标正在被重写，这时候行才出现并叫「目标自迭代」。
+2. **一轮结束的那一刻就要显示「目标自迭代」并闪**，不是提前显示，而是立刻。轮结束 → 审计开始 → 字亮起来闪。需要合同问答时，问题框出现期间这一行继续保留。
 3. **模型返回迭代后的目标（edit 落地）→ 切「目标已迭代」。**
-4. **然后新的一轮才开始。** 新一轮在跑的时候，那一行是「目标已迭代」——因为一轮能开始，就证明这一轮的目标早就迭代完了。
-5. **一轮在跑 ≠ 正在迭代。** 在跑的是目标已经改好的那一轮，字是稳定的薄荷绿，不闪。
-6. **判据是两个事实的组合**：`open`（这一轮的 turn 是否还没结束）+ `age = goalRevision - rowRevision`（目标是否已被改写）。
-   - `open` → 已迭代（轮在跑）
-   - `!open && age <= 0` → 自迭代 + 扫光（审计中）
-   - `!open && age >= 1` → 已迭代（改写落地，等下一轮）
+4. **然后新的一轮才开始。** 新一轮在跑的时候，上一轮那一行是「目标已迭代」，稳稳留在新一轮「继续执行目标」条的正上方——因为一轮能开始，就证明这一轮的目标早就迭代完了。
+5. **一轮在跑 ≠ 正在迭代。** 在跑的是目标已经改好的那一轮，行是稳定的薄荷绿，不闪；新一轮执行中没有自己的行，等它结束才开始下一段「目标自迭代」。
+6. **判据是两个事实的组合**：这一轮是否结束、目标是否已被改写。组件按当前节点 `turn` 在投影里找轮：goal round 找不到时再找该 turn 的 round 0（`create_goal` 人类首轮），**始终保留** round 0 这一行，开了 goal round 后它继续显示为「目标已迭代」。
 7. **历史行永远是「目标已迭代」，淡色。** 人后来按了暂停，不会让前面跑完的轮次变回没跑完；目标完成时也只有最新轮改口，更早的行保持原样。
 8. **暂停只改写最新那一行**，且是琥珀黄；受阻是红。
-9. **单轮目标**：`/目标` 的第 1 轮结束后同样先「目标自迭代」，审计直接收口、没有开下一轮（`roundsStarted = 1`）才说「目标无需迭代」。`create_goal` 的人类初始 turn 先于目标创建，没有 goal round；投影在 `turn/end` 为它补一条 `round: 0`，单轮直接收口（`roundsStarted = 0`）时由这行说「目标无需迭代」，开了 goal round 后这行不再画。
+9. **单轮目标**：`/目标` 的第 1 轮结束后同样先「目标自迭代」，审计直接收口、没有开下一轮（`roundsStarted = 1`）才说「目标无需迭代」。`create_goal` 的人类初始 turn 先于目标创建，没有 goal round；投影在 `turn/end` 为它补一条 `round: 0`：active 审计/问答期间显示「目标自迭代」，落地后进入正式 goal round 时仍以「目标已迭代」留在下一轮 header 上方，单轮直接收口（`roundsStarted = 0`）则说「目标无需迭代 / 暂停 / 已完成」。
 10. **真的迭代过的目标完成时，最新轮从「已迭代」改口成「目标已完成 · 共 N 轮 · 账本已清」。** 它就是那一轮的结束语，不另起一行；`/目标` 以 `roundsStarted ≥ 2` 判迭代史，`create_goal` 有 round 0 后以 `roundsStarted ≥ 1` 判，避免把「1 个人类 turn + 1 个 goal round」误判成从未迭代。
 11. **暂停要说明原因。** 因验证失败而停的，行上直接标「目标发生错误」，不贴验证器原文。
 12. **一轮回答里不许出现两个不同的目标信息**，也不许在下面再单独长出一行。
@@ -185,7 +182,7 @@ DSH 原生 goal 有三件事同时成立，导致它形同虚设：
 | 目标无需迭代 | 最新轮、`phase === 'complete'`、单轮目标没有开 goal round：`/目标` 的 `roundsStarted = 1`，或 `create_goal` 的人类首轮 round 0 且 `roundsStarted = 0` | 薄荷绿，无扫光；单轮不写轮次 |
 | 不画 | 非最新轮且判决未落地（被中止、判决没落地的中间轮）；没被审计的轮（`aborted` / `max-tokens` / `error`，无从落地） | — |
 
-`/目标` 的每一轮都有自己的行，首轮不例外：第 1 轮结束 → 「目标自迭代」→ 审计落地「目标已迭代」→ 才开第 2 轮；第 N 轮的行永远在第 N 轮内容末尾、第 N+1 轮「继续执行目标」条的正上方。`create_goal` 的人类初始 turn 发生在目标创建之前，投影给它补 `round: 0`；它在单轮直接收口时显示「目标无需迭代」，在首轮即暂停/受阻时显示「目标已暂停 / 目标受阻」，一旦开了 goal round 就不再画。
+`/目标` 的每一轮都有自己的行，首轮不例外：第 1 轮跑完 → 「目标自迭代」→ 审计落地「目标已迭代」→ 才开第 2 轮；第 N 轮的行永远在第 N 轮内容末尾、第 N+1 轮「继续执行目标」条的正上方。`create_goal` 的人类初始 turn 发生在目标创建之前，投影给它补 `round: 0`；它在轮结束后的审计/问答窗口显示「目标自迭代」，单轮直接收口时显示「目标无需迭代 / 暂停 / 受阻」，一旦开了 goal round 则以「目标已迭代」继续留在下一轮 header 上方，不会消失。
 
 **有判决的行可以点开**：整行是按钮，`Enter` / 空格 / 点击展开「判决 / 对应锚点（有才显示）/ 理由 / 路由」。没有判决的行是不可展开的分隔符（不给 `tabIndex`，键盘跳格跳过）。展开只往下长，折叠态几何不变。
 
@@ -207,7 +204,7 @@ DSH 原生 goal 有三件事同时成立，导致它形同虚设：
 
 ## 八、现状
 
-- 当前版本、测试条数与发布说明一律以 [CHANGELOG.md](../CHANGELOG.md) 顶条为准，本文不再单独记数字，避免再次漂移。最近一次（2.34.5）补齐问答与收尾边角：合同 `gapRepairs` 独立计数（回答歧义不占补合同机会）、问答中途失败保留已答确认（`onClarified`）、收口工具读取期间暂停计时、空批次/空白答案按跳过、仅改目标说明不跳过聊天回答；2.34.4 把合同问答做细：回答后新阻断歧义当轮追问、留空不重问、未作答不再误报「已重立」、确认随合同保存并展示给验收、补合同冒出的阻塞歧义先问答、单份合同阻塞歧义限 3 条；2.34.3 让你回答过的合同歧义不再被重问（回答显式回传 + 重问识别纠正 + 兜底删除已答 blocking，仅保留真正新歧义）；2.34.2 让合同校验失败先回喂问题重试一次、仍不合格时以「合同未通过校验」而非「验证器故障」停车；2.34.1 修复 DSH 0.3 模型目录接口迁移（`remote.models.catalog()`）导致的「指定模型」退化为输入框；2.34.0 落地提问优先于停车、结构化疑问 `question`／合同歧义 `options`、停车出口统一为 `parkGoal` 与模块拆分（`artifact-toolkit.js` / `verifier-runtime.js`）等；2.33.0 落地验证器问答框与全量 P1/P2 审查修复（完成权守卫、锚点严格解析、清单三盲区、密钥统一过滤、engines 兼容区间等）；2.32.0 落地 DSH 原生 `officeKit` PDF/Office 逐页视觉渲染通道、零依赖 `.pptx`/`.xlsx` OOXML 解析、自写校验脚本运行回读与裸中文文件名识别。
+- 当前版本、测试条数与发布说明一律以 [CHANGELOG.md](../CHANGELOG.md) 顶条为准，本文不再单独记数字，避免再次漂移。最近一次（2.34.6）修复对话流迭代行的两个漏画根因：`create_goal` 人类首轮 round 0 在 active 审计/合同问答窗口被阶段条件排除，以及开了 goal round 后查表条件把 round 0 行抹掉（导致新一轮「继续执行目标」头上没有行）。现在 `turn/end` 节点出现即渲染「目标自迭代」，落地切「目标已迭代」，round 0 行在后续 goal round 中保留在下一轮 header 上方；首轮用户目标执行中仍不渲染。2.34.5 补齐问答与收尾边角：合同 `gapRepairs` 独立计数（回答歧义不占补合同机会）、问答中途失败保留已答确认（`onClarified`）、收口工具读取期间暂停计时、空批次/空白答案按跳过、仅改目标说明不跳过聊天回答；2.34.4 把合同问答做细：回答后新阻断歧义当轮追问、留空不重问、未作答不再误报「已重立」、确认随合同保存并展示给验收、补合同冒出的阻塞歧义先问答、单份合同阻塞歧义限 3 条；2.34.3 让你回答过的合同歧义不再被重问（回答显式回传 + 重问识别纠正 + 兜底删除已答 blocking，仅保留真正新歧义）；2.34.2 让合同校验失败先回喂问题重试一次、仍不合格时以「合同未通过校验」而非「验证器故障」停车；2.34.1 修复 DSH 0.3 模型目录接口迁移（`remote.models.catalog()`）导致的「指定模型」退化为输入框；2.34.0 落地提问优先于停车、结构化疑问 `question`／合同歧义 `options`、停车出口统一为 `parkGoal` 与模块拆分（`artifact-toolkit.js` / `verifier-runtime.js`）等；2.33.0 落地验证器问答框与全量 P1/P2 审查修复（完成权守卫、锚点严格解析、清单三盲区、密钥统一过滤、engines 兼容区间等）；2.32.0 落地 DSH 原生 `officeKit` PDF/Office 逐页视觉渲染通道、零依赖 `.pptx`/`.xlsx` OOXML 解析、自写校验脚本运行回读与裸中文文件名识别。
 - 2.30.1 / 2.30.0 基线（209 条测试全绿）：2.30.1 只换宣传图；2.30.0 落地验收同源、门禁撤回焦点三选一、跨轮 criterion 状态与回归复查、判据停滞、缺口与预算提前预警、`criterionDispute`。2.29.0 落地人类消息锚点快照与独立 `GoalContract`。详见 `CHANGELOG.md`。
 - 文件：`index.js`（Host：锚点快照、合同生成与门禁、验证器调用、产物工具循环、判决、续轮、guard、按 agent 的提示段、投影注册、`goal/changed` 的两处纠正）、`artifacts.js`（产物提取、当前状态清单、原子 sidecar、有界读取、Host 通过门）、`logic.js`（纯函数：objective 六段解析/合成、锚点捕获与 hash、合同 schema/quote/门禁、判决写读含 `anchorHits` / `artifactRefs`、`quoteAnchor`、`PARK` 停机标记、`unparkObjective`、引用路径核验、JSON 提取与修复、轮投影折叠）、`client.js`（浏览器：那一行、状态机、展开与键盘、配置页）、`locale/{zh,en}.json`、`tests/` 六套 + `tests/fixtures/`、`tools/replay.mjs`、`CHANGELOG.md`。
 - 诊断：`~/.dsh/goal-iteration-diag.jsonl`，记录 `skip / verify-start / verify-route / route-broken / verify-retry（含 why/finish/provider/model）/ verdict（含 anchorHits）/ cited-path-missing / artifact-scan / artifact-tool-call / artifact-tool-denied / artifact-tool-cap / closure / closure-reject / closure-failed / closure-parked / gate-parked（含 failureClass/repairable/问题码）/ anchor-write-failed / anchor-fallback / anchor-objective-normalized / contract-created / contract-loaded / contract-invalid / contract-write-failed / contract-parked / verify-failed / parked / budget-synced / resume-normalized`，每行带 `session`，超过 5 MB 轮转。锚点快照在 `~/.dsh/goal-iteration-anchors/<goalId>.json`，合同在 `~/.dsh/goal-iteration-contracts/<goalId>.json`，都是原子写。

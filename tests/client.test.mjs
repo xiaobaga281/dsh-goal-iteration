@@ -306,6 +306,51 @@ test('the row is drawn from the projection, and a turn no round opened draws not
   assert.ok(!source.includes('<goal_round'))
 })
 
+test('a create_goal audit in flight shows 自迭代 on its initial turn the moment that turn ends', () => {
+  const { captured, render, t } = boot()
+  const view = rowComponent(captured)
+  const goal = { goal: { id: 'goal-1', phase: 'active', objective: 'x' }, roundsStarted: 0 }
+  const auditing = { goalId: 'goal-1', roundsStarted: 0, rounds: [record(0, { turn: 1, ended: 'completed', landed: false })] }
+  const row = render(view, { t, node: { data: { turn: 1 } }, useProjection: faces(goal, auditing) })
+  assert.match(wordsOf(row), /^目标自迭代/)
+  assert.equal(rowElement(row).props['data-live'], '')
+  assert.equal(rowElement(row).props['data-settled'], undefined)
+
+  // The audit lands (edit/resume): the same row switches to 已迭代 and stays
+  // above the next round's 「继续执行目标」 header.
+  const landed = { goalId: 'goal-1', roundsStarted: 0, rounds: [record(0, { turn: 1, landed: true })] }
+  const done = render(view, { t, node: { data: { turn: 1 } }, useProjection: faces(goal, landed) })
+  assert.equal(wordsOf(done), '目标已迭代')
+  // When the next goal round is running (round 1 opened, turn 2 not ended),
+  // the round-0 row is still there — this is exactly the row the user saw
+  // missing above the new round's header.
+  const running = {
+    goalId: 'goal-1',
+    roundsStarted: 1,
+    rounds: [record(0, { turn: 1, landed: true }), record(1, { turn: 2, ended: '', landed: false })],
+  }
+  const aboveNewRound = render(view, { t, node: { data: { turn: 1 } }, useProjection: faces(goal, running) })
+  assert.equal(wordsOf(aboveNewRound), '目标已迭代')
+})
+
+test('a goal round has no row while it runs; its row appears from its turn/end once the audit starts', () => {
+  const { captured, render, t } = boot()
+  const view = rowComponent(captured)
+  const goal = { goal: { id: 'goal-1', phase: 'active', objective: 'C' }, roundsStarted: 2 }
+  // No node exists for the open turn: only turn/end registers a Definition.
+  // When round 2 has ended and its audit is out, its turn/end node draws.
+  const auditing = {
+    goalId: 'goal-1',
+    roundsStarted: 2,
+    rounds: [record(1, { turn: 1, landed: true }), record(2, { turn: 2, ended: 'completed', landed: false })],
+  }
+  const row = render(view, { t, node: { data: { turn: 2 } }, useProjection: faces(goal, auditing) })
+  assert.match(wordsOf(row), /^目标自迭代/)
+  assert.equal(rowElement(row).props['data-live'], '')
+  // A different turn with no round record never borrows the newest round.
+  assert.equal(render(view, { t, node: { data: { turn: 8 } }, useProjection: faces(goal, auditing) }), null)
+})
+
 test('a create_goal that never iterated says 无需迭代 on its first turn', () => {
   const { captured, render, t } = boot()
   const view = rowComponent(captured)
@@ -337,12 +382,14 @@ test('a create_goal that never iterated says 无需迭代 on its first turn', ()
   ]
   const oneGoal = { goal: { id: 'goal-1', phase: 'complete', objective: 'x' }, roundsStarted: 1 }
   const one = { goalId: 'goal-1', roundsStarted: 1, rounds: oneGoalRound }
-  assert.equal(render(view, { t, node: { data: { turn: 1 } }, useProjection: faces(oneGoal, one) }), null)
+  // Once the first goal round opens, the human turn's own row stays above the
+  // next round's header as 已迭代 — never 无需迭代, and never erased.
+  assert.match(wordsOf(render(view, { t, node: { data: { turn: 1 } }, useProjection: faces(oneGoal, one) })), /^目标已迭代/)
   const oneGoalRendered = render(view, { t, node: { data: { turn: 2 } }, useProjection: faces(oneGoal, one) })
   assert.match(wordsOf(oneGoalRendered), /^目标已完成/)
   assert.ok(textOf(oneGoalRendered).includes('共 2 轮'), 'two-turn create_goal completion shows total round count')
 
-  // A multi-round goal keeps the human turn silent; only its goal rounds speak.
+  // Every completed round keeps its line for the life of the goal.
   const rounds = [
     initial,
     record(1, {
@@ -358,7 +405,7 @@ test('a create_goal that never iterated says 无需迭代 on its first turn', ()
   ]
   const goal = { goal: { id: 'goal-1', phase: 'complete', objective: 'x' }, roundsStarted: 2 }
   const all = { goalId: 'goal-1', roundsStarted: 2, rounds }
-  assert.equal(render(view, { t, node: { data: { turn: 1 } }, useProjection: faces(goal, all) }), null)
+  assert.match(wordsOf(render(view, { t, node: { data: { turn: 1 } }, useProjection: faces(goal, all) })), /^目标已迭代/)
   assert.match(wordsOf(render(view, { t, node: { data: { turn: 2 } }, useProjection: faces(goal, all) })), /^目标已迭代/)
   assert.match(wordsOf(render(view, { t, node: { data: { turn: 3 } }, useProjection: faces(goal, all) })), /^目标已完成/)
 })
@@ -1110,7 +1157,7 @@ test('history mounts skip replay while live transitions animate all outcomes and
     rowElement(opened).props.onClick()
     const closing = liveBoot.render(liveView, props)
     assert.equal(pick(closing, (el) => el.props?.className === 'dsh-gi-dwrap')[0]?.props['data-open'], 'false')
-    await new Promise((resolve) => setTimeout(resolve, 260))
+    await new Promise((resolve) => setTimeout(resolve, 380))
     const unmounted = liveBoot.render(liveView, props)
     assert.equal(pick(unmounted, (el) => el.props?.className === 'dsh-gi-dwrap').length, 0)
   }
@@ -1148,7 +1195,18 @@ test('verdict drawer uses interruptible WAAPI height animation without scroll-an
     scrollHeight: 96,
     getBoundingClientRect: () => ({ height: liveHeight }),
     animate(keyframes, options) {
-      const anim = { keyframes: json(keyframes), options: json(options), cancelled: false, onfinish: null, oncancel: null, cancel() { this.cancelled = true; this.oncancel?.() } }
+      const anim = {
+        keyframes: json(keyframes),
+        options: json(options),
+        cancelled: false,
+        pauses: 0,
+        plays: 0,
+        onfinish: null,
+        oncancel: null,
+        pause() { this.pauses += 1 },
+        play() { this.plays += 1 },
+        cancel() { this.cancelled = true; this.oncancel?.() },
+      }
       anims.push(anim)
       return anim
     },
@@ -1162,6 +1220,10 @@ test('verdict drawer uses interruptible WAAPI height animation without scroll-an
   assert.equal(anims.length, 1)
   assert.equal(anims[0].keyframes[0].height, '0px')
   assert.equal(anims[0].keyframes[1].height, '96px')
+  // Fluid, immediately responsive curve; no pause waiting for an extra frame.
+  assert.equal(anims[0].options.duration, 400)
+  assert.equal(anims[0].options.easing, 'cubic-bezier(0.25, 0.1, 0.25, 1)')
+  assert.equal(anims[0].pauses, 0, 'open starts in the click frame, not one frame later')
 
   // Clicking collapse starts WAAPI from live height -> 0px
   liveHeight = 64
@@ -1171,6 +1233,9 @@ test('verdict drawer uses interruptible WAAPI height animation without scroll-an
   assert.equal(anims.length, 2)
   assert.equal(anims[1].keyframes[0].height, '64px')
   assert.equal(anims[1].keyframes.at(-1).height, '0px')
+  assert.equal(anims[1].options.duration, 320)
+  assert.equal(anims[1].options.easing, 'cubic-bezier(0.25, 0.1, 0.25, 1)')
+  assert.equal(anims[1].pauses, 0, 'collapse starts in the click frame, not one frame later')
   assert.equal(pick(closing, (el) => el.props?.className === 'dsh-gi-dwrap')[0]?.props['data-open'], 'false')
 
   // Clicking expand mid-collapse smoothly reverses from current height instead of snapping
@@ -1188,7 +1253,13 @@ test('verdict drawer uses interruptible WAAPI height animation without scroll-an
   render(view, props)
   assert.equal(anims.length, 4)
   anims[3].onfinish()
+  // The finished fill:both animation must stay applied until React removes the
+  // node; canceling it in onfinish snaps the full panel back for a frame.
+  assert.equal(anims[3].cancelled, false, 'collapse keeps its 0px/opacity-0 fill while unmounting')
   assert.equal(pick(render(view, props), (el) => el.props?.className === 'dsh-gi-dwrap').length, 0)
+  // React detaches the ref during unmount; that is where the animation is released.
+  wrap.props.ref(null)
+  assert.equal(anims[3].cancelled, true, 'unmount ref cleanup releases the held close animation')
 })
 
 test('stopped or broken rounds never render as green done, settled rows emit one span, and Divider resets on identity change', () => {
@@ -1296,6 +1367,10 @@ test('readable ink, a forced-colors focus ring and a clipped live region are in 
   assert.match(source, /\.\$\{P\}row\[data-done\],\.\$\{P\}row\[data-noop\],\.\$\{P\}row\[data-complete\]\{--gi-ink:var\(--gi-done-ink\)\}/)
   assert.match(source, /\.\$\{P\}row\[data-paused\]\{--gi-ink:var\(--gi-warn-ink\)\}/)
   assert.match(source, /\.\$\{P\}row\[data-blocked\]\{--gi-ink:var\(--gi-block-ink\)\}/)
+  // CJK glyph ink is taller than a line-height:1 box; the gradient is clipped to
+// the box, so a short line box made the bottom strokes vanish mid-sweep.
+  assert.match(source, /\.\$\{P\}t\{grid-area:1\/1;display:block;line-height:1\.5;/)
+  assert.match(source, /\.\$\{P\}sub\{[^}]*line-height:1\.5;/)
   // The drawer's key column is 11px text too; `label-caption` reads ~2.1:1.
   assert.match(source, /\.\$\{P\}vkey\{color:var\(--dsw-alias-label-secondary/)
   assert.doesNotMatch(source, /var\(--dsw-alias-label-caption/)

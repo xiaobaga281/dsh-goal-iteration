@@ -863,3 +863,44 @@ test('contract-question and evidence-gap parks are recognized as stopped and cle
     assert.equal(state.rounds[0].verdict?.kind, 'stopped')
   }
 })
+
+test('real timeline: create_goal round 0 lands and stays in the view after goal round 1 opens', () => {
+  const gid = 'goal-73fa1d5c-bbdc-4747-8120-093b380a8194'
+  const original = '对 dsh-native-uia 进行下一轮通用能力提升并完成验证'
+  const settled = `${original} 【用户确认】contract-1：全部现有场景类型`
+  let state = emptyRounds()
+  // The human turn (82) is already running when create_goal creates the goal.
+  state = foldRounds(state, { type: 'goal/change', data: { kind: 'goal/change', operation: 'create', goal: { id: gid, objective: original }, roundsStarted: 0 } })
+  assert.equal(state.initial, true)
+  // The human turn ends: it becomes round 0 and the audit begins.
+  state = foldRounds(state, { type: 'turn/end', data: { turn: 82, reason: { kind: 'completed' } } })
+  assert.deepEqual(roundsView(state).rounds.map(round => ({ round: round.round, turn: round.turn, ended: round.ended, landed: round.landed })), [{ round: 0, turn: 82, ended: 'completed', landed: false }])
+  // The audit settles the contract questions, rewrites the objective and resumes.
+  state = foldRounds(state, { type: 'goal/change', data: { kind: 'goal/change', operation: 'edit', goal: { id: gid, objective: settled }, roundsStarted: 0 } })
+  state = foldRounds(state, { type: 'goal/change', data: { kind: 'goal/change', operation: 'resume', goal: { id: gid, objective: settled }, roundsStarted: 0 } })
+  const landedView = roundsView(state)
+  assert.equal(landedView.rounds[0].landed, true)
+  assert.equal(landedView.rounds[0].verdict?.kind, 'failed')
+  assert.equal(roundOfTurn(landedView, 82)?.round, 0)
+  // The next turn starts as goal round 1: round 0 must remain in the view so
+  // the row above that new round's header can still be drawn.
+  state = foldRounds(state, { type: 'turn/start', data: { turn: 83 } })
+  state = foldRounds(state, { type: 'user/message', data: { turn: 83, source: { kind: 'goal', goalId: gid, round: 1, revision: 4 } } })
+  const runningView = roundsView(state)
+  assert.equal(runningView.roundsStarted, 1)
+  assert.deepEqual(roundsView(state).rounds.map(round => ({
+    round: round.round,
+    turn: round.turn,
+    ended: round.ended,
+    landed: round.landed,
+    ...(round.verdict === undefined ? {} : { verdictKind: round.verdict.kind }),
+  })), [
+    { round: 0, turn: 82, ended: 'completed', landed: true, verdictKind: 'failed' },
+    { round: 1, turn: 83, ended: '', landed: false },
+  ])
+  assert.equal(roundOfTurn(runningView, 82)?.landed, true)
+  assert.equal(roundOfTurn(runningView, 83)?.round, 1)
+  // An event with nothing for the fold keeps the very same state object.
+  const unchanged = foldRounds(state, { type: 'turn/end', data: { turn: 82, reason: { kind: 'completed' } } })
+  assert.equal(unchanged, state)
+})
