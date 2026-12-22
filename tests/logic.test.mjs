@@ -715,10 +715,13 @@ test('every line the plugin parks a goal with is recognised, and nothing else is
   const stalled = composeObjective({ ...base, focus: '换方向', notice: `${PARK.stalled}账本已连续 3 轮无变化）` }, 2000)
   const stopped = composeObjective({ ...base, focus: `${PARK.stopped}上面这些就是要接着做的）` }, 2000)
   const broken = composeObjective({ ...base, focus: PARK.error, notice: `${PARK.verifier}，目标发生错误；恢复后重审这一轮）` }, 2000)
+  const contractInvalid = composeObjective({ ...base, focus: PARK.error, notice: `${PARK.contractInvalid}要求 r5 的 quote 不在锚点里；恢复后会重新生成合同）` }, 2000)
   assert.deepEqual(parkedObjective(budget), { parked: true, kind: 'budget', focus: '收尾' })
   assert.deepEqual(parkedObjective(stalled), { parked: true, kind: 'stalled', focus: '换方向' })
   assert.deepEqual(parkedObjective(stopped), { parked: true, kind: 'stopped', focus: '' })
   assert.deepEqual(parkedObjective(broken), { parked: true, kind: 'error', focus: '' })
+  assert.deepEqual(parkedObjective(contractInvalid), { parked: true, kind: 'contract', focus: '' })
+  assert.equal(parseVerdict(composeVerdict({ kind: 'contract', anchorHits: [], reason: '要求 r5 的 quote 不在锚点里', route: '' }))?.kind, 'contract', 'a rejected contract keeps its own verdict word')
 
   // A live objective — including one whose focus merely *mentions* stopping —
   // is not parked; its focus section is handed back as written, notice line
@@ -938,6 +941,28 @@ test('a contract must quote the anchor and keep one critical requirement', () =>
 
   const blocking = normalizeContract({ ...base, ambiguities: [{ text: 'done 指什么', blocking: true, question: '' }] })
   assert.equal(validateContract(blocking, anchor).valid, false)
+})
+
+test('a rejected contract is shown its own problems and bad quote back for correction', () => {
+  const anchor = '给御屏升级，在尽量不增加大量工具的前提下提升可操控性和稳定性'
+  const brief = '【用户确认】contract-1：以回归测试通过为准'
+  const rejected = normalizeContract({
+    version: 1,
+    goalReading: '升级御屏',
+    doneDefinition: '升级完成',
+    requirements: [
+      { id: 'r1', quote: '提升可操控性和稳定性', statement: '提升', evidenceNeeded: '记录', critical: true },
+      { id: 'r5', quote: '以回归测试通过为准', statement: '回归', evidenceNeeded: '测试', critical: true },
+    ],
+  })
+  const check = validateContract(rejected, anchor)
+  assert.ok(check.problems.some(item => item.code === 'CONTRACT_QUOTE_MISS'))
+  const retry = buildContractInput({ anchor, brief, problems: check.problems, rejected })
+  assert.match(retry, /上一版合同未通过校验/)
+  assert.match(retry, /要求 r5 的 quote 不在锚点里/)
+  assert.match(retry, /quote 必须是「锚点」里的逐字连续片段/)
+  assert.match(retry, /"r5"/, 'the rejected contract is handed back for the model to fix')
+  assert.doesNotMatch(buildContractInput({ anchor, brief }), /上一版合同未通过校验/, 'a first attempt carries no feedback block')
 })
 
 test('a contract ambiguity may carry 2–4 bounded options and bad shapes are rejected', () => {

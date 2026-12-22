@@ -44,6 +44,8 @@ export const PARK = {
   verifier: '（验证器本轮没能给出可读判决',
   /** Notices written when parking on a human question or an evidence/visual gap. */
   contract: '（目标合同待确认：',
+  /** Notice when the model could not produce a contract that passes validation. */
+  contractInvalid: '（目标合同未通过校验：',
   dispute: '（合同判据待确认：',
   evidence: '（目标已达成 · ',
   /** Notice written when the verifier's focus was withdrawn and nothing remains to bind. */
@@ -59,6 +61,7 @@ const VERDICT = {
   passed: '通过',
   failed: '未通过',
   stopped: '停机',
+  contract: '合同未通过校验',
   broken: '验证器故障',
 }
 
@@ -958,10 +961,13 @@ export function parseObjective(text, options) {
 export function parkedObjective(text) {
   const section = parseObjective(text).focus
   // A notice, when there is one, is the first line; the focus follows it.
-  const notice = ['stalled', 'budget', 'verifier', 'withheld'].find((kind) => section.startsWith(PARK[kind]))
+  const notice = ['stalled', 'budget', 'verifier', 'contractInvalid', 'withheld'].find((kind) => section.startsWith(PARK[kind]))
   const questionOrEvidence = ['contract', 'dispute', 'evidence'].find((kind) => section.startsWith(PARK[kind]))
   const lineEnd = section.indexOf('\n')
   const focus = notice === undefined ? section : (lineEnd < 0 ? '' : section.slice(lineEnd + 1).trim())
+  // A contract the model could not make valid is not a broken verifier: say
+  // what actually failed so the row reads "合同未通过校验", not "验证器故障".
+  if (notice === 'contractInvalid') return { parked: true, kind: 'contract', focus: '' }
   if (focus.startsWith(PARK.error)) return { parked: true, kind: 'error', focus: '' }
   if (focus.startsWith(PARK.stopped)) return { parked: true, kind: 'stopped', focus: '' }
   if (notice === 'withheld') return { parked: true, kind: 'stopped', focus: '' }
@@ -1912,8 +1918,32 @@ export function validateContract(contract, anchor) {
   return { valid: problems.length === 0, problems }
 }
 
+/**
+ * The feedback block for a contract reply that failed validation. The rejected
+ * contract is shown back to the model together with every problem so the next
+ * reply fixes the exact fault — typically a `quote` copied from 【用户确认】
+ * instead of the anchor's own words.
+ */
+function contractProblemsNote(problems, rejected) {
+  const lines = [
+    '',
+    '上一版合同未通过校验。请逐条修正下面的问题，重新输出完整合同 JSON：',
+    ...problems.map(item => `- ${item.message}`),
+  ]
+  if (rejected !== undefined && rejected !== null) {
+    const { history, ...body } = rejected
+    lines.push('', '上一版未通过的合同（供修正参考）：', JSON.stringify(body))
+  }
+  lines.push(
+    '',
+    '提醒：每条要求的 quote 必须是「锚点」里的逐字连续片段；「目标说明」及【用户确认】中的文字不是锚点，不能作为 quote。',
+  )
+  return lines.join('\n')
+}
+
 /** Build the model input for the contract stage. No evidence is passed here. */
-export function buildContractInput({ anchor, brief, gap, base }) {
+export function buildContractInput({ anchor, brief, gap, base, problems, rejected }) {
+  const list = Array.isArray(problems) ? problems : []
   return [
     '锚点（用户最初的目标，逐字不可改写）：',
     String(anchor ?? ''),
@@ -1921,6 +1951,7 @@ export function buildContractInput({ anchor, brief, gap, base }) {
     '目标说明（执行模型创建目标时的解释，只用于理解指代，不作为契约）：',
     String(brief ?? '').trim() || '（没有目标说明）',
     ...(gap === undefined || gap === null ? [] : [contractGapNote(gap, base)]),
+    ...(list.length === 0 ? [] : [contractProblemsNote(list, rejected)]),
     '',
     '请只输出合同 JSON。',
   ].join('\n')
@@ -2592,8 +2623,8 @@ function verdictOf(operation, objective) {
   }
   const parked = parkedObjective(objective)
   const kind = parked.parked
-    ? (parked.kind === 'error' ? 'broken' : 'stopped')
-    : (stated?.kind === 'passed' || stated?.kind === 'stopped' || stated?.kind === 'broken' ? stated.kind : 'failed')
+    ? (parked.kind === 'error' ? 'broken' : (parked.kind === 'contract' ? 'contract' : 'stopped'))
+    : (stated?.kind === 'passed' || stated?.kind === 'stopped' || stated?.kind === 'broken' || stated?.kind === 'contract' ? stated.kind : 'failed')
   return { kind, anchorHits: stated?.anchorHits ?? [], reason: stated?.reason ?? '', route: stated?.route ?? '' }
 }
 

@@ -39,6 +39,8 @@ window.__ModuleLoader__.load({
       'label.verdict.passed': '通过',
       'label.verdict.failed': '未通过',
       'label.verdict.stopped': '停机',
+      'label.verdict.contract': '合同未通过校验',
+      'label.contractInvalid': '目标合同未通过校验',
       'label.verdict.broken': '验证器故障',
       'label.reason': '理由',
       'label.route': '路由',
@@ -88,6 +90,8 @@ window.__ModuleLoader__.load({
       'label.verdict.passed': 'Passed',
       'label.verdict.failed': 'Failed',
       'label.verdict.stopped': 'Stopped',
+      'label.verdict.contract': 'Contract rejected',
+      'label.contractInvalid': 'Goal contract rejected',
       'label.verdict.broken': 'Verifier broke',
       'label.reason': 'Reason',
       'label.route': 'Route',
@@ -441,6 +445,7 @@ window.__ModuleLoader__.load({
       passed: { label: 'label.verdict.passed', tone: 'ok' },
       failed: { label: 'label.verdict.failed', tone: 'bad' },
       stopped: { label: 'label.verdict.stopped', tone: 'bad' },
+      contract: { label: 'label.verdict.contract', tone: 'bad' },
       broken: { label: 'label.verdict.broken', tone: 'bad' },
     }
 
@@ -619,13 +624,13 @@ window.__ModuleLoader__.load({
      */
     const resolveRow = (phase, landed, newest, roundsStarted, iterated = roundsStarted >= 2, verdictKind = '') => {
       if (!newest) {
-        if (verdictKind === 'stopped' || verdictKind === 'broken') return 'paused'
+        if (verdictKind === 'stopped' || verdictKind === 'contract' || verdictKind === 'broken') return 'paused'
         return landed ? 'done' : 'none'
       }
       if (phase === 'complete') {
         return iterated ? 'complete' : 'noop'
       }
-      if (verdictKind === 'stopped' || verdictKind === 'broken') {
+      if (verdictKind === 'stopped' || verdictKind === 'contract' || verdictKind === 'broken') {
         return phase === 'blocked' ? 'blocked' : 'paused'
       }
       if (landed) return 'done'
@@ -965,7 +970,9 @@ window.__ModuleLoader__.load({
       // person — is what stopped it. It is computed before the row's name because
       // a `role=button` row's children are presentational: a sentence that is not
       // part of `aria-label` is never spoken at all.
-      const why = !archived && kind === 'paused' && verdict?.kind === 'broken' ? t('label.error') : ''
+      const why = !archived && kind === 'paused' && verdict?.kind === 'broken'
+        ? t('label.error')
+        : (!archived && kind === 'paused' && verdict?.kind === 'contract' ? t('label.contractInvalid') : '')
       const displayRounds = hasInitial ? rowStarted + 1 : rowStarted
       const sub = kind === 'complete' && Number.isFinite(displayRounds) && displayRounds >= 2
         ? t('label.finishedRounds').replace('{rounds}', String(displayRounds))

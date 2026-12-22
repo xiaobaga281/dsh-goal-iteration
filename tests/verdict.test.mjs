@@ -600,6 +600,75 @@ test('a contract ambiguity the user answers regenerates the contract and continu
   assert.equal(h.state.input.includes('按 A 口径'), true, 'the verifier sees the confirmed interpretation')
 })
 
+test('a regenerated contract with an off-anchor quote gets one corrective retry with the exact problem', async () => {
+  const contractCalls = []
+  const h = harness({
+    events: makeEvents(1, 1),
+    userQuestions: {
+      async ask(request) {
+        return { answers: [{ id: request.questions[0].id, custom: '以回归测试通过为准' }] }
+      },
+    },
+    contract: (input) => {
+      contractCalls.push(input)
+      const base = {
+        version: 1,
+        goalReading: ANCHOR,
+        doneDefinition: '完成',
+        requirements: [{ id: 'c1', quote: HIT, statement: '接上指标', evidenceNeeded: '证据', critical: true }],
+        ambiguities: [],
+      }
+      if (contractCalls.length === 1) {
+        return JSON.stringify({ ...base, ambiguities: [{ text: '验收标准未定', blocking: true, question: '验收标准是什么？' }] })
+      }
+      if (contractCalls.length === 2) {
+        return JSON.stringify({
+          ...base,
+          requirements: [
+            ...base.requirements,
+            { id: 'r5', quote: '以回归测试通过为准', statement: '回归测试全部通过', evidenceNeeded: '测试输出', critical: true },
+          ],
+        })
+      }
+      return JSON.stringify(base)
+    },
+    reply: JSON.stringify({ passed: true, reason: '回归通过，已完成', anchorHits: [HIT], criteria: [{ id: 'c1', status: 'met', critical: true }], left: [] }),
+  })
+  await runTurn(h)
+  assert.equal(contractCalls.length, 3, 'the invalid reply is retried once on the same route')
+  assert.ok(contractCalls[1].includes('【用户确认】contract-1：以回归测试通过为准'))
+  assert.match(contractCalls[2], /上一版合同未通过校验/)
+  assert.match(contractCalls[2], /要求 r5 的 quote 不在锚点里/)
+  assert.match(contractCalls[2], /"r5"/, 'the rejected contract is handed back to the model')
+  assert.equal(h.state.goal.phase, 'complete', 'the corrected contract unblocks the audit')
+})
+
+test('a contract that stays invalid after the retry parks as 合同未通过校验, not a verifier fault', async () => {
+  let contractCalls = 0
+  const h = harness({
+    contract: () => {
+      contractCalls += 1
+      return JSON.stringify({
+        version: 1,
+        goalReading: ANCHOR,
+        doneDefinition: '完成',
+        requirements: [{ id: 'r5', quote: '不在锚点里的句子', statement: 'x', evidenceNeeded: 'y', critical: true }],
+        ambiguities: [],
+      })
+    },
+    reply: JSON.stringify({ passed: true, reason: '不该到这里', anchorHits: [HIT] }),
+  })
+  await runTurn(h)
+  assert.equal(contractCalls, 2, 'one attempt plus one corrective retry')
+  assert.equal(h.state.goal.phase, 'paused')
+  assert.equal(h.state.input, '', 'the verifier itself is never asked to judge evidence')
+  const written = parseObjective(h.state.goal.objective)
+  assert.equal(written?.verdict?.kind, 'contract')
+  assert.equal(written?.verdict?.reason, '合同未通过校验：要求 r5 的 quote 不在锚点里')
+  assert.match(h.state.goal.objective, /（目标合同未通过校验：/)
+  assert.match(h.state.goal.objective, /恢复后会重新生成合同/)
+})
+
 test('a passing verdict completes the goal and never asks for another round', async () => {
   const h = harness({ reply: '{"anchorHits":["12 个指标全部接上真实数据源"],"passed":true,"reason":"三个指标都指到了具体产物","nextFocus":""}' })
   await runTurn(h)

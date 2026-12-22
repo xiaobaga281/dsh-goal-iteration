@@ -606,8 +606,18 @@ export function apply(ctx, config) {
     }
   }
 
+  /** The error a contract that stays invalid after one corrective retry throws. */
+  function contractInvalidError(problems) {
+    const detail = problems.map(item => item.message).join('；')
+    const error = new Error(`合同未通过校验：${detail}`)
+    error.code = 'CONTRACT_INVALID'
+    error.detail = detail
+    error.problems = problems
+    return error
+  }
+
   async function generateContract({ goalId, anchor, brief, hash, routes, cfg, gap, base, sessionId, parentSignal }) {
-    const input = buildContractInput({ anchor, brief, gap, base })
+    const baseInput = buildContractInput({ anchor, brief, gap, base })
     // The contract asks the model to read the whole anchor and produce a
     // structured list; on reasoning routes the default verdict budget can be
     // spent before the first visible token. Give it a floor, still bounded by
@@ -618,66 +628,78 @@ export function apply(ctx, config) {
     for (let idx = 0; idx < routes.length; idx += 1) {
       const route = routes[idx]
       if (parentSignal?.aborted) throw new Error('contract aborted')
-      const timeoutMs = attemptTimeoutMs(cfg, input.length)
-      let controller = new AbortController()
-      let timer = setTimeout(() => controller.abort(), timeoutMs)
-      try {
-        let signal = linkSignal(controller.signal, parentSignal)
-        let reply = await callVerifier(ctx, route, contractCfg, input, signal, undefined, sessionId)
-        if (parentSignal?.aborted) throw new Error('contract aborted')
-        if (controller.signal.aborted) throw new Error(`contract timed out after ${timeoutMs}ms`)
-        // A reasoning route can spend the whole budget before its first visible
-        // token, or stop mid-JSON with a partial contract. In either case the
-        // reply is a budget truncation, not a judgement about the goal: ask the
-        // same route once with the host ceiling before blaming the model. The
-        // retry gets its own full timeout window: inheriting the time the first
-        // call burned would turn a slow-but-working route into a false park.
-        const truncated = reply.finish === 'length' || reply.finish === 'max-tokens'
-        if ((reply.text.trim() === '' || truncated) && contractCfg.verifierMaxTokens < 8192) {
-          diag({ step: 'contract-retry-budget', goalId, provider: route.provider, model: route.model, chars: reply.text.length, finish: reply.finish })
-          clearTimeout(timer)
-          controller = new AbortController()
-          timer = setTimeout(() => controller.abort(), timeoutMs)
-          signal = linkSignal(controller.signal, parentSignal)
-          reply = await callVerifier(ctx, route, { ...contractCfg, verifierMaxTokens: 8192 }, input, signal, undefined, sessionId)
+      let input = baseInput
+      // An invalid contract is a fixable format mistake (usually a quote copied
+      // from 【用户确认】 instead of the anchor), not a broken verifier: give the
+      // same route one corrective retry with the exact problems before moving on.
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const timeoutMs = attemptTimeoutMs(cfg, input.length)
+        let controller = new AbortController()
+        let timer = setTimeout(() => controller.abort(), timeoutMs)
+        try {
+          let signal = linkSignal(controller.signal, parentSignal)
+          let reply = await callVerifier(ctx, route, contractCfg, input, signal, undefined, sessionId)
           if (parentSignal?.aborted) throw new Error('contract aborted')
           if (controller.signal.aborted) throw new Error(`contract timed out after ${timeoutMs}ms`)
+          // A reasoning route can spend the whole budget before its first visible
+          // token, or stop mid-JSON with a partial contract. In either case the
+          // reply is a budget truncation, not a judgement about the goal: ask the
+          // same route once with the host ceiling before blaming the model. The
+          // retry gets its own full timeout window: inheriting the time the first
+          // call burned would turn a slow-but-working route into a false park.
+          const truncated = reply.finish === 'length' || reply.finish === 'max-tokens'
+          if ((reply.text.trim() === '' || truncated) && contractCfg.verifierMaxTokens < 8192) {
+            diag({ step: 'contract-retry-budget', goalId, provider: route.provider, model: route.model, chars: reply.text.length, finish: reply.finish })
+            clearTimeout(timer)
+            controller = new AbortController()
+            timer = setTimeout(() => controller.abort(), timeoutMs)
+            signal = linkSignal(controller.signal, parentSignal)
+            reply = await callVerifier(ctx, route, { ...contractCfg, verifierMaxTokens: 8192 }, input, signal, undefined, sessionId)
+            if (parentSignal?.aborted) throw new Error('contract aborted')
+            if (controller.signal.aborted) throw new Error(`contract timed out after ${timeoutMs}ms`)
+          }
+          const raw = extractJson(reply.text)
+          diag({ step: 'contract-reply', goalId, provider: route.provider, model: route.model, chars: reply.text.length, finish: reply.finish })
+          if (raw === undefined) throw new Error(`contract reply was unreadable (${reply.text.length} chars, finish=${reply.finish || 'unknown'})`)
+          const contract = normalizeContract(raw)
+          contract.goalId = goalId
+          contract.anchorHash = hash
+          contract.brief = String(brief ?? '').trim()
+          contract.revision = base === undefined ? 1 : Number(base.revision ?? 1) + 1
+          if (base !== undefined) {
+            const { history, ...previous } = base
+            contract.history = [...(Array.isArray(history) ? history : []), previous].slice(-3)
+          }
+          const check = validateContract(contract, anchor)
+          if (!check.valid) {
+            diag({ step: 'contract-invalid', goalId, attempt: attempt + 1, problems: check.problems })
+            if (attempt === 0) {
+              diag({ step: 'contract-retry-feedback', goalId, codes: check.problems.map(item => item.code) })
+              input = buildContractInput({ anchor, brief, gap, base, problems: check.problems, rejected: contract })
+              continue
+            }
+            failure = contractInvalidError(check.problems)
+            break
+          }
+          saveContractFor(goalId, contract, sessionId)
+          diag({ step: 'contract-created', goalId, revision: contract.revision, requirements: contract.requirements.length })
+          return contract
+        } catch (error) {
+          if (parentSignal?.aborted) throw error
+          failure = error
+          const unreachable = error?.routeUnreachable === true
+            || (controller.signal.aborted && error?.afterTools !== true)
+          // Only the configured attempt may refresh the configured key: a fallback
+          // failing must not re-break a configured route that recovered.
+          if (route.configuredRoute === true && unreachable) {
+            const reason = String(error?.message ?? error).slice(0, 200)
+            brokenRoutes.set(configuredKey, { at: Date.now(), reason })
+            diag({ step: 'route-broken', session: sessionId, provider: route.provider, model: route.model, reason })
+          }
+          break
+        } finally {
+          clearTimeout(timer)
         }
-        const raw = extractJson(reply.text)
-        diag({ step: 'contract-reply', goalId, provider: route.provider, model: route.model, chars: reply.text.length, finish: reply.finish })
-        if (raw === undefined) throw new Error(`contract reply was unreadable (${reply.text.length} chars, finish=${reply.finish || 'unknown'})`)
-        const contract = normalizeContract(raw)
-        contract.goalId = goalId
-        contract.anchorHash = hash
-        contract.brief = String(brief ?? '').trim()
-        contract.revision = base === undefined ? 1 : Number(base.revision ?? 1) + 1
-        if (base !== undefined) {
-          const { history, ...previous } = base
-          contract.history = [...(Array.isArray(history) ? history : []), previous].slice(-3)
-        }
-        const check = validateContract(contract, anchor)
-        if (!check.valid) {
-          failure = new Error(`contract invalid: ${check.problems.map(item => item.code).join(', ')}`)
-          diag({ step: 'contract-invalid', goalId, problems: check.problems })
-          continue
-        }
-        saveContractFor(goalId, contract, sessionId)
-        diag({ step: 'contract-created', goalId, revision: contract.revision, requirements: contract.requirements.length })
-        return contract
-      } catch (error) {
-        if (parentSignal?.aborted) throw error
-        failure = error
-        const unreachable = error?.routeUnreachable === true
-          || (controller.signal.aborted && error?.afterTools !== true)
-        // Only the configured attempt may refresh the configured key: a fallback
-        // failing must not re-break a configured route that recovered.
-        if (route.configuredRoute === true && unreachable) {
-          const reason = String(error?.message ?? error).slice(0, 200)
-          brokenRoutes.set(configuredKey, { at: Date.now(), reason })
-          diag({ step: 'route-broken', session: sessionId, provider: route.provider, model: route.model, reason })
-        }
-      } finally {
-        clearTimeout(timer)
       }
     }
     throw failure
@@ -3282,9 +3304,13 @@ export function apply(ctx, config) {
         // disarmed-but-active hides that from the person: it reads "in progress"
         // while nothing will ever move it. Park it where it can be seen, and
         // hand the turn back so the round is audited again once resumed.
+        // A contract that stayed invalid after its corrective retry is its own
+        // failure, not a verifier fault: park it with a readable reason so the
+        // person (and the row) sees 「合同未通过校验」 instead of 「验证器故障」.
+        const contractInvalid = error?.code === 'CONTRACT_INVALID'
         const reason = error?.message ?? String(error)
         trace({ step: 'verify-failed', turn, round, reason })
-        warn(`verifier failed on round ${round}: ${reason}`)
+        warn(`${contractInvalid ? 'contract invalid' : 'verifier failed'} on round ${round}: ${reason}`)
         unsee(session, `${goalId}:${auditedTurn}`)
         try {
           const parked = ctx.goals.get(agent)
@@ -3298,8 +3324,10 @@ export function apply(ctx, config) {
               carried,
               focus: PARK.error,
               acceptance,
-              notice: `${PARK.verifier}，目标发生错误；恢复后重审这一轮）`,
-              verdict: { kind: 'broken', reason: String(reason).slice(0, 160), route: usedRoute },
+              notice: contractInvalid
+                ? `${PARK.contractInvalid}${String(error?.detail ?? reason).slice(0, 120)}；恢复后会重新生成合同）`
+                : `${PARK.verifier}，目标发生错误；恢复后重审这一轮）`,
+              verdict: { kind: contractInvalid ? 'contract' : 'broken', reason: String(reason).slice(0, 160), route: usedRoute },
               cap: cfg.maxObjectiveChars,
             })
             if (result.paused) trace({ step: 'parked', turn, round, phase: 'paused' })

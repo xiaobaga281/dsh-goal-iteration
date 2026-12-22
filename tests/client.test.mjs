@@ -831,6 +831,10 @@ test('every word the row can say comes from one table', () => {
     ),
   })
   assert.match(textOf(brokenRow({ kind: 'broken', reason: '路由不可达', route: '' })), /目标发生错误/)
+  const contractRow = textOf(brokenRow({ kind: 'contract', reason: '合同未通过校验：要求 r5 的 quote 不在锚点里', route: '' }))
+  assert.match(contractRow, /目标合同未通过校验/, 'a rejected contract says so instead of blaming the verifier')
+  assert.ok(!contractRow.includes('目标发生错误'))
+  assert.ok(!contractRow.includes('验证器故障'))
   assert.ok(!textOf(draw({ phase: 'paused' })).includes('目标发生错误'))
 })
 

@@ -294,6 +294,14 @@ test('a parked objective reads back as a stop, and as the error it was', () => {
   const broken = composeObjective({ anchor: ANCHOR, focus: PARK.error, notice: `${PARK.verifier}，目标发生错误）` }, 2000)
   state = foldAll([goalChange('create', ANCHOR), goalMessage(1, 1, 1, ANCHOR), ended(1), goalChange('edit', broken)])
   assert.deepEqual(roundsView(state).rounds[0].verdict, { kind: 'broken', anchorHits: [], reason: '', route: '' })
+  const contractBad = composeObjective({
+    anchor: ANCHOR,
+    focus: PARK.error,
+    notice: `${PARK.contractInvalid}要求 r5 的 quote 不在锚点里；恢复后会重新生成合同）`,
+    verdict: { kind: 'contract', anchorHits: [], reason: '合同未通过校验：要求 r5 的 quote 不在锚点里', route: '' },
+  }, 2000)
+  state = foldAll([goalChange('create', ANCHOR), goalMessage(1, 1, 1, ANCHOR), ended(1), goalChange('edit', contractBad)])
+  assert.equal(roundsView(state).rounds[0].verdict.kind, 'contract', 'a rejected contract projects as its own verdict, not a verifier fault')
   // The anchor clauses, the route and the reason travel in the objective's own
   // verdict segment.
   const withReason = composeObjective({
