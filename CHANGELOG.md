@@ -1,5 +1,20 @@
 # 变更记录
 
+## 2.34.1 — 修复 DSH 0.3 模型目录迁移后「指定模型」退化成输入框
+
+**这次更新后，你会看到**
+
+* **插件详情页的「指定模型」重新变回下拉选择框。** DSH 0.3.0-rc.4 把模型目录从 `remote.session.modelCatalog()` 迁到了 `remote.models.catalog()`（`models` namespace）。客户端此前仍读旧接口，读不到目录就按设计退化为手填 id；现在优先用 `ctx.get('remote.models').catalog()`，在 0.2.x 旧宿主上回退 `remote.session.modelCatalog()`。`remote.models` 不写进 `inject`（0.2.x 没有这个服务，写成必需依赖会让整页加载不了），兼容区间不变。
+
+**验证**
+
+* 333 条测试全部通过（2.34.0 的 331 条 + 2 条客户端回归测试：`models.catalog()` 优先、旧宿主 `session.modelCatalog()` 回退；`client` 35 → 37）。
+* `node --check client.js`、`git diff --check` 通过。
+
+**使用时注意**
+
+* 桌面端 DSH 需完全退出再重启（点窗口关闭只会最小化到托盘），新的 `client.js` 才会加载。
+
 ## 2.34.0 — 提问优先于停车，并按真实宿主事件形状修复证据与门禁
 
 **这次更新后，你会看到**

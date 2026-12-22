@@ -411,12 +411,14 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * The Host model catalog sits behind `ctx.remote.session`. Read it
-     * defensively: a bundle that cannot reach it degrades to typed ids rather
-     * than hiding the page, and the row in the conversation flow never depends
-     * on it.
+     * The Host model catalog sits behind the `models` Remote namespace since
+     * DSH 0.3.0-rc.4 (`remote.models.catalog()`); older Hosts expose it as
+     * `remote.session.modelCatalog()`. Read it defensively: a bundle that
+     * cannot reach it degrades to typed ids rather than hiding the page, and
+     * the row in the conversation flow never depends on it.
      */
     let remoteApi = null
+    let pluginCtx = null
 
     /**
      * The chat view sorts the whole transcript by `anchorSeq`, a float. The
@@ -442,11 +444,26 @@ window.__ModuleLoader__.load({
       broken: { label: 'label.verdict.broken', tone: 'bad' },
     }
 
-    /** The session remote, or undefined when this bundle cannot reach one. */
+    /**
+     * A loader for the Host model catalog, or undefined when this bundle
+     * cannot reach one. `remote.models` is deliberately not named in `inject`:
+     * a 0.2.x Host has no such service, and a required dependency would keep
+     * this whole client from loading there. `ctx.get` reads a service without
+     * the inject requirement; the old session method stays as the fallback.
+     */
     const catalogApi = () => {
       try {
-        if (remoteApi === null || remoteApi === undefined) return undefined
-        return remoteApi.session
+        const models = pluginCtx !== null && typeof pluginCtx.get === 'function'
+          ? pluginCtx.get('remote.models')
+          : undefined
+        if (models !== undefined && models !== null && typeof models.catalog === 'function') {
+          return () => models.catalog()
+        }
+        const session = remoteApi?.session
+        if (session !== undefined && session !== null && typeof session.modelCatalog === 'function') {
+          return () => session.modelCatalog()
+        }
+        return undefined
       } catch {
         return undefined
       }
@@ -488,9 +505,9 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         let alive = true
         const api = catalogApi()
-        if (api === undefined || api === null || typeof api.modelCatalog !== 'function') return () => {}
+        if (api === undefined) return () => {}
         Promise.resolve()
-          .then(() => api.modelCatalog())
+          .then(() => api())
           .then((response) => {
             if (!alive) return
             if (response !== null && typeof response === 'object' && response.ok === true) {
@@ -1344,13 +1361,16 @@ window.__ModuleLoader__.load({
     })
 
     return {
-      // `remote.session` is what answers the Host model catalog. It is a real
-      // cordis service, so it must be named here or `ctx.remote` stays undefined
-      // and the page silently falls back to typed ids.
+      // `remote.session` is the legacy path to the Host model catalog (it is a
+      // real cordis service, so it must be named here for the fallback).
+      // `remote.models` is read via `ctx.get` instead of `inject` because the
+      // namespace does not exist on 0.2.x Hosts and a required dependency would
+      // stop this client from loading there.
       inject: ['uiConversation', 'slots', 'locale', 'remote', 'remote.session'],
       apply(ctx) {
         // Read defensively: the row in the conversation flow must survive a
         // browser bundle where the session remote is not mounted.
+        pluginCtx = ctx
         try { remoteApi = ctx.remote ?? null } catch { remoteApi = null }
         ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'goal-iteration: dictionaries')
         ctx.effect(installStyle, 'goal-iteration: stylesheet')

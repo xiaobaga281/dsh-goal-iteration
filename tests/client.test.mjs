@@ -126,12 +126,19 @@ function context(remote = null) {
     },
   }
   if (remote !== null) ctx.remote = remote
+  // Cordis `ctx.get` reads a service without the `inject` requirement; the
+  // client uses it for the optional `remote.models` namespace.
+  ctx.get = (name) => {
+    if (name === 'remote.models') return remote?.models
+    if (name === 'remote.session') return remote?.session
+    return undefined
+  }
   return { captured, ctx }
 }
 
-/** A `ctx.remote` whose session namespace answers the live model directory. */
+/** A `ctx.remote` whose models namespace answers the live model directory. */
 const catalogRemote = (groups) => ({
-  session: { modelCatalog: async () => ({ ok: true, value: { groups, failures: [] } }) },
+  models: { catalog: async () => ({ ok: true, value: { groups, failures: [] } }) },
 })
 
 /** Dispatch through the per-event-type matcher table the bundle registers. */
@@ -655,6 +662,45 @@ test('a live model catalog turns the two route fields into pickers', async () =>
     { op: 'set', path: ['provider'], value: 'workbuddy' },
     { op: 'set', path: ['model'], value: 'deepseek-v4' },
   ])
+})
+
+test('the models namespace is preferred over the legacy session catalog', async () => {
+  const groups = [{ id: 'workbuddy', name: 'WorkBuddy', models: [{ id: 'deepseek-v4', name: 'DeepSeek-V4.1-Flash' }] }]
+  let modelsCalls = 0
+  let sessionCalls = 0
+  const remote = {
+    models: { catalog: async () => { modelsCalls += 1; return { ok: true, value: { groups, failures: [] } } } },
+    session: { modelCatalog: async () => { sessionCalls += 1; return { ok: true, value: { groups: [], failures: [] } } } },
+  }
+  const { captured, render, t } = boot(remote)
+  const [, view] = captured.slots.find(([name]) => name === 'plugins.row.config')
+  const form = formFace({ provider: '', model: '', maxRounds: 8 }, [])
+  const page = { view: 'page', form, t }
+  render(view.component, page)
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  let node = render(view.component, page)
+  pick(node, (element) => element.type === 'select')[0].props.onChange({ target: { value: 'custom' } })
+  node = render(view.component, page)
+  const selects = pick(node, (element) => element.type === 'select')
+  assert.equal(selects.length, 3, 'the current models namespace drives the pickers')
+  assert.equal(modelsCalls, 1)
+  assert.equal(sessionCalls, 0, 'the legacy method is not called when models exists')
+})
+
+test('an older Host with only session.modelCatalog still gets pickers', async () => {
+  const groups = [{ id: 'loomy', name: 'Loomy', models: [{ id: 'spark', name: 'Spark-X2.6' }] }]
+  const { captured, render, t } = boot({ session: { modelCatalog: async () => ({ ok: true, value: { groups, failures: [] } }) } })
+  const [, view] = captured.slots.find(([name]) => name === 'plugins.row.config')
+  const form = formFace({ provider: '', model: '', maxRounds: 8 }, [])
+  const page = { view: 'page', form, t }
+  render(view.component, page)
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  let node = render(view.component, page)
+  pick(node, (element) => element.type === 'select')[0].props.onChange({ target: { value: 'custom' } })
+  node = render(view.component, page)
+  const selects = pick(node, (element) => element.type === 'select')
+  assert.equal(selects.length, 3, 'the old session method still turns the fields into pickers')
+  assert.deepEqual(json(selects[1].children.map((option) => option.props.value)), ['', 'loomy'])
 })
 
 test('the summary shows catalog names rather than stored ids', async () => {
@@ -1381,7 +1427,7 @@ test('a half-shaped catalog degrades to typed ids instead of throwing', async ()
     null,
   ]
   for (const value of cases) {
-    const { captured, render, t } = boot({ session: { modelCatalog: async () => ({ ok: true, value }) } })
+    const { captured, render, t } = boot({ models: { catalog: async () => ({ ok: true, value }) } })
     const [, view] = captured.slots.find(([name]) => name === 'plugins.row.config')
     const form = formFace({ provider: '', model: '', maxRounds: 8 }, [])
     const page = { view: 'page', form, t }

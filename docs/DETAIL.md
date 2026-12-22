@@ -288,7 +288,7 @@ ctx.slots.inject('plugins.row.config', () => ctx.slots.register({
 - **路由是成对的**。「指定」模式在两个输入都非空之前禁用保存；切回「跟随」时两个字段一起 `unset`。
 - **模式是状态，不是推导**（draft 里单独存 `mode`，否则刚切到「指定」时 select 会跳回「跟随」）。
 - **volatile 字段必须标 `.volatile()`**，否则 `dsh-settings` 的 `describe()` 里 `volatileForm(schema) === undefined → return []`，页面只剩一句「当前无法读写这个插件的配置」。`provider` / `model` / `maxRounds` 是 volatile，保存后不重启插件，`plainConfig(config)` 每次调用重新解包。
-- **模型目录来自宿主**：`ctx.remote.session.modelCatalog()` 回 `{ ok, value: { groups: [{ id, name, models: [{ id, name }] }] } }`。写回去的是 `id`；手写 profile 可能只写了显示名，Host 侧 `canonicalProvider()` 会按 id 找、找不到按名字反查。
+- **模型目录来自宿主**：DSH 0.3.0-rc.4 起是 `remote.models.catalog()`（`models` namespace）；更老的宿主是 `remote.session.modelCatalog()`。两者都回 `{ ok, value: { groups: [{ id, name, models: [{ id, name }] }] } }`。客户端用 `ctx.get('remote.models')` 读——不写进 `inject`，否则 0.2.x 宿主没有这个服务会让整页挂不上；拿不到就回退旧方法。写回去的是 `id`；手写 profile 可能只写了显示名，Host 侧 `canonicalProvider()` 会按 id 找、找不到按名字反查。
 - 目录里消失的路由/模型在下拉里**额外插一条** `xxx · 已不在目录中`，不静默替换。
 
 ## 状态与重启
@@ -306,7 +306,7 @@ ctx.slots.inject('plugins.row.config', () => ctx.slots.register({
 
 - 需要 `agents` / `goals` / `llm` / `tools` / `systemPrompt` / `sessions` 六个服务，外加 `sessionProjections`。未启用目标模式时，守卫和验证都不会触发。
 - `sessionProjections` 缺失（旧宿主 / 测试 harness）时插件照常加载：不注册投影，`roundFacts` 退回事件扫描，只是浏览器那一行没人给它数据。代码里的门是 `typeof ctx.sessionProjections?.register === 'function'`。测试同时覆盖两条路径——`verdict.test.mjs` 走回退，`projection.test.mjs` 走投影。
-- 配置页另外读浏览器侧的 `ctx.remote.session`，缺了只让选择器退回手填，不影响轮末验证。
+- 配置页另外读浏览器侧的 `remote.models`（`ctx.get`，旧宿主回退 `remote.session.modelCatalog`），都缺了只让选择器退回手填，不影响轮末验证。
 - `userQuestions` 也是可选服务：缺失、`askUser:false` 或 `askUserMax:0` 时验证器不注册 `ask_user_question`，Host 的强制提问也得到 `unavailable`（照常停车并写明「无法提问」），其余流程不受影响；headless / 无交互客户端的 profile 不会出现提问框。
 - 验证器调用会产生额外模型请求；路由打不通时每次审计最多两条请求。
 - 停下（无 focus / 预算尽 / 停滞 / 验证器坏）一律 `pause`，不 `block`：目标是停下来等人，不是失败。
