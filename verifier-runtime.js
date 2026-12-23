@@ -9,6 +9,7 @@
  */
 
 import { ASK_TOOL_NAME } from './questions.js'
+import { redactModelText } from './evidence-privacy.js'
 
 /** Source kind of the auxiliary verifier call. */
 const VERIFIER_SOURCE = { kind: 'goal-iteration-verifier' }
@@ -60,7 +61,8 @@ export function createVerifierRuntime({ createUserMessage, createAssistantMessag
   /**
    * A verifier call with a bounded, read-only artifact-tool loop.
    *
-   * `hooks` is optional and the closure/first-pass callers omit it:
+   * `hooks` is optional. `assertScope` checks current authority before any new
+   * provider/tool request and after waits. Its error is not a route failure.
    *   - `onToolStart` runs before a tool executes (the attempt window is cleared,
    *     so a slow render or a question box is not charged to the route), and
    *   - `onToolExecuted` runs after each successful tool call (the attempt window
@@ -74,7 +76,10 @@ export function createVerifierRuntime({ createUserMessage, createAssistantMessag
   async function callVerifier(ctx, route, cfg, input, signal, toolkit, sessionId, hooks) {
     const onToolStart = typeof hooks?.onToolStart === 'function' ? hooks.onToolStart : undefined
     const onToolExecuted = typeof hooks?.onToolExecuted === 'function' ? hooks.onToolExecuted : undefined
+    let revoked=false, refusal
+    const assertScope=()=>{if(revoked)throw refusal;try{hooks?.assertScope?.()}catch(error){revoked=true;refusal=error;throw error}}
     let call
+    assertScope()
     try {
       call = await ctx.llm.prepareCall({
         provider: route.provider,
@@ -82,13 +87,15 @@ export function createVerifierRuntime({ createUserMessage, createAssistantMessag
         maxTokens: cfg.verifierMaxTokens,
       }, signal)
     } catch (error) {
+      assertScope()
       // Tag it so the caller can tell "the route is down" from "the model
       // answered badly": only the former is worth remembering.
       if (error !== null && typeof error === 'object') error.routeUnreachable = true
       throw error
     }
+    assertScope()
     const messages = [createUserMessage({
-      content: [{ type: 'text', text: input }],
+      content: [{ type: 'text', text: redactModelText(input) }],
       source: VERIFIER_SOURCE,
     })]
     const tools = toolkit === undefined ? undefined : toolkit.schemas
@@ -107,21 +114,29 @@ export function createVerifierRuntime({ createUserMessage, createAssistantMessag
       // The first request may discover that the route cannot take tools at all;
       // that is a degraded audit, not a dead goal, so it is retried once as text.
       let result
+      assertScope()
       try {
         result = await streamVerifier(ctx, call.config, messages, toolsDegraded ? undefined : tools, cfg, signal, sessionId)
       } catch (error) {
+        assertScope()
         if (signal?.aborted || tools === undefined || toolsDegraded || step > 0) {
           if (!signal?.aborted && error !== null && typeof error === 'object') error.routeUnreachable = true
           throw afterTools(error)
         }
         try {
+          const evidence = toolkit?.fallbackText?.() ?? ''
+          if (evidence) messages.push(createUserMessage({source:VERIFIER_SOURCE,content:[{type:'text',text:'本路由无工具，以下仅为本次已读取的完整小文件；未列文件没有获得读取凭据。\n'+redactModelText(evidence)}]}))
+          if (hooks?.onToolsDegraded) await hooks.onToolsDegraded()
+          assertScope()
           result = await streamVerifier(ctx, call.config, messages, undefined, cfg, signal, sessionId)
           toolsDegraded = true
         } catch (retryError) {
+          assertScope()
           if (!signal?.aborted && retryError !== null && typeof retryError === 'object') retryError.routeUnreachable = true
           throw afterTools(retryError)
         }
       }
+      assertScope()
       if (result.calls.length === 0 || toolkit === undefined || toolsDegraded) {
         if (result.text === '' && result.failure !== null) {
           const error = new Error(String(result.failure?.message ?? 'verifier route failed'))
@@ -153,18 +168,21 @@ export function createVerifierRuntime({ createUserMessage, createAssistantMessag
           if (onToolStart !== undefined) {
             try { onToolStart(executed) } catch { /* timer bookkeeping only */ }
           }
+          assertScope()
           try {
             outcome = await toolkit.run(item, signal)
           } catch (error) {
+            assertScope()
             throw afterTools(error)
           }
+          assertScope()
           if (onToolExecuted !== undefined) {
             try { onToolExecuted(executed) } catch { /* timer bookkeeping only */ }
           }
         }
         messages.push(createToolResultMessage({
           callId: item.id,
-          content: Array.isArray(outcome.content) ? outcome.content : [{ type: 'text', text: outcome.text }],
+          content: Array.isArray(outcome.content) ? outcome.content.map(block => block?.type === 'text' ? {...block, text:redactModelText(block.text)} : block) : [{ type:'text', text:redactModelText(outcome.text) }],
           isError: outcome.isError === true,
         }))
       }
@@ -172,11 +190,14 @@ export function createVerifierRuntime({ createUserMessage, createAssistantMessag
         // Force the answer: the tools are withdrawn and the model has to write
         // the JSON with what it already read.
         let final
+        assertScope()
         try {
           final = await streamVerifier(ctx, call.config, messages, undefined, cfg, signal, sessionId)
         } catch (error) {
+          assertScope()
           throw afterTools(error)
         }
+        assertScope()
         if (final.text === '' && final.failure !== null) {
           const error = new Error(String(final.failure?.message ?? 'verifier route failed'))
           error.routeUnreachable = true

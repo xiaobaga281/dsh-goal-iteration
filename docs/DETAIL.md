@@ -2,6 +2,35 @@
 
 面向维护者。README 讲机制，这里讲代码落点、时序和踩过的坑。宿主那套「目标 / 轮次 / 完成权」的完整流程另有专文：[FLOW.md](FLOW.md)——改任何跟轮次、位置、完成权有关的代码之前先读它。
 
+## 2.36.0：进展不是验收
+
+`progress-policy.js` 从原话里核对可选的有限声明；`progress-evidence.js` 从已授权、已读且版本一致的实际材料提取当前观察；`progress.js` 只判断同一焦点还能否推进。三者不为验证器新增工具权限。没有计划、来源不可信、范围或历史不连续时，使用原停滞判断。旧合同与没有本版进展信息的会话不需要迁移。
+
+| 可观测对象 | 可证明 | 不能据此推断 |
+| --- | --- | --- |
+| 合同明定页码、工作表或有限单元格范围 | 当前版本新增看过哪些原定位置 | 已修好、排版合格或整份文档已验收 |
+| 单一命名 JSON 交付物，且肯定式原话明确配对了稳定路径及标量值 | 受限本地文件当前有哪些值确实符合；已符合的值现在是否退回 | 本地抄录代表外部系统已改变，或整项自动验过 |
+| 自述、自由文字质量、普通命令输出、无法单独归因的外部状态 | 继续由原合同和原验证路径审理 | 从调用次数、输出哈希、文件改动或主观百分比推断增量 |
+
+JSON 当前值按类型严格比较；不作自然语言推断，不支持任意查询/表达式。只在范围和预算内读取，不全盘扫描。对明确断言的直接反证可以阻止误完成；观察匹配不能替代最终审计、范围检查与证据销账。进展状态仅是当前会话中自然续轮的本地辅助；若同一目标期间权限改变（即使随后恢复）、人工改目标或模型/工作根变化，则不凭旧状态放行。没有新增且可核验的推进时按原预算与停机条件交接，不虚构另一种方法，更不会为重试派发有副作用的操作。
+
+**2.36.1 的边界修正。** 同一焦点组合内，暂时无法观察部分对象时，保留已计过的覆盖，不能靠恢复同一结果再获续轮。前后两次浏览同版同表的区块可合成明确要求的矩形，仍需每格有实际覆盖；不能把局部范围写成整表。明确 JSON 断言的对象若已完整读取且确认编码或语法损坏，可成为拒签依据，不把无法读取当损坏。JSON Pointer 命中受保护字段时不返回该数据、不记读回；并不保证能识别任意业务秘密。
+
+## 2.35.0：取证边界与恢复
+
+合同负责“要交付什么”，验证器判断观察到的结果是否满足该项，Host 决定能不能提交。读取回执只证明观察过某个版本或范围，不等同于语义验收成功。未授权根目录外的已登记项仍保留待核验义务，但不越界读它；恢复到原授权范围后可再核验。
+
+| 交付类型 | Host / 验证器能使用的材料 | 不算证据 |
+| --- | --- | --- |
+| 对话内答复 | 这轮实际递交的文字，按其内容审要求 | 以“我已经做了”代替外部动作回执 |
+| 执行或服务操作 | 当前会话的真实工具结果；检查记录关联调用、退出情况与输出版本 | 只有调用、没有结果，或失败的命令被表述为成功 |
+| 文件内容 | 已授权产物的实际当前版本；按行、查询或 JSON Pointer 定位 | 只列文件名、读取旧版本或把另一份文件的读回算在此处 |
+| 视觉交付 | 实际展示过的图或文档页、工作表与范围，或对明确范围的人工决定 | 用纯文本提取证明排版、用一页代表明确要求的全部页 |
+
+宿主自然续轮时，可以只复用同一活跃 agent、相同授权目录和验证路由下未变化的文件观察；用户修订、路由或文件版本变化会拦住不适用的旧记录。第二轮仍要重新判断要求，并不继承上次的“通过”或用户签收。对话回答可以作为验收的交付正文，但不等于外部操作的收据。旧合同缺渠道且只有自述时，对这类不确定项单独校准；无法判定时不自动放行。
+
+取证没有通用 shell 或写权限。用原有的两个只读入口查询、分页和补读；官方问答仅在宿主提供且配置允许时出现。可补的证据和需要人判断的证据分开处理，避免在同一缺口上反复花预算。文本出口做脱敏，但不保证任意秘密都能自动识别，也不对图像内文字作万能遮盖。
+
 ## 文件
 
 | 文件 | 职责 |
@@ -12,13 +41,15 @@
 | `artifact-toolkit.js` | 验证器的只读产物工具：`createArtifactToolkit` 生成 `list_artifacts` / `read_artifact`（文本/HTML/OOXML 有界摘录、图片附件、`officeKit` 按页渲染）与共享的 `ask_user_question` schema；受字节/调用/图片预算限制，`run(call, signal)` 统一执行，`readIds` / `visualReadIds` / `renderFailedIds` 回给验证器。2.33.x 起从 `index.js` 拆出，行为不变 |
 | `verifier-runtime.js` | 验证器运行时：`createVerifierRuntime({ createUserMessage, createAssistantMessage, createToolResultMessage })` 返回 `streamVerifier` / `callVerifier`——模型流收集、最多 4 次模型往返的工具循环、工具超时/降级与 `afterTools` 归因；宿主消息构造器由 `index.js` 注入，模块本身不依赖宿主包 |
 | `questions.js` | 提问：`ask_user_question` 工具 schema、问题/答案归一化、`createAskSession`（一轮一个提问会话，模型自己的工具调用与 Host 强制提问共用 `askUserMax` 预算与超时）、从判决/合同/门禁里识别「只有人能回答的疑问」并生成问题文本、提问结果的中文措辞 |
-| `sidecar.js` | 每个目标的 JSON sidecar 存储：按 session + goal 分文件、原子写（临时文件 + rename，Windows EPERM/EBUSY 回退原地写）、旧版未分 session 文件的只读回退 |
+| `sidecar.js` | 每个目标的 JSON 存储，按 session + goal 分文件；同目录独占临时文件、刷新后 rename，替换失败保留旧文件。只在 scoped 文件确实不存在时回读旧格式。 |
+| `trusted-evidence.js` | 将判据、实际观察、产物版本及视觉覆盖范围关联；完成前重核关联依赖。 |
+| `evidence-privacy.js` | 验证器文本出口的脱敏处理，不修改用户原文件。不保证能识别任意秘密，也不代替图像隐私审查。 |
 | `client.js` | Client 半：对话流里的那一行（六种状态 + 可展开的判决），以及插件页里本行的配置页 |
 | `tests/logic.test.mjs` | `logic.js` 的单元测试，`node --test` 直接跑 |
 | `tests/artifacts.test.mjs` | 产物审计：写入/补丁路径提取、只写不读拒绝、读/验证命令、`echo` 不算、stale/missing/unchecked、图片/密钥/忽略目录/越界、上限、goal 隔离的 sidecar 往返、判决引用 |
 | `tests/host.test.mjs` | Host 装配冒烟测试：用假 DSH 包加载 `index.js`，验证守卫、按 agent 注册的提示段及其生命周期、schema↔配置页对照、`askUserMax` 默认 3（schema 与 `resolveConfig` 两处）、所有停车走同一个 `parkGoal` 与合同/判据异议共用 `questionParkVerdict` 的结构断言、CLI 入口无 `DSH_INSTALL_DIR` 加载 |
 | `tests/verdict.test.mjs` | 驱动 `apply()` 跑 `turn/end`，覆盖全部判决分支、路由回退与跳过条件、提问优先的四个出口（合同歧义按独立问题卡一次问全） |
-| `tests/projection.test.mjs` | 投影与 `goal/changed` 的两处纠正：折叠（预算 edit 不是改写、无目标会话 `turn/start` 不换对象）、落地归属、被停的轮不抢下一轮、判决挂哪一轮、引用稳定、两个 schema 永不抛、真实四轮流、恢复归一化、预算对齐（建目标 / 恢复 / 审计三处跟进、停机留余量）、审计读投影 |
+| `tests/projection.test.mjs` | 投影与 `goal/changed` 的两处纠正：折叠（预算 edit 不是改写、无目标会话 `turn/start` 不换对象）、落地归属、被停的轮不抢下一轮、判决挂哪一轮、引用稳定、无效持久状态丢弃重放、异常视图回退、真实四轮流、恢复归一化、预算对齐（建目标 / 恢复 / 审计三处跟进、停机留余量）、审计读投影 |
 | `tests/questions.test.mjs` | 提问与 sidecar 的纯函数：schema 形状、问题/答案归一化、跳过识别、明确接受与「同意但要求修改」的区分、显式 `question` 优先与收紧的启发式疑问识别（反问不触发）、合同歧义 `options` 的映射与拒绝坏形状、提问会话的共享预算/超时/失败、sidecar 的作用域与原子读回 |
 | `tests/client.test.mjs` | 在假 `__ModuleLoader__` 里加载 `client.js`，验证驱动源、视图节点、按投影画行、六种渲染态、非目标会话不画行、展开与键盘、主题别名、词典键、配置页写入、脱敏 transcript 回放 |
 | `tests/fixtures/stream-park-resume.jsonl` | 脱敏的四轮会话流（完成 → 中止 → 暂停 → 恢复 → 落地 → 暂停），`tools/replay.mjs` 的样例输入 |
@@ -168,12 +199,12 @@ Host 侧的投影单元（`index.js` 顶部 `ROUND_PROJECTION`）：
 ```js
 ctx.effect(() => ctx.sessionProjections.register({
   key: 'goal-iteration',
-  stateVersion: 1,
-  stateSchema: roundsStateSchema,   // parse 永不抛：会话恢复时跑，抛了整个恢复就失败
+  stateVersion: 2,
+  stateSchema: roundsStateSchema,   // 损坏状态拒收；rc.4 跳过这一份 checkpoint，再按日志重放
   init: () => emptyRounds(),
   apply: foldRounds,                // 无关事件返回原对象（宿主靠 Object.is 判「没动」）
   wire: {
-    viewSchema: roundsViewSchema,   // 每次读视图都跑，同样永不抛；合法 view 原样返回（保引用）
+    viewSchema: roundsViewSchema,   // 读取视图采用容错解析；合法 view 原样返回（保引用）
     view: cachedRoundsView,         // WeakMap<state, view>：同一份 state 永远同一个 view 对象
     summary: false,                 // 会话列表不付这份钱
   },
@@ -295,7 +326,7 @@ ctx.slots.inject('plugins.row.config', () => ctx.slots.register({
 
 - `verified` 是 `WeakMap<Session, Set<turnKey>>`，只用于同进程内去重。**验证器失败时 `unsee` 把该 key 删掉**，用户恢复后同一轮会重审。
 - `brokenRoutes` 是进程内 Map，重启即清。
-- `goal-iteration` 投影的 state 跟会话一起 checkpoint，重启由 `roundsStateSchema.parse` 还原（所以它**永不抛**：`restore()` 里没有 try/catch，一抛整个会话恢复就失败）。`turn`、`initial` 与每一轮的 `objective` 都在 state 里，所以重启后的落地判据与重启前一致——不依赖进程内任何缓存。视图缓存 `WeakMap` 重启即丢，重建一份即可。
+- `goal-iteration` 投影使用版本 2。有效旧数据可兼容；既有旧版本检查点重放，结构损坏不是“合法的空目标”。rc.4 的 restore 会跳过本投影的坏行并按原日志重建，viewSchema 在读取时仍容错。此过程不删除会话日志，不把人工编辑变成审计判决。
 - 所有 durable 事实（锚点、账本、焦点、验收、判决、phase、历次改写）都在会话日志里，重启后从 `goal/change` 与 `goal` 投影重建。插件的内存只是缓存，不是真相。
 - 重启后第一个 `turn/end` 会补审最后一个从未审过的目标轮（`repair`），但那一轮必须是拿得出证据的：`aborted` / `max-tokens` / `error` 不审，`interrupted` / `forked` 照审。
 - 诊断文件 `~\.dsh\goal-iteration-diag.jsonl` 每行带 `session`，超过 `diagMaxBytes`（默认 5 MB）丢掉旧的一半再写；`makeDiag` 在进程内记住文件大小，只在第一次和轮转后 `stat`。

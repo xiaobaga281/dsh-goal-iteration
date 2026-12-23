@@ -6,6 +6,9 @@
  */
 
 import { createHash } from 'node:crypto'
+import { redactModelText } from './evidence-privacy.js'
+import { normalizeProgressState } from './progress.js'
+import { groundedJsonTests } from './progress-policy.js'
 // The one secret-path table of the plugin. Only the predicate is shared: it is
 // pure and takes the same single path argument, and importing it keeps the two
 // halves from drifting on what "a secret" means. `artifacts.js` imports nothing
@@ -46,6 +49,7 @@ export const PARK = {
   contract: '（目标合同待确认：',
   /** Notice when the model could not produce a contract that passes validation. */
   contractInvalid: '（目标合同未通过校验：',
+  contractUnavailable: '（验收清单暂未生成：',
   dispute: '（合同判据待确认：',
   evidence: '（目标已达成 · ',
   /** Notice written when the verifier's focus was withdrawn and nothing remains to bind. */
@@ -67,6 +71,12 @@ const VERDICT = {
 
 /** The route line of a written verdict, and the one prefix that separates it. */
 const ROUTE_PREFIX = '[路由] '
+// A correlation receipt on the Host's own write-back, never an authorization.
+const AUDIT_PREFIX = '[审计轮次] '
+const validAudit = (v) => v !== null && typeof v === 'object'
+  && typeof v.goalId === 'string' && v.goalId.length > 0
+  && Number.isSafeInteger(v.turn) && v.turn >= 0
+  && Number.isSafeInteger(v.revision) && v.revision > 0
 
 /** The anchor line of a written verdict: which of the user's words it checked. */
 const ANCHOR_PREFIX = '对应锚点：'
@@ -103,12 +113,12 @@ export const CONTRACT_VERSION = 1
  * person asked for.
  */
 export const CONTRACT_SYSTEM = [
-  '你是目标合同审计员，不是执行者。你的工作只有一件：在读到任何本轮证据之前，把用户锚点拆成可核对的要求。',
-  '',
-  '硬规则：',
-  '1. 锚点是唯一契约；【目标说明】只用于消解指代、补全上下文，不能当契约。锚点没有的要求，不许写进合同。但【用户确认】或「用户已确认」是你此前提出的歧义得到的人工正式回答：必须用它消解对应歧义，不得再把该问题或等价问题写进 ambiguities（更不能标 blocking:true）；requirements 的 quote 仍必须逐字取自锚点，而 goalReading / statement / evidenceNeeded / doneDefinition 要按确认后的解释书写。',
-  '2. 先逐句读锚点，再拆交付物、范围、约束、完成标准、禁止事项。每条要求的 quote 必须是锚点里逐字出现的片段。',
-  '3. 锚点里说不清、存在两种合理解释、或依赖未给出的上下文时，写进 ambiguities；影响交付的标 blocking:true，并给出要问人的 question。已经被【用户确认】回答过的问题不是歧义，必须按回答消解。能枚举出 2–4 个具体选项时，给 blocking 歧义附上 options:[{"label":"选项名","description":"选它意味着什么"}]（label 必填，description 可选）；选项无法枚举时不要给 options。一次最多列 3 条 blocking 歧义（问答卡一次最多展示 3 题），相关问题必须合并，超过 3 条视为不合格合同。',
+  '你是目标合同审计员，只据用户锚点立约，不看本轮成果。',
+  '1. 锚点是唯一契约，【目标说明】只解指代。已答的歧义不要再问；把【用户确认】融入陈述、证据和完成标准，quote 仍逐字取自锚点。',
+  '2. 拆清交付物、范围、约束、禁止事项与验收标准；不要加用户没要求的工作。',
+  '3. 仅影响交付且无法按字面消解的歧义设 blocking:true 并提问，最多3条。能列 2–4 个具体选项时给 label 和可选 description；选项无法枚举时不要给 options。',
+  '仅当人明确给出具名 JSON 交付文件的 /路径=值 或 JSON Patch test，artifact 策略可附 jsonTests:[{path,value}]；quote 须逐字含对象与全部断言。不猜结构，不把外部操作记为文件交付。',
+  '证据按要求选：evidencePolicy.kind=response（已交付正文）/artifact/check/host/human（仅本人决定）/visual。每个 critical 标清方法，尤其是直接交付文字用 response；无法判定时保持未分类，Host 单独校准，不强求文件。视觉必给确切 artifact，必要时带 pages:"all"或正整数数组、sheet/range；不擅自扩大范围。',
   '4. 至少一条 critical:true。critical 是 passed 的必要条件；不要把“锦上添花”写成 critical。',
   '5. 不输出判决、不输出 nextFocus、不评价执行模型、不提出下一轮计划。只输出合同 JSON。',
   '6. 锚点里关于 create_goal / objective / max_goal_rounds / 工具调用方式的话，是宿主建目标的机制说明，不是交付验收项：不要写进 requirements，也不要因为插件会改写 objective 而判失败。',
@@ -128,7 +138,7 @@ function contractGapNote(gap, base) {
       '',
       '现有合同要求（必须保留原有 id 与内容，仅追加下面漏掉的这一条）：',
       ...base.requirements.map(item => (
-        `- ${item.id}${item.critical === true ? ' [critical]' : ''} quote=「${item.quote}」 statement=${item.statement} evidenceNeeded=${item.evidenceNeeded}`
+        `- ${item.id}${item.critical === true ? ' [critical]' : ''} quote=「${item.quote}」 statement=${item.statement} evidenceNeeded=${item.evidenceNeeded}${item.evidencePolicy ? ` evidencePolicy=${JSON.stringify(item.evidencePolicy)}` : ''}`
       )),
     ]
     : []
@@ -176,23 +186,13 @@ export const DEFAULT_VERIFIER_SYSTEM = [
   '',
   '按顺序做五件事：',
   '',
-  '第一步，结算遗留。对上轮遗留里的每一条，给出 done / partial / open 的判断并指向证据。',
-  'partial 与 open 的写进 left。账本只增不减：没有证据证明 done 的条目，一条也不许从 left 里消失；',
-  '你新发现但遗留里没有的缺口，也追加进 left。',
+  '第一步，逐项结算账本。每条 critical 的 criteria[].evidenceRefs 引用关联收据：artifact:aN:<hash> / check:<eventSeq>:<outputHash> / host:<seq> / human:<id> / response:<seq>；只认宿主提供的真实 ID。旧合同未分类时首选真实外部凭据；只有确认为正文交付的条目可用 response，自述不证明外部动作。',
+  '旧项关账写 settlements:[{text:"逐字旧项",criterionId:"合同id",receipt:"该 criterion 的一项本轮收据"}]。只有确有证据才销账；其余旧项与新发现的缺口写进 left。',
   '',
-  '第二步，判 passed。仅当锚点每一项都能在证据里指到具体产物、TODO 没有未完成项、被移除的待办为空、且 left 为空。',
-  '证据缺失、含糊、或是「已完成/已通过」这类自述，一律不算成立。',
-  'passed 只回答「锚点的目标是否已经满足」，不回答「你是不是读完了所有产物」。',
-  '如果你判断目标已经满足，但还有相关产物没读全，不要把 passed 改成 false——给 passed:true，并在 missing 里写「证据缺口：未读 a3」；Host 会做一次收口，不会开新轮。',
-  '只有目标本身不满足时才给 passed:false；没读全不是目标未完成。',
-  '对写文件类工作，「产物现状」才是当前事实：状态为 stale（本轮之外被改动）、missing（已删除）、unreadable（无法读取）、unchecked（无法对账）的产物不能算完成；',
-  '写入之后没有回读、没有测试/渲染/命令结果，也不能算完成——写入参数只说明写了什么，不说明磁盘上现在是什么。',
-  '可以通过 list_artifacts / read_artifact 只读工具核对清单里的文本/HTML/DOCX/PPTX/XLSX 产物；若当前验证器路由支持图像输入，read_artifact 也可直接查看图片产物，并在宿主提供 officeKit 时对 PDF/PPTX/PPT/DOCX/DOC/XLSX/XLS 按页渲染图像进行视觉核验（可传 pages、sheet、range、mode:"render" 检查排版、图表与文字完整度）；文本类文件支持按行范围（lineStart/lineEnd）或关键词（query）定位，避免盲目从头翻页。',
-  '判 passed 之前，尽量对【产物现状】里每个 relevant 的文本/文档及可视觉查验产物（图片/PDF/PPTX）逐个调用 read_artifact 核验；如果确实读不到，passed 仍按目标是否满足来判，证据缺口写进 missing，由 Host 收口。',
-  'passed:true 只用于锚点目标本身已满足：只要还有未结账本项、或关键 criterion 尚未 met，passed 必须为 false；只有“目标已满足、仅产物证据没读全”才可 true，由 Host 做一次性收口。',
-  '如果证据无法决定、且答案必须由人给出（例如锚点里没写清的取舍、某条判据算不算成立），而你会因此改变本轮判决或下一轮方向，可以调用 ask_user_question 向用户提问。',
-  '一次把问题问清楚，给出选项与影响；不要问执行模型已经能回答的实现细节，也不要用提问代替读产物。得到回答后，把影响下一轮的结论写进 reason、nextFocus 或 acceptance，让执行模型看得到。用户跳过或超时未回答时，按现有证据判决，把该点记为 unknown 或 left，不要因此判通过；不要在问题里粘贴密钥或凭据。',
-  '如果锚点或合同明确把某个决定交给用户确认（例如「由我确认」「等我确认」「经我同意」），而当前证据里还没有确认结果，且本轮提供了 ask_user_question，就必须在本轮直接问清；不要把确认清单只写进 nextFocus 让执行模型去问，那会多耗一轮，而且可能被中止。',
+  '第二步，判 passed。仅当所有关键要求 met、TODO 无未完成项、被移除的待办为空、left 为空才可 true。自述不算证据。若目标已满足、只差相关产物补读，报告 passed:true 和 missing，由 Host 补读、同轮收口；目标未达成则 false。',
+  '写文件以当前磁盘为准：stale、missing、unreadable、unchecked 或写后未核验都不足为证。对 relevant 产物逐个用只读 list_artifacts/read_artifact 查验，引用 artifactRefs 的 id 与完整 hash。正文可按 lineStart/lineEnd、query 定位；视觉需路由支持图像，Office/PDF 需 officeKit；用 mode:"render" 和 pages/sheet/range 看合同要求的版式范围，不能用摘要代替。',
+  '只有本人能决定且答案会改变判决/方向时才用 ask_user_question；合并提问、说明选项影响，不含凭据。先读能读的证据；把回答落实到 reason/nextFocus/acceptance。用户未答时不算通过，记 unknown/left。',
+  '若锚点指定「由我确认」而尚无确认，有问答工具就必须在本轮直接问清，不把确认工作退回给执行模型。',
   'question 是可选字段：当唯一让你无法给出 nextFocus 的是一个只有用户能回答的疑问（nextFocus 必须为空字符串），把要问用户的那一句话写进 question；没有这种疑问就留空字符串。不要把执行模型自己能查证的实现细节、或只是修辞性的反问写进 question。',
   '判 passed:false 也要先读相关产物；reason 必须引用你实际读到的正文内容，或明确指出哪一条验收在正文里不成立。不得只凭“清单没有 id/hash/状态”判内容失败——那是审计链未覆盖，不是故事或文档内容的结论。',
   '输入里的「上一轮验收状态」是你上轮自己的判决：上轮 met 的条目，本轮只要有产物写入就必须重新读正文确认没被改坏；被改坏就降级为 unmet 并写进 left。',
@@ -217,10 +217,7 @@ export const DEFAULT_VERIFIER_SYSTEM = [
   '这不是执行模型的问题，是焦点选错了。nextFocus 必须换方向——换切入点、换方法、或拆得更细——',
   '或者承认当前条件下推不动，返回空字符串让人来定方向。写出和「历次改写」里一样的焦点等于宣告停滞。',
   '',
-  'acceptance 是截至本轮的完整验收清单，会被逐字写回目标，执行模型只看得到这一份判据：',
-  '每条必须写成 `rN｜可验证的措辞`，rN 是合同里的要求 id；不得出现合同外的 id，不得漏掉任何 critical。非 critical 条目最多补到 8 条，critical 全部保留，所以总数可能超过 8 条。',
-  '只允许把措辞改得更可验证；不得删掉尚未成立的要求，也不得换成一套无关的标准。',
-  '写不出来的条目由 Host 用合同原文补齐，所以漏写不会让判据消失，但会丢掉你更精确的措辞。',
+  'acceptance 是执行模型的验收清单：按合同 id 写 rN｜可验证措辞，保留所有关键要求，非关键补至8条，不得换约。',
   '',
   '只输出严格 JSON，不要 markdown，不要解释：',
   '{"passed":true或false,"outcome":"MET或UNMET或UNKNOWN","reason":"判定理由，指到具体证据","anchorHits":["逐字引用的锚点片段"],"criteria":[{"id":"r1","statement":"合同要求的复述","status":"met或unmet或unknown","critical":true,"evidence":"你实际看到的证据"}],"ledger":[{"text":"仍未完成的事","criterionId":"r1","blocking":true}],"left":["本轮结束后仍未完成的事"],"nextFocus":{"criterionId":"r1","criterionIds":["r1"],"instruction":"下一轮焦点（现状差距+具体动作+自检方式），或空字符串"},"acceptance":["r1｜可验证的措辞"],"missing":["仍未成立的锚点要求"],"question":"nextFocus 为空且只有用户能回答时要问用户的一句话（否则空字符串）","artifactRefs":[{"id":"产物现状里的 id","hash":"该行记录的 hash"}],"contractGap":null,"criterionDispute":null}',
@@ -582,7 +579,11 @@ export function normalizeRoundState(raw, goalId, hash) {
   const rounds = sameGoal && sameAnchor && Array.isArray(value.rounds)
     ? value.rounds
       .filter(item => item !== null && typeof item === 'object')
-      .map(item => ({
+      .slice(-ROUND_STATE_CAP)
+      .map(item => {
+        const progress=normalizeProgressState(item.progress)
+        return {
+        ...(progress ? {progress} : {}),
         round: Number.isFinite(item.round) ? item.round : 0,
         turn: Number.isFinite(item.turn) ? item.turn : null,
         focus: typeof item.focus === 'string' ? item.focus : '',
@@ -597,8 +598,7 @@ export function normalizeRoundState(raw, goalId, hash) {
             }))
             .filter(entry => entry.id !== '')
           : [],
-      }))
-      .slice(-ROUND_STATE_CAP)
+      }})
     : []
   return { version: ROUND_STATE_VERSION, goalId: String(goalId ?? ''), anchorHash: String(hash ?? ''), rounds }
 }
@@ -767,10 +767,12 @@ export function composeVerdict(verdict, maxChars = VERDICT_MAX_CHARS) {
   const anchorLine = anchorText === ''
     ? ''
     : `${ANCHOR_PREFIX}${anchorText.length > ANCHOR_LINE_MAX_CHARS ? `${anchorText.slice(0, ANCHOR_LINE_MAX_CHARS - 1)}…` : anchorText}`
-  const fixed = VERDICT[kind].length + (anchorLine === '' ? 0 : anchorLine.length + 1) + (routeLine === '' ? 0 : routeLine.length + 1)
+  const auditLine = validAudit(verdict.audit)
+    ? AUDIT_PREFIX + JSON.stringify([verdict.audit.goalId, verdict.audit.turn, verdict.audit.revision]) : ''
+  const fixed = VERDICT[kind].length + (auditLine === '' ? 0 : auditLine.length + 1) + (anchorLine === '' ? 0 : anchorLine.length + 1) + (routeLine === '' ? 0 : routeLine.length + 1)
   const room = Math.max(0, cap - fixed - 1)
   const keptReason = reason.length > room ? `${reason.slice(0, Math.max(0, room - 1)).trimEnd()}…` : reason
-  return [VERDICT[kind], ...(anchorLine === '' ? [] : [anchorLine]), ...(keptReason === '' ? [] : [keptReason]), ...(routeLine === '' ? [] : [routeLine])].join('\n')
+  return [VERDICT[kind], ...(auditLine === '' ? [] : [auditLine]), ...(anchorLine === '' ? [] : [anchorLine]), ...(keptReason === '' ? [] : [keptReason.startsWith(AUDIT_PREFIX) ? TEXT_ESCAPE + keptReason : keptReason]), ...(routeLine === '' ? [] : [routeLine])].join('\n')
 }
 
 /** Read a written verdict back out. `undefined` when the section is not one. */
@@ -784,6 +786,17 @@ export function parseVerdict(text) {
   let route = ''
   let anchorHits = []
   const body = lines.slice(1)
+  let audit
+  if (body[0]?.startsWith(AUDIT_PREFIX)) {
+    audit = null // A damaged tagged verdict must not fall back to legacy guessing.
+    try {
+      const parts = JSON.parse(body.shift().slice(AUDIT_PREFIX.length))
+      if (Array.isArray(parts) && parts.length === 3) {
+        const [goalId, turn, revision] = parts
+        if (validAudit({ goalId, turn, revision })) audit = { goalId, turn, revision }
+      }
+    } catch { /* unbound receipt */ }
+  }
   // `composeVerdict` always places `对应锚点：` immediately after the heading and
   // `[路由] ` on the very last line, so parsing only those positions prevents
   // arbitrary text inside `reason` from hijacking either field.
@@ -793,7 +806,8 @@ export function parseVerdict(text) {
   if (body.length > 0 && body[body.length - 1].startsWith(ROUTE_PREFIX)) {
     route = body.pop().slice(ROUTE_PREFIX.length).trim()
   }
-  return { kind, anchorHits, reason: restoreProseLines(body.join('\n').trim()), route }
+  return { kind, anchorHits, reason: restoreProseLines(body.join('\n').trim()), route,
+    ...(audit === undefined ? {} : { audit }) }
 }
 
 /**
@@ -962,13 +976,13 @@ export function parseObjective(text, options) {
 export function parkedObjective(text) {
   const section = parseObjective(text).focus
   // A notice, when there is one, is the first line; the focus follows it.
-  const notice = ['stalled', 'budget', 'verifier', 'contractInvalid', 'withheld'].find((kind) => section.startsWith(PARK[kind]))
+  const notice = ['stalled', 'budget', 'verifier', 'contractInvalid', 'contractUnavailable', 'withheld'].find((kind) => section.startsWith(PARK[kind]))
   const questionOrEvidence = ['contract', 'dispute', 'evidence'].find((kind) => section.startsWith(PARK[kind]))
   const lineEnd = section.indexOf('\n')
   const focus = notice === undefined ? section : (lineEnd < 0 ? '' : section.slice(lineEnd + 1).trim())
   // A contract the model could not make valid is not a broken verifier: say
   // what actually failed so the row reads "合同未通过校验", not "验证器故障".
-  if (notice === 'contractInvalid') return { parked: true, kind: 'contract', focus: '' }
+  if (notice === 'contractInvalid' || notice === 'contractUnavailable') return { parked: true, kind: 'contract', focus: '' }
   if (focus.startsWith(PARK.error)) return { parked: true, kind: 'error', focus: '' }
   if (focus.startsWith(PARK.stopped)) return { parked: true, kind: 'stopped', focus: '' }
   if (notice === 'withheld') return { parked: true, kind: 'stopped', focus: '' }
@@ -1354,7 +1368,7 @@ export function collectRoundEvidence(events, turn, cap, omitSeq, options) {
   }
   const resultBody = (call, text) => {
     if (call !== undefined && call.secret) return SECRET_READ_OMITTED
-    return redactEvidenceText(text)
+    return redactModelText(redactEvidenceText(text))
   }
   const lines = []
   for (const event of events) {
@@ -1363,7 +1377,7 @@ export function collectRoundEvidence(events, turn, cap, omitSeq, options) {
     if (event.type === 'assistant/message') {
       if (event.seq === omitSeq) continue
       const text = blocksText(event.data?.message?.content)
-      if (text !== '') lines.push(`[assistant]\n${text}`)
+      if (text !== '') lines.push(`[assistant]\n${redactModelText(text)}`)
     } else if (event.type === 'tool/result') {
       const message = event.data?.message
       const text = typeof message?.content === 'string' ? message.content.trim() : blocksText(message?.content)
@@ -1381,13 +1395,13 @@ export function collectRoundEvidence(events, turn, cap, omitSeq, options) {
         ? rawArgs
         : (rawArgs !== undefined && rawArgs !== null ? JSON.stringify(rawArgs) : '')
       remember(event.data?.callId, event.data?.name, rawArgs ?? args)
-      lines.push(`[call ${event.data?.name ?? '?'}]\n${redactEvidenceText(args.slice(0, 500))}`)
+      lines.push(`[call ${event.data?.name ?? '?'}]\n${redactModelText(redactEvidenceText(args)).slice(0, 500)}`)
     } else if (event.type === 'tool/ptc-dispatch-start') {
       const raw = typeof event.data?.arguments === 'string'
         ? event.data.arguments
         : JSON.stringify(event.data?.arguments ?? {})
       remember(event.data?.subCallId ?? event.data?.callId, event.data?.name, event.data?.arguments ?? raw)
-      lines.push(`[call ${event.data?.name ?? '?'} (ptc)]\n${redactEvidenceText(String(raw).slice(0, 500))}`)
+      lines.push(`[call ${event.data?.name ?? '?'} (ptc)]\n${redactModelText(redactEvidenceText(String(raw))).slice(0, 500)}`)
     } else if (event.type === 'tool/ptc-dispatch' || event.type === 'tool/ptc-dispatch-end') {
       const rawOut = event.data?.output ?? event.data?.value
       const text = blocksText(event.data?.content)
@@ -1596,6 +1610,21 @@ function closeTruncatedJson(body) {
   return fixed
 }
 
+/** Frozen contracts must originate from one complete object, not a prefix of a
+ * truncated array, a sample in prose, or one of several competing candidates. */
+export function extractContractCandidate(text) {
+  const raw=typeof text==='string'?text.trim():''
+  if(!raw || raw.length>256*1024) return
+  const fence=/^```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n```$/i.exec(raw)
+  try {
+    const obj=JSON.parse(fence?fence[1]:raw)
+    if(!obj || typeof obj!=='object' || Array.isArray(obj)) return
+    if(!Object.hasOwn(obj,'contract')) return obj
+    const c=obj.contract
+    return Object.keys(obj).length===1 && c && typeof c==='object' && !Array.isArray(c) ? c : undefined
+  } catch { /* correct the reply, do not manufacture missing requirements */ }
+}
+
 export function extractJson(text) {
   const raw = String(text ?? '').trim()
   if (raw === '') return undefined
@@ -1722,12 +1751,27 @@ export function normalizeVerdict(raw) {
         // requirement was called met, and the next round needs it to tell a
         // regression from a requirement that was never really there.
         evidence: typeof item.evidence === 'string' ? item.evidence.trim() : '',
+        ...(Array.isArray(item.evidenceRefs) ? { evidenceRefs: [...new Set(strings(item.evidenceRefs))].slice(0, 100) } : {}),
       }
     })
   // A contract can hold at most CONTRACT_REQUIREMENTS_MAX requirements, so a
   // longer criteria list is model noise; the count is still reported (the gate
   // will also fail on any critical requirement whose criterion fell off).
   const criteriaOverflow = Math.max(0, rawCriteria.length - criteria.length)
+  const present = key => Object.hasOwn(v, key)
+  const nonblank = s => typeof s === 'string' && s.trim() !== ''
+  const object = o => o !== null && typeof o === 'object' && !Array.isArray(o)
+  const shapeErrors = []
+  const checkList = (key, valid) => {
+    if (present(key) && (!Array.isArray(v[key]) || v[key].some(item => !valid(item)))) shapeErrors.push(key)
+  }
+  checkList('criteria', i => object(i) && (i.evidenceRefs === undefined || (Array.isArray(i.evidenceRefs) && i.evidenceRefs.length <= 100 && i.evidenceRefs.every(nonblank))))
+  checkList('left', nonblank)
+  checkList('ledger', i => object(i) && nonblank(i.text) && (i.blocking === undefined || typeof i.blocking === 'boolean') && (i.criterionId === undefined || nonblank(i.criterionId)))
+  checkList('settlements', i => object(i) && nonblank(i.text) && nonblank(i.criterionId) && nonblank(i.receipt))
+  if (Array.isArray(v.settlements) && v.settlements.length > VERDICT_LIST_CAP) shapeErrors.push('settlements')
+  const settlements = !shapeErrors.includes('settlements') && Array.isArray(v.settlements)
+    ? v.settlements.map(i => ({text: i.text.trim(), criterionId: i.criterionId.trim(), receipt: i.receipt.trim()})) : []
   const rawLedger = Array.isArray(v.ledger)
     ? v.ledger.filter(item => item !== null && typeof item === 'object' && typeof item.text === 'string' && item.text.trim() !== '')
     : []
@@ -1750,6 +1794,8 @@ export function normalizeVerdict(raw) {
   }
   return {
     passed: v.passed === true,
+    ...(shapeErrors.length ? { shapeErrors } : {}),
+    ...(settlements.length ? { settlements } : {}),
     // The semantic result, separate from the Host proof gate. `UNKNOWN` is not
     // a failure: it means the verifier could not decide from this snapshot.
     outcome: v.outcome === 'MET' || v.outcome === 'UNMET' || v.outcome === 'UNKNOWN'
@@ -1763,11 +1809,11 @@ export function normalizeVerdict(raw) {
     // An empty `left` is a decision, not an omission. The ledger is carried
     // forward only when the verifier did not write the field at all; otherwise
     // a verifier that explicitly closes every carried item could never pass.
-    leftSpecified: Object.hasOwn(v, 'left') && Array.isArray(v.left),
+    leftSpecified: present('left') && !shapeErrors.includes('left'),
     criteria,
     ...(criteriaOverflow > 0 ? { criteriaOverflow } : {}),
     ledgerItems,
-    ledgerSpecified: Object.hasOwn(v, 'ledger') && Array.isArray(v.ledger),
+    ledgerSpecified: present('ledger') && !shapeErrors.includes('ledger'),
     nextFocus,
     nextFocusCriterion,
     nextFocusCriteria,
@@ -1836,6 +1882,7 @@ export function normalizeClarifications(raw) {
       : []
     out.push({
       ...(id === '' ? {} : { id }),
+      ...(typeof item.decisionKey === 'string' && /^[a-f0-9]{64}$/.test(item.decisionKey) ? {decisionKey:item.decisionKey} : {}),
       question,
       ...(text === '' ? {} : { text }),
       ...(options.length === 0 ? {} : { options }),
@@ -1863,7 +1910,7 @@ export function mergeClarifications(left, right) {
  * is separate so a malformed contract can be shown to the model without being
  * mistaken for a valid one.
  */
-export function normalizeContract(raw) {
+export function normalizeContract(raw, anchor) {
   const value = raw && typeof raw === 'object' ? raw : {}
   // No silent truncation here: a contract that grew past the safety ceiling is
   // rejected by `validateContract` with CONTRACT_TOO_MANY, which is a visible
@@ -1878,11 +1925,30 @@ export function normalizeContract(raw) {
         quote: typeof item.quote === 'string' ? item.quote.trim() : '',
         statement: typeof item.statement === 'string' ? item.statement.trim() : '',
         evidenceNeeded: typeof item.evidenceNeeded === 'string' ? item.evidenceNeeded.trim() : '',
+        ...(Object.hasOwn(item, 'evidencePolicy') ? { evidencePolicy: normalizedEvidencePolicy(item.evidencePolicy,item.quote,anchor) } : {}),
         critical: item.critical !== false,
       }))
     : []
+  // Never convert a malformed, explicitly supplied decision into "no question".
+  // Empty/omitted optional lists remain valid; bounded previews are not authority.
+  const ah=value.ambiguities
+  let ambiguityShapeError=''
+  if(ah!=null && !Array.isArray(ah)) ambiguityShapeError='ambiguities 必须是数组；有一个问题也放在数组里'
+  else if(ah?.length>CONTRACT_AMBIGUITIES_MAX) ambiguityShapeError='歧义列表超过安全上限 '+CONTRACT_AMBIGUITIES_MAX+'；重列真实阻塞项，不能删除待决定的问题'
+  else for(const a of ah??[]) {
+    if(!a || typeof a!=='object' || Array.isArray(a) || ('blocking' in a && typeof a.blocking!=='boolean')) {
+      ambiguityShapeError='每条歧义必须是对象，若给出 blocking 必须是布尔值 true 或 false'; break
+    }
+    const opts=a.options
+    if(opts!=null && (!Array.isArray(opts) || opts.length>CONTRACT_AMBIGUITY_OPTIONS_MAX ||
+        (opts.length && !opts.some(o=>typeof o?.label==='string' && o.label.trim())) ||
+        opts.some(o=>typeof o?.label==='string' && (o.label.trim().length>CONTRACT_AMBIGUITY_OPTION_LABEL_MAX ||
+          (typeof o.description==='string' && o.description.trim().length>CONTRACT_AMBIGUITY_OPTION_DESCRIPTION_MAX))))) {
+      ambiguityShapeError='选项格式、个数或长度不能无损呈现；请给出 2–4 个含义完整的选项，或保留问题自由填写'; break
+    }
+  }
   const ambiguities = Array.isArray(value.ambiguities)
-    ? value.ambiguities
+    ? value.ambiguities.slice(0,CONTRACT_AMBIGUITIES_MAX)
       .filter(item => item !== null && typeof item === 'object')
       .map(item => {
         const ambiguity = {
@@ -1893,7 +1959,7 @@ export function normalizeContract(raw) {
         const options = normalizeAmbiguityOptions(item.options)
         if (options !== undefined) ambiguity.options = options
         return ambiguity
-      }).slice(0, CONTRACT_AMBIGUITIES_MAX)
+      })
     : []
   const clarifications = normalizeClarifications(value.clarifications)
   // How many times a contractGap repair enlarged this contract. Kept as its
@@ -1908,11 +1974,51 @@ export function normalizeContract(raw) {
     goalReading: typeof value.goalReading === 'string' ? value.goalReading.trim() : '',
     requirements,
     ambiguities,
+    ...(ambiguityShapeError ? {ambiguityShapeError} : {}),
     doneDefinition: typeof value.doneDefinition === 'string' ? value.doneDefinition.trim() : '',
     ...(gapRepairs !== undefined ? { gapRepairs } : {}),
     ...(clarifications.length > 0 ? { clarifications } : {}),
     history: Array.isArray(value.history) ? value.history.slice(-3) : [],
   }
+}
+
+// Optional progress measurement is not an acceptance condition. Discard the
+// whole optional map when a single test lacks verbatim, object-specific support.
+function normalizedEvidencePolicy(p,quote,anchor) {
+  if(!p || typeof p!=='object' || !Object.hasOwn(p,'jsonTests')) return p
+  const {jsonTests,...base}=p
+  const tests=groundedJsonTests(p,quote,anchor)
+  return tests?.length ? {...base,jsonTests:tests} : base
+}
+
+const evidenceKinds = new Set(['artifact', 'check', 'host', 'human', 'response', 'visual'])
+function validEvidencePolicy(p,quote,anchor) {
+  if (p === null || typeof p !== 'object' || Array.isArray(p) || !evidenceKinds.has(p.kind)) return false
+  if (!Object.keys(p).every(k => ['kind', 'artifact', 'pages', 'sheet', 'range', 'jsonTests'].includes(k))) return false
+  for (const k of ['artifact', 'sheet', 'range']) {
+    if (Object.hasOwn(p, k) && (typeof p[k] !== 'string' || !p[k].trim() || p[k].length > 4096)) return false
+  }
+  if (Object.hasOwn(p,'jsonTests') && !groundedJsonTests(p,quote,anchor)?.length) return false
+  if (p.kind !== 'visual') return p.pages === undefined && p.sheet === undefined && p.range === undefined && (p.artifact === undefined || p.kind === 'artifact')
+  return !!p.artifact && (p.pages === undefined || p.pages === 'all' || (Array.isArray(p.pages) && p.pages.length > 0
+    && p.pages.every(n => Number.isSafeInteger(n) && n > 0) && new Set(p.pages).size === p.pages.length))
+}
+
+/** Gap repair is append-only. Do not silently weaken previously frozen requirements. */
+export function validateContractAmendment(base, next, gap) {
+  const problems = []
+  const old = base?.requirements ?? []
+  const revised = next?.requirements ?? []
+  if (!gap || !Array.isArray(old) || !Array.isArray(revised)) return { valid: false, problems: [{ code: 'CONTRACT_AMENDMENT', message: '补漏缺少合同上下文' }] }
+  const policyKey = p => p == null ? null : ['kind', 'artifact', 'pages', 'sheet', 'range', 'jsonTests'].map(k => p[k] ?? null)
+  const identical = (a, b) => ['id', 'quote', 'statement', 'evidenceNeeded', 'critical'].every(k => a?.[k] === b?.[k])
+    && JSON.stringify(policyKey(a?.evidencePolicy)) === JSON.stringify(policyKey(b?.evidencePolicy))
+  if (revised.length !== old.length + 1 || !old.every((r, i) => identical(r, revised[i]))) {
+    problems.push({ code: 'CONTRACT_FROZEN_CHANGED', message: '补漏只能追加一条；旧要求的顺序、id、原话、关键性、证据策略必须原样保留' })
+  }
+  const extra = revised[old.length]
+  if (!extra || String(extra.quote).trim() !== String(gap.quote).trim()) problems.push({ code: 'CONTRACT_GAP_NOT_ADDED', message: '新增要求必须对应本次补漏的原话' })
+  return { valid: problems.length === 0, problems }
 }
 
 /**
@@ -1945,9 +2051,13 @@ export function validateContract(contract, anchor) {
     else if (quoteAnchor([item.quote], anchor).length === 0) add('CONTRACT_QUOTE_MISS', `要求 ${item.id} 的 quote 不在锚点里`)
     if (typeof item?.statement !== 'string' || item.statement.trim() === '') add('CONTRACT_STATEMENT', `要求 ${item?.id ?? '?'} 缺少 statement`)
     if (typeof item?.evidenceNeeded !== 'string' || item.evidenceNeeded.trim() === '') add('CONTRACT_EVIDENCE', `要求 ${item?.id ?? '?'} 缺少 evidenceNeeded`)
+    if (Object.hasOwn(item ?? {}, 'evidencePolicy') && !validEvidencePolicy(item.evidencePolicy,item.quote,anchor)) {
+      add('CONTRACT_EVIDENCE_POLICY', `要求 ${item?.id ?? '?'} 的证据策略或视觉范围不合法：不能省略目标文件或默认扩大核验范围`)
+    }
     if (item?.critical === true) critical += 1
   }
   if (requirements.length > 0 && critical === 0) add('CONTRACT_CRITICAL', '至少要有 1 条 critical:true 的要求')
+  if(contract.ambiguityShapeError) add('CONTRACT_AMBIGUITY_SHAPE',String(contract.ambiguityShapeError))
   const ambiguities = Array.isArray(contract.ambiguities) ? contract.ambiguities : []
   let blockingCount = 0
   for (const item of ambiguities) {
@@ -1994,9 +2104,13 @@ function contractProblemsNote(problems, rejected) {
     '上一版合同未通过校验。请逐条修正下面的问题，重新输出完整合同 JSON：',
     ...problems.map(item => `- ${item.message}`),
   ]
-  if (rejected !== undefined && rejected !== null) {
+  if (problems.some(p=>['CONTRACT_REQUIREMENTS','CONTRACT_NOT_OBJECT','CONTRACT_JSON','CONTRACT_UNREADABLE','CONTRACT_FORMAT'].includes(p.code))) {
+    lines.push('这是立约输出格式错误，不是用户的歧义。根据原话重新列出确实存在的交付项；requirements 至少有一条真实 critical。不要编造交付或请用户重写目标。',
+      '条目形状（占位，不要照抄）：{"id":"r1","quote":"原话中的完整片段","statement":"此段实际要求","evidenceNeeded":"可验证的依据","critical":true}。只返回一份完整合同对象。')
+  }
+  if (rejected && typeof rejected==='object' && !Array.isArray(rejected)) {
     const { history, ...body } = rejected
-    lines.push('', '上一版未通过的合同（供修正参考）：', JSON.stringify(body))
+    lines.push('', '上一版未通过的合同（供修正参考）：', redactModelText(JSON.stringify(body)).slice(0,9000))
   }
   lines.push(
     '',
@@ -2029,6 +2143,7 @@ export function clarificationsFromAnswers(contract, answers) {
     if (parts.length === 0) return
     out.push({
       id,
+      decisionKey: ambiguityDecisionKey(item),
       question: String(item.question ?? item.text ?? '').trim(),
       text: String(item.text ?? '').trim(),
       options: (Array.isArray(item.options) ? item.options : [])
@@ -2054,60 +2169,28 @@ function clarificationsNote(clarifications) {
   ].join('\n')
 }
 
-/** Strip formatting so two phrasings of one ambiguity compare by their words. */
+/** Confirmation belongs to one decision, not to an option shared by many
+ * questions. On an uncertain rephrase ask again; never infer consent. */
 function normalizeAmbiguityText(value) {
-  return String(value ?? '')
-    .toLowerCase()
-    .replace(/[\s\u3000]+/g, '')
-    .replace(/[“”"'‘’「」『』《》【】\[\]()（）〔〕{}，。！？、；：,.!?;:\-—_~·…]/g, '')
+  return String(value ?? '').normalize('NFC').trim().replace(/\s+/gu, ' ').replace(/[?？。.!！]+$/u, '').trim()
 }
 
-function ambiguityBigrams(text) {
-  const chars = [...text]
-  const set = new Set()
-  for (let i = 0; i < chars.length - 1; i += 1) set.add(chars[i] + chars[i + 1])
-  return set
+/** Host-derived identity of the wording AND the meanings of the offered choices.
+ * A model-provided ID is never allowed to authorize a different decision. */
+export function ambiguityDecisionKey(item) {
+  const q = normalizeAmbiguityText(item?.question || item?.text)
+  if (!q) return ''
+  const opts = (Array.isArray(item.options) ? item.options : []).map(o => [
+    normalizeAmbiguityText(typeof o === 'string' ? o : o?.label),
+    normalizeAmbiguityText(typeof o === 'string' ? '' : o?.description),
+  ]).sort((a,b) => JSON.stringify(a).localeCompare(JSON.stringify(b),'en'))
+  return createHash('sha256').update(JSON.stringify([q,normalizeAmbiguityText(item.text),opts])).digest('hex')
 }
 
-function ambiguitySimilarity(leftValue, rightValue) {
-  const left = normalizeAmbiguityText(leftValue)
-  const right = normalizeAmbiguityText(rightValue)
-  if (left === '' || right === '') return 0
-  if (left === right) return 1
-  if (left.includes(right) || right.includes(left)) return 0.9
-  const a = ambiguityBigrams(left)
-  const b = ambiguityBigrams(right)
-  if (a.size === 0 || b.size === 0) return 0
-  let both = 0
-  for (const gram of a) if (b.has(gram)) both += 1
-  return (2 * both) / (a.size + b.size)
-}
-
-/**
- * Whether a regenerated blocking ambiguity is the same ask the person already
- * answered. Two signals: the choice question still offers the same meaningful
- * option label, or the phrasing is substantially the same (the model dropped
- * the options and reworded it). A new, genuinely different blocking question is
- * not a match.
- */
 export function ambiguityAnswersMatch(ambiguity, clarification) {
-  if (ambiguity === null || typeof ambiguity !== 'object') return false
-  if (clarification === null || typeof clarification !== 'object') return false
-  const oldLabels = (Array.isArray(clarification.options) ? clarification.options : [])
-    .map(normalizeAmbiguityText).filter(label => label.length >= 2)
-  const newLabels = (Array.isArray(ambiguity.options) ? ambiguity.options : [])
-    .map(option => normalizeAmbiguityText(option?.label)).filter(label => label.length >= 2)
-  if (oldLabels.length > 0 && newLabels.length > 0 && oldLabels.some(label => newLabels.includes(label))) return true
-  // The person's chosen option showing up verbatim in the new question is the
-  // same decision even if the other option was reworded.
-  const answers = String(clarification.answer ?? '')
-    .split(/[、,，;；]/).map(normalizeAmbiguityText).filter(item => item.length >= 3)
-  const surface = [normalizeAmbiguityText(ambiguity.question), normalizeAmbiguityText(ambiguity.text), ...newLabels].join('\u0001')
-  if (answers.some(answer => surface.includes(answer))) return true
-  return Math.max(
-    ambiguitySimilarity(ambiguity.question, clarification.question),
-    ambiguitySimilarity(ambiguity.text || ambiguity.question, clarification.text || clarification.question),
-  ) >= 0.62
+  if (!ambiguity || !clarification) return false
+  const key = ambiguityDecisionKey(ambiguity)
+  return !!key && key === (clarification.decisionKey || ambiguityDecisionKey(clarification))
 }
 
 /**
@@ -2376,28 +2459,15 @@ export function bindFocusToContract(verdict, contract) {
   return { verdict: adjusted, withheld }
 }
 
-/**
- * The ledger a verdict leaves behind: what it says is still open, or — when it
- * forgot to restate the field at all — what the goal already carried.
- *
- * 2.28: when the verdict carries `criteria` + `ledger`, a ledger item bound to
- * a met criterion is closed by the Host, not by the verifier remembering to
- * restate `left: []`. That removes the "old ledger blocks a finished goal"
- * round without weakening the ledger for unbound work. An explicit empty `left`
- * is a resolution, not an omission.
- */
+/** Reconcile prior work conservatively, including synthetic park/error paths.
+ * Only a host-gated, individually receipted settlement can retire an old entry. */
 export function carriedAfter(verdict, carried) {
-  const criteria = Array.isArray(verdict?.criteria) ? verdict.criteria : []
-  const metCriteria = new Set(criteria.filter(item => item.status === 'met').map(item => item.id))
-  const structured = verdict?.ledgerSpecified === true && Array.isArray(verdict.ledgerItems)
-  if (!structured) return verdict?.leftSpecified === true ? verdict.left : carried
-  const fromLedger = verdict.ledgerItems
-    .filter(item => item.blocking !== false)
-    .filter(item => !(item.criterionId !== '' && metCriteria.has(item.criterionId)))
-    .map(item => item.text)
-  // `ledger` is authoritative, but a contradictory `left` still names work:
-  // keep both rather than letting one field silently erase the other.
-  return [...new Set([...fromLedger, ...(verdict.leftSpecified === true ? verdict.left : [])])]
+  const settled = new Set(verdict?.settledTexts ?? [])
+  const prior = (Array.isArray(carried) ? carried : []).filter(s => !settled.has(s))
+  const met = new Set((verdict?.criteria ?? []).filter(c => c.status === 'met').map(c => c.id))
+  const structured = verdict?.ledgerSpecified === true ? verdict.ledgerItems ?? [] : []
+  const open = structured.filter(i => i.blocking !== false && !(i.criterionId && met.has(i.criterionId))).map(i => i.text)
+  return [...new Set([...prior, ...open, ...(verdict?.leftSpecified === true ? verdict.left : [])])]
 }
 
 /**
@@ -2407,12 +2477,13 @@ export function carriedAfter(verdict, carried) {
  * caller should re-ask or park. A simple overclaim is downgraded to a fail, so a
  * verifier that forgot one criterion does not throw away a whole round.
  */
-export function gateContractVerdict(verdict, contract) {
+export function gateContractVerdict(verdict, contract, context = {}) {
   const problems = []
   const add = (code, message) => problems.push({ code, message })
   if (contract === null || typeof contract !== 'object' || !Array.isArray(contract.requirements)) {
     return { ok: false, invalid: true, problems: [{ code: 'CONTRACT_MISSING', message: '合同缺失，不能判决' }], verdict }
   }
+  if (verdict?.shapeErrors?.length) add('VERDICT_LEDGER_SHAPE', `账本字段格式不合法（${verdict.shapeErrors.join('、')}），不会清空原有遗留`)
   const requirements = new Map(contract.requirements.map(item => [item.id, item]))
   const critical = new Set(contract.requirements.filter(item => item.critical === true).map(item => item.id))
   const criteria = Array.isArray(verdict?.criteria) ? verdict.criteria : []
@@ -2422,7 +2493,22 @@ export function gateContractVerdict(verdict, contract) {
     byId.set(item.id, item)
     if (!requirements.has(item.id)) add('CRITERION_UNKNOWN', `criterion ${item.id} 不在合同里`)
   }
-  const openLeft = verdict?.leftSpecified === true && Array.isArray(verdict.left) ? verdict.left : []
+  const original = Array.isArray(context.carried) ? context.carried : []
+  const receipts = context.evidenceReceipts instanceof Set ? context.evidenceReceipts : new Set(context.evidenceReceipts ?? [])
+  const settled = new Set()
+  for (const s of verdict?.settlements ?? []) {
+    const r = requirements.get(s.criterionId)
+    const kind = r?.evidencePolicy?.kind
+    const prefix = s.receipt.split(':', 1)[0]
+    const validKind = kind === undefined || prefix === (kind === 'visual' ? 'artifact' : kind)
+    const claim = byId.get(s.criterionId)
+    const linked = claim?.evidenceRefs?.includes(s.receipt) === true
+    if (!linked || !original.includes(s.text) || settled.has(s.text) || !r || byId.get(r.id)?.status !== 'met'
+      || !receipts.has(s.receipt) || !validKind || !/^(artifact|check|host|human|response):.+/.test(s.receipt)) {
+      add('LEDGER_SETTLEMENT_UNPROVEN', `旧账「${s.text}」没有本轮对应的宿主收据或有效合同要求，不予销账`)
+    } else settled.add(s.text)
+  }
+  const openLeft = [...new Set([...(verdict?.leftSpecified === true && Array.isArray(verdict.left) ? verdict.left : []), ...original.filter(s => !settled.has(s))])]
   const openLedger = (Array.isArray(verdict?.ledgerItems) ? verdict.ledgerItems : [])
     .filter(item => item.blocking !== false
       && !(String(item.criterionId ?? '').trim() !== '' && byId.get(item.criterionId)?.status === 'met'))
@@ -2444,7 +2530,8 @@ export function gateContractVerdict(verdict, contract) {
   const canonicalCriteria = criteria.map(item => (
     requirements.has(item.id) ? { ...item, critical: critical.has(item.id) } : item
   ))
-  const adjustedDraft = { ...verdict, criteria: canonicalCriteria }
+  const adjustedDraft = { ...verdict, criteria: canonicalCriteria,
+    ...(original.length ? { left: openLeft, leftSpecified: true, settledTexts: [...settled] } : {}) }
   if (adjustedDraft.passed === true) {
     const unmet = canonicalCriteria.filter(item => critical.has(item.id) && item.status !== 'met')
     if (unmet.length > 0) {
@@ -2560,7 +2647,7 @@ export function verifyCitedPaths(reason, exists) {
 }
 
 /** Build the verifier's user input. */
-export function buildVerifierInput({ anchor, brief, contract, carried, selfReport, focus, acceptance, todos, removed, history, round, maxRounds, evidence, artifacts, checks, priorCriteria, criteriaTrail: criteriaTrailInput, workspaceDiff, clarifications }) {
+export function buildVerifierInput({ anchor, brief, contract, carried, selfReport, focus, acceptance, todos, removed, history, round, maxRounds, evidence, artifacts, checks, priorCriteria, criteriaTrail: criteriaTrailInput, workspaceDiff, clarifications, evidenceReceipts }) {
   const lists = (value) => Array.isArray(value) ? value : []
   const todoLines = lists(todos).length > 0
     ? lists(todos).map(item => `- [${item.status}] ${item.content}`).join('\n')
@@ -2656,7 +2743,7 @@ export function buildVerifierInput({ anchor, brief, contract, carried, selfRepor
       '目标合同（第一次审计时独立建立；只按这份合同验收，不得自行增删关键要求）：',
       `- goalReading：${String(contract.goalReading ?? '')}`,
       ...(Array.isArray(contract.requirements) ? contract.requirements.map(item => (
-        `- ${item.id}${item.critical === true ? ' [critical]' : ''} quote=「${item.quote}」 statement=${item.statement} evidenceNeeded=${item.evidenceNeeded}`
+        `- ${item.id}${item.critical === true ? ' [critical]' : ''} quote=「${item.quote}」 statement=${item.statement} evidenceNeeded=${item.evidenceNeeded}${item.evidencePolicy ? ` evidencePolicy=${JSON.stringify(item.evidencePolicy)}` : ''}`
       )) : []),
       ...(Array.isArray(contract.ambiguities) && contract.ambiguities.length > 0
         ? [`- 待确认歧义：${contract.ambiguities.map(item => `${item.blocking === true ? '[blocking] ' : ''}${item.text}${item.question ? ` → ${item.question}` : ''}`).join('；')}`]
@@ -2672,11 +2759,12 @@ export function buildVerifierInput({ anchor, brief, contract, carried, selfRepor
     String(anchor ?? ''),
     '',
     '目标说明（执行模型创建目标时的解释，仅供理解指代，不作为最终契约；与锚点冲突时以锚点为准）：',
-    String(brief ?? '').trim() || '（没有目标说明）',
+    redactModelText(String(brief ?? '').trim()) || '（没有目标说明）',
     '',
     ...contractLines,
     '上轮遗留（上一轮结束时仍未完成的事，必须逐条结算，不许凭空销账）：',
     carriedLines,
+    ...(evidenceReceipts?.size || evidenceReceipts?.length ? [`本轮宿主收据（只可引用与所结事项相关的一项）：${[...evidenceReceipts].join('、')}`] : []),
     '',
     ...(firstRound ? [] : [
       '历次改写（验证器自己此前写下的焦点与账本，用来判断方向是否有效）：',
@@ -2685,16 +2773,16 @@ export function buildVerifierInput({ anchor, brief, contract, carried, selfRepor
     ]),
     ...(stalled
       ? [
-        '【停滞警告】账本已连续两次改写毫无变化：前两轮的焦点一项都没推进。',
-        '本轮 nextFocus 必须换方向——换切入点、换方法、或把同一条拆得更细——不许再写之前用过的焦点。',
+        '【停滞警告】账本连续两次相同。先查原定范围的真实证据是否增加；相同文本不等于没有推进。',
+        '有可核验的新增，只继续剩余范围；确无进展才换可行的方法，不重复无效动作。',
         '如果判断任何方向都推不动（需要人决策、缺凭据、外部依赖不可用），nextFocus 返回空字符串，目标会停下等人。',
         '',
       ]
       : []),
     ...(criteriaStalled
       ? [
-        '【进展停滞】最近两轮没有任何一条要求从 unmet 变成 met：账本可能还在改写，但没有任何一条真正成立。',
-        '要么把下一轮拆到一轮做得完的粒度，要么承认当前条件下推不动、nextFocus 返回空字符串让人定方向。',
+        '【进展停滞】最近两轮没有整项变为 met。若已有证据显示缺口缩小，聚焦剩余部分。',
+        '没有可证的推进，则给出一轮能做的不同方法；确实无法继续才留空焦点。',
         '',
       ]
       : []),
@@ -2707,7 +2795,7 @@ export function buildVerifierInput({ anchor, brief, contract, carried, selfRepor
         '',
       ]),
     '执行模型自己在轮末说的话（这是它的自述，不是证据；它说"还欠什么"的每一条都要进账本核对）：',
-    String(selfReport ?? '').trim() || '（本轮没有留下自述）',
+    redactModelText(String(selfReport ?? '').trim()) || '（本轮没有留下自述）',
     '',
     ...(budget.length > 0 ? [...budget, ''] : []),
     '本轮焦点：',
@@ -2735,11 +2823,11 @@ export function buildVerifierInput({ anchor, brief, contract, carried, selfRepor
         '',
       ]
       : []),
-    ...(String(workspaceDiff ?? '').trim() !== '' ? ['【本轮工作区变更摘要】（由宿主真实快照捕获，反映本轮相对上轮的实际改动）：', String(workspaceDiff).trim(), ''] : []),
-    ...(String(artifacts ?? '').trim() !== '' ? [String(artifacts).trim(), ''] : []),
-    ...(checkLines !== '' ? ['本轮运行过的检查（只能作为证据，不能由你另行发明命令）：', checkLines, ''] : []),
+    ...(String(workspaceDiff ?? '').trim() !== '' ? ['【本轮工作区变更摘要】（由宿主真实快照捕获，反映本轮相对上轮的实际改动）：', redactModelText(String(workspaceDiff).trim()), ''] : []),
+    ...(String(artifacts ?? '').trim() !== '' ? [redactModelText(String(artifacts).trim()), ''] : []),
+    ...(checkLines !== '' ? ['本轮运行过的检查（只能作为证据，不能由你另行发明命令）：', redactModelText(checkLines), ''] : []),
     '本轮真实证据：',
-    String(evidence ?? '') || '（本轮没有可核验的输出或工具记录）',
+    redactModelText(String(evidence ?? '')) || '（本轮没有可核验的输出或工具记录）',
     '',
     '请按系统提示输出严格 JSON。',
   ].join('\n')
@@ -2928,27 +3016,38 @@ export function foldRounds(state, event) {
       next = { ...state, objective, roundsStarted }
     }
     if (data.operation === 'create') next = { ...next, initial: true }
-    // An audit's write-back is the goal saying what it made of a round: the
-    // objective it wrote (or the close it executed) belongs to the newest round
-    // that ended cleanly and has not been judged yet (matching the newest
-    // prevents an earlier unaudited round from shifting every later verdict
-    // off by one).
-    const judged = data.operation === 'edit' || data.operation === 'complete'
-    if (!judged) return next
+    // The rc.4 mutation has no actor field. A plain /goal edit therefore is
+    // never an audit. New write-backs carry their own turn and edit revision;
+    // do not backfill "the most recent unanswered turn" from an unrelated edit.
+    if (data.operation !== 'edit' && data.operation !== 'complete') return next
     if (data.operation === 'edit' && objective === state.objective) return next
-    const index = next.rounds.findLastIndex((round) => audited(round.ended) && round.verdict === undefined)
-    if (index < 0) return next
+    const stated = parseObjective(objective).verdict
+    const receipt = stated?.audit
+    const tagged = receipt !== undefined
+    let index
+    if (tagged) {
+      if (!validAudit(receipt) || receipt.goalId !== goalId || receipt.revision !== goal.revision) return next
+      index = next.rounds.findLastIndex(row => row.goalId === goalId && row.turn === receipt.turn && row.ended !== '')
+      if (index < 0 || (next.rounds[index].auditRevision ?? -1) >= receipt.revision) return next
+    } else {
+      // A v1 log can carry a real verdict section without a receipt. Keep it
+      // only on the latest ended round and only when that verdict actually
+      // changed. Copying an old section into a manual edit cannot claim a row.
+      const newest = next.rounds.length - 1
+      const row = next.rounds[newest]
+      if (row === undefined || row.goalId !== goalId || !audited(row.ended) || row.verdict !== undefined) return next
+      if (stated === undefined || (data.operation === 'complete' && stated.kind !== 'passed')) return next
+      if (JSON.stringify(parseObjective(state.objective).verdict) === JSON.stringify(stated)) return next
+      index = newest
+    }
     const judgedRound = next.rounds[index]
     const verdict = verdictOf(data.operation, objective)
-    // Record the landing when the audit writes it, not when the view is read.
-    // An objective can later cycle back to the exact text this round opened
-    // on; a live comparison against the latest objective would then make this
-    // round forget that its own audit ever rewrote anything.
     const landed = judgedRound.objective !== objective
     return {
       ...next,
       rounds: next.rounds.with(index, {
         ...judgedRound,
+        ...(tagged ? { auditRevision: receipt.revision } : {}),
         verdict,
         ...(landed ? { landed: true } : {}),
       }),
@@ -2972,7 +3071,16 @@ export function foldRounds(state, event) {
       objective: state.objective,
       verdict: undefined,
     }
-    const rounds = state.rounds.filter((item) => Number(item.round) !== round || item.goalId !== goalId)
+    let rounds = state.rounds.filter((item) => Number(item.round) !== round || item.goalId !== goalId)
+    // Pre-2.28.7 logs can have a structured focus handoff but no verdict.
+    // The next actual driver round proves continuation, not a verifier result.
+    const prior = rounds.at(-1)
+    if (prior?.goalId === goalId && prior.round < round && audited(prior.ended)
+      && prior.verdict === undefined && prior.objective !== state.objective
+      && state.objective.startsWith(LEGACY_ANCHOR_MARK + '\n')
+      && parseObjective(state.objective).focus !== '') {
+      rounds = rounds.with(-1, { ...prior, landed: true })
+    }
     const nextTurn = Number.isSafeInteger(turn) && turn > state.turn ? turn : state.turn
     return { ...state, goalId, roundsStarted, turn: nextTurn, rounds: [...rounds, record] }
   }
@@ -3034,7 +3142,7 @@ function viewRound(round, latest) {
     // checkpoints written before it was stored (and for a replaced goal, whose
     // final objective the state no longer carries).
     landed: round.landed === true
-      || (round.landed === undefined && audited(ended) && objective !== '' && latest !== '' && latest !== objective),
+      || (round.landed === undefined && round.verdict !== undefined && audited(ended) && objective !== '' && latest !== '' && latest !== objective),
     ...(round.verdict === undefined ? {} : {
       verdict: {
         kind: round.verdict.kind,
@@ -3149,6 +3257,7 @@ function parseStoredRound(round) {
     ended: typeof round.ended === 'string' ? round.ended : '',
     objective: typeof round.objective === 'string' ? round.objective : '',
     ...(round.landed === true ? { landed: true } : {}),
+    ...(Number.isSafeInteger(round.auditRevision) && round.auditRevision > 0 ? { auditRevision: round.auditRevision } : {}),
     verdict: round.verdict !== null && typeof round.verdict === 'object'
       && typeof round.verdict.kind === 'string'
       ? {
@@ -3163,40 +3272,41 @@ function parseStoredRound(round) {
 
 /**
  * Host-side state schema for the `goal-iteration` unit. The Host parses a
- * persisted checkpoint row through this before folding the tail, and it must
- * never throw: a projection that cannot be read would fail the whole session
- * restore. Anything unrecognisable collapses to the empty state, which re-folds
- * from `init` and therefore only costs work, never correctness.
+ * persisted checkpoint row through this before folding its tail. A structurally
+ * corrupt row must be rejected: rc.4 catches it and rebuilds just this key from
+ * the session log. Returning empty state would accept the corrupt row's cursor.
  */
 export const roundsStateSchema = {
   parse(value) {
-    if (value === null || typeof value !== 'object') return emptyRounds()
-    const goalId = typeof value.goalId === 'string' ? value.goalId : ''
-    const objective = typeof value.objective === 'string' ? value.objective : ''
-    const roundsStarted = Number.isSafeInteger(value.roundsStarted) ? value.roundsStarted : 0
-    const turn = Number.isSafeInteger(value.turn) ? value.turn : 0
+    const counter = n => Number.isSafeInteger(n) && n >= 0
+    const reject = () => { throw new TypeError('Invalid goal-iteration checkpoint') }
+    if (value === null || typeof value !== 'object' || typeof value.goalId !== 'string'
+      || typeof value.objective !== 'string' || !counter(value.roundsStarted)
+      || !counter(value.turn) || !Array.isArray(value.rounds)
+      || (value.initial !== undefined && typeof value.initial !== 'boolean')
+      || (value.previous !== undefined && !Array.isArray(value.previous))) reject()
+    const readRows = (rows, owner) => rows.map(row => {
+      if (!row || typeof row !== 'object' || row.goalId !== owner || owner === ''
+        || !counter(row.turn) || !counter(row.round) || typeof row.ended !== 'string'
+        || typeof row.objective !== 'string'
+        || (row.landed !== undefined && typeof row.landed !== 'boolean')
+        || (row.auditRevision !== undefined && (!counter(row.auditRevision) || row.auditRevision === 0))
+        || (row.verdict != null && (typeof row.verdict !== 'object'
+          || !Object.hasOwn(VERDICT, row.verdict.kind)))) reject()
+      return parseStoredRound(row)
+    })
+    const { goalId, objective, roundsStarted, turn } = value
     const initial = value.initial === true
-    const rounds = []
-    for (const round of Array.isArray(value.rounds) ? value.rounds : []) {
-      const parsed = parseStoredRound(round)
-      if (parsed !== undefined) rounds.push(parsed)
-    }
+    const rounds = readRows(value.rounds, goalId)
     const previous = []
-    for (const group of Array.isArray(value.previous) ? value.previous : []) {
-      if (group === null || typeof group !== 'object') continue
-      if (typeof group.goalId !== 'string' || group.goalId === '') continue
-      const rows = []
-      for (const round of Array.isArray(group.rounds) ? group.rounds : []) {
-        const parsed = parseStoredRound(round)
-        if (parsed !== undefined) rows.push(parsed)
-      }
-      if (rows.length === 0) continue
-      previous.push({
-        goalId: group.goalId,
-        roundsStarted: Number.isSafeInteger(group.roundsStarted) ? group.roundsStarted : rows.length,
-        rounds: rows,
-        initial: group.initial === true,
-      })
+    for (const group of value.previous ?? []) {
+      if (!group || typeof group !== 'object' || typeof group.goalId !== 'string'
+        || group.goalId === '' || !Array.isArray(group.rounds)
+        || (group.roundsStarted !== undefined && !counter(group.roundsStarted))
+        || (group.initial !== undefined && typeof group.initial !== 'boolean')) reject()
+      const rows = readRows(group.rounds, group.goalId)
+      previous.push({ goalId: group.goalId, roundsStarted: group.roundsStarted ?? rows.length,
+        initial: group.initial === true, rounds: rows })
     }
     return { goalId, objective, roundsStarted, turn, rounds, initial, previous: previous.slice(-PREVIOUS_GOALS_CAP) }
   },

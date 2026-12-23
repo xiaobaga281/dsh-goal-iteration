@@ -50,6 +50,7 @@ import {
   loadManifest,
   officeRenderExtension,
   resolveSessionWorkspace,
+  registerContractArtifacts,
   saveManifest,
   scanArtifacts,
 } from './artifacts.js'
@@ -65,8 +66,10 @@ import {
   buildContractInput,
   normalizeContract,
   validateContract,
+  validateContractAmendment,
   clarificationsFromAnswers,
   ambiguityAnswersMatch,
+  ambiguityDecisionKey,
   mergeClarifications,
   findAnsweredAmbiguities,
   findAnsweredBlocking,
@@ -89,6 +92,7 @@ import {
   removedTodos,
   lastAssistantMessage,
   extractJson,
+  extractContractCandidate,
   normalizeVerdict,
   quoteAnchor,
   ANCHOR_RETRY_NOTE,
@@ -96,6 +100,7 @@ import {
   buildVerifierInput,
   findSessionRoute,
   turnEndReason,
+  turnBounds,
   isBrokenReason,
   routeStillBroken,
   goalHistory,
@@ -124,7 +129,11 @@ import {
   questionFromEvidenceGap,
   questionsFromAmbiguities,
   answersAccept,
+  isExplicitArtifactAcceptance,
 } from './questions.js'
+import { rebaseReadReceipts, mergeEvidenceReceipts, redactModelText, verifyEvidenceCommit, visualRequirementsFor } from './trusted-evidence.js'
+import { observeProgress } from './progress-evidence.js'
+import { assessFocusProgress, invalidateProgressState } from './progress.js'
 import { createSidecarStore } from './sidecar.js'
 import { createArtifactToolkit } from './artifact-toolkit.js'
 import { createVerifierRuntime } from './verifier-runtime.js'
@@ -206,7 +215,7 @@ const ROUND_PROJECTION = {
   init: () => emptyRounds(),
   apply: foldRounds,
   wire: { viewSchema: roundsViewSchema, view: cachedRoundsView, summary: false },
-  stateVersion: 1,
+  stateVersion: 2,
 }
 
 /**
@@ -311,26 +320,8 @@ function isBareAck(text) {
   return ACK_ONLY.test(plain)
 }
 
-/** A human message that explicitly confirms the parked visual review. */
-const CONFIRM_STRONG = /(?:确认|核实|核验过|我看过|看过了|没问题|没有问题|无误|approve|approved|lgtm|looks good|confirm|confirmed)/i
-const CONFIRM_WEAK = /(?:可以|还行|通过|同意|正确|属实|ok|okay)/i
-const CONFIRM_NO = /(?:不(?:行|对|是|通过|满意|确认|可以|好看)|未(?:完成|确认|通过|核验)|没有(?:完成|确认|通过)|别|重做|再改|有误|需要(?:改|修)|否)/
-// A confirmation followed by a change request is not a confirmation: the
-// person approves the look but still wants the picture edited, and the hash
-// check would otherwise treat the unchanged bytes as reviewed.
-const CONFIRM_OBJECTION = /(?:但|不过|然而|可是|只是|要改|需要改|改成|改一下|改一改|再改|还要改|修复|有误|\bfix(?:es|ed)?\b|\bchange\b|\brework\b|\bupdate\b|\badjust\b|\bbut\b)/i
-
-function confirmsVisualReview(text) {
-  const value = String(text ?? '').trim()
-  if (value === '' || value.length > 200) return false
-  if (isBareAck(value)) return false
-  if (CONFIRM_NO.test(value)) return false
-  if (CONFIRM_OBJECTION.test(value)) return false
-  if (CONFIRM_STRONG.test(value)) return true
-  // “可以/通过/ok” alone is affirmative, but only at message scale: a long
-  // message that happens to contain 可以 is a discussion, not a confirmation.
-  return value.length <= 40 && CONFIRM_WEAK.test(value)
-}
+/** Chat replies require an explicit, affirmative review of the presented artifact. */
+const confirmsVisualReview = text => isExplicitArtifactAcceptance(text, { context: 'chat' })
 
 /**
  * The model this conversation itself runs on: the live selection, or — when the
@@ -373,6 +364,7 @@ function canonicalProvider(ctx, route) {
 function makeLogger(ctx) {
   const seen = new Set()
   return (message) => {
+    message=redactModelText(String(message))
     if (seen.has(message)) return
     seen.add(message)
     try {
@@ -409,7 +401,7 @@ function makeDiag(maxBytes, warn) {
       if (size < 0) {
         try { size = statSync(file).size } catch { size = 0 }
       }
-      const entry = `${JSON.stringify({ at: new Date().toISOString(), ...record })}\n`
+      const entry = `${JSON.stringify({ at: new Date().toISOString(), ...record },(_,v)=>typeof v==='string'?redactModelText(v):v)}\n`
       const bytes = Buffer.byteLength(entry, 'utf8')
       if (size + bytes > maxBytes) {
         rotate()
@@ -428,11 +420,11 @@ function makeDiag(maxBytes, warn) {
 
 /** The newest turn a session opened, from its own log. */
 function latestTurn(events) {
-  let turn = 0
-  for (const event of events) {
-    if (event.type === 'turn/start' && Number.isFinite(Number(event.data?.turn))) turn = Number(event.data.turn)
+  for(let i=events.length-1;i>=0;i--) {
+    const event=events[i]
+    if(event.type==='turn/start' && Number.isFinite(Number(event.data?.turn))) return Number(event.data.turn)
   }
-  return turn
+  return 0
 }
 
 /**
@@ -449,6 +441,59 @@ export function apply(ctx, config) {
   const diag = makeDiag(currentConfig().diagMaxBytes, warn)
 
   const { readSidecar, writeSidecar } = createSidecarStore()
+  let mounted = true
+  const audits = new Map()
+  const checkedSignals = new WeakMap()
+  const observedByAgent = new WeakMap() // one bounded previous-round observation cache per live agent
+  // A prior handoff is not authority: reuse only a natural, actually admitted next
+  // round in this mount, with the same pinned permissions and frozen contract.
+  const handoffs = new WeakMap()
+  const fenceCache = new WeakMap()
+  const accessTypes = new Set(['permission/preset','approval/policy','sandbox/mode','model/selection','workspace-root/change','working-directory/change'])
+  function accessFence(session, rows) {
+    let record=fenceCache.get(session)
+    if(!record || rows.length<record.count || rows[record.count-1]!==record.tail)
+      record={count:0,values:new Map()}
+    for(let i=record.count;i<rows.length;i++) {
+      const e=rows[i]; if(!accessTypes.has(e?.type)) continue
+      const d=e.data??{}
+      const value=e.type==='permission/preset'?d.preset:e.type==='approval/policy'?d.policy:e.type==='sandbox/mode'?d.mode:
+        e.type==='model/selection'?[d.provider,d.model,d.effort]:[d.cwd,d.host?.id,d.host?.cwd]
+      record.values.set(e.type,[e.seq??i,value,d.source])
+      record.key=undefined
+    }
+    record.count=rows.length; record.tail=rows.at(-1); fenceCache.set(session,record)
+    record.key??=JSON.stringify([...record.values.entries()].sort(([a],[b])=>a.localeCompare(b)))
+    const v=k=>record.values.get(k)?.[1]
+    return {key:record.key,pinned:typeof v('permission/preset')==='string'&&!!v('permission/preset')&&['ask','never'].includes(v('approval/policy'))&&['read-only','workspace-write','danger-full-access'].includes(v('sandbox/mode'))}
+  }
+  const channelByAgent = new WeakMap() // does not persist interpretations across user edits or restarts
+  const pendingRechecks = new WeakMap()
+  const stale = () => Object.assign(new Error('audit scope changed'), { code: 'AUDIT_STALE' })
+  const storageFailure = part => Object.assign(new Error(`${part}未能安全保存，已保留旧版本；请释放占用或磁盘空间后恢复`), { code: 'AUDIT_PERSIST_FAILED' })
+  const currentAudit = (agent, session, goalId, rev, turn) => {
+    if (!mounted || !currentConfig().enabled || agent.session !== session
+      || (agent.id !== undefined && ctx.agents.get(agent.id) !== agent)) return false
+    const now = ctx.goals.get(agent)
+    return now?.id === goalId && now.revision === rev && now.phase === 'active'
+      && latestTurn(session.snapshotEvents()) <= turn
+  }
+  // Only an observed edit can requeue a stale result. Never resume a paused/deleted goal
+  // or loop after a verifier error. Coalesce edits to the newest revision.
+  function scheduleRecheck(agent, lease) {
+    if (!lease.edited || pendingRechecks.has(agent)) return
+    const token = {}
+    pendingRechecks.set(agent, token)
+    setTimeout(() => {
+      if (pendingRechecks.get(agent) !== token) return
+      pendingRechecks.delete(agent)
+      if (!mounted || !currentConfig().enabled || agent.session !== lease.session) return
+      if (agent.id !== undefined && ctx.agents.get(agent.id) !== agent) return
+      const latest = ctx.goals.get(agent)
+      if (latest?.id === lease.goalId && latest.phase === 'active' && latest.activation === 'disarmed'
+        && latestTurn(lease.session.snapshotEvents()) === lease.turn) maybeVerify(agent, lease.turn)
+    }, 0)
+  }
 
   /** Load one goal's anchor snapshot, rejecting a file that does not match itself. */
   function loadAnchorSnapshot(goalId, sessionId = '') {
@@ -547,7 +592,7 @@ export function apply(ctx, config) {
     const value = readSidecar('goal-iteration-contracts', goalId, sessionId)
     if (value === undefined || value.version !== CONTRACT_VERSION) return undefined
     if (String(value.goalId ?? '') !== String(goalId ?? '') || String(value.anchorHash ?? '') !== String(hash ?? '')) return undefined
-    const contract = normalizeContract(value)
+    const contract = normalizeContract(value,anchor)
     const check = validateContract(contract, anchor)
     if (!check.valid) return undefined
     // If a cached contract is blocked on ambiguities OR the user explicitly
@@ -590,6 +635,7 @@ export function apply(ctx, config) {
     // of parking after every single rephrase; never re-ask a question that was
     // explicitly left blank in this audit.
     const skippedClarification = (ambiguity) => ({
+      decisionKey: ambiguityDecisionKey(ambiguity),
       question: String(ambiguity.question ?? '').trim(),
       text: String(ambiguity.text ?? '').trim(),
       options: (Array.isArray(ambiguity.options) ? ambiguity.options : [])
@@ -613,7 +659,9 @@ export function apply(ctx, config) {
       const askContract = fresh.length === blocking.length
         ? current
         : { ...current, ambiguities: (current.ambiguities ?? []).filter(item => item.blocking !== true || fresh.includes(item)) }
+      checkedSignals.get(signal)?.()
       const outcome = await askSession.runQuestions(questionsFromAmbiguities(askContract, 'contract'), signal)
+      checkedSignals.get(signal)?.()
       asked = outcome
       if (outcome.status !== 'answered') break
       const summary = answersSummary(outcome.answers)
@@ -638,6 +686,8 @@ export function apply(ctx, config) {
       // The answer settles this blocking ambiguity for good. Pass it explicitly
       // (not only inside the brief) so the model resolves it instead of listing
       // the same question again, and so the Host can check the reply against it.
+      // A confirmed answer remains part of the handoff even if regeneration or storage fails.
+      if (typeof onClarified === 'function') onClarified({contract:current,brief:nextBrief})
       const regenerated = await generateContract({
         goalId,
         anchor,
@@ -650,6 +700,13 @@ export function apply(ctx, config) {
         base: current,
         clarifications,
       })
+      const unanswered=skipped.filter(old=>!findAnsweredAmbiguities({ambiguities:[old]},sessionClarifications).length)
+      const omitted=unanswered.filter(old=>!blockingOf(regenerated).some(item=>ambiguityAnswersMatch(item,skippedClarification(old))))
+      if(omitted.length) {
+        regenerated.ambiguities=[...(regenerated.ambiguities??[]),...omitted]
+        checkedSignals.get(signal)?.()
+        saveContractFor(goalId,regenerated,sessionId)
+      }
       current = regenerated
       currentBrief = nextBrief
       answeredRounds += 1
@@ -688,14 +745,16 @@ export function apply(ctx, config) {
   function saveContractFor(goalId, contract, sessionId = '') {
     if (!writeSidecar('goal-iteration-contracts', goalId, contract, sessionId)) {
       diag({ step: 'contract-write-failed', goalId })
+      throw storageFailure('验收合同')
     }
   }
 
   /** The error a contract that stays invalid after one corrective retry throws. */
   function contractInvalidError(problems) {
     const detail = problems.map(item => item.message).join('；')
-    const error = new Error(`合同未通过校验：${detail}`)
-    error.code = 'CONTRACT_INVALID'
+    const structural=problems.some(p=>['CONTRACT_REQUIREMENTS','CONTRACT_JSON','CONTRACT_AMBIGUITY_SHAPE'].includes(p.code))
+    const error=new Error(structural?'验证器未能按目标原话生成完整验收清单；未执行下一轮，也未判定目标失败':`合同未通过校验：${detail}`)
+    error.code = structural?'CONTRACT_STRUCTURE_FAILED':'CONTRACT_INVALID'
     error.detail = detail
     error.problems = problems
     return error
@@ -707,6 +766,7 @@ export function apply(ctx, config) {
     // contractGap repair or a retry after a rejected reply.
     const allClarifications = mergeClarifications(base?.clarifications, clarifications)
     const baseInput = buildContractInput({ anchor, brief, gap, base, clarifications: allClarifications })
+    const hooks={assertScope:checkedSignals.get(parentSignal)}
     // The contract asks the model to read the whole anchor and produce a
     // structured list; on reasoning routes the default verdict budget can be
     // spent before the first visible token. Give it a floor, still bounded by
@@ -716,6 +776,8 @@ export function apply(ctx, config) {
     const configuredKey = cfg.provider !== '' && cfg.model !== '' ? `${cfg.provider}|${cfg.model}` : ''
     for (let idx = 0; idx < routes.length; idx += 1) {
       const route = routes[idx]
+      hooks.assertScope?.()
+      if(idx>0)diag({step:'contract-route-fallback',session:sessionId,goalId,provider:route.provider,model:route.model})
       if (parentSignal?.aborted) throw new Error('contract aborted')
       let input = baseInput
       // An invalid contract is a fixable format mistake (usually a quote copied
@@ -727,7 +789,7 @@ export function apply(ctx, config) {
         let timer = setTimeout(() => controller.abort(), timeoutMs)
         try {
           let signal = linkSignal(controller.signal, parentSignal)
-          let reply = await callVerifier(ctx, route, contractCfg, input, signal, undefined, sessionId)
+          let reply = await callVerifier(ctx, route, contractCfg, input, signal, undefined, sessionId,hooks)
           if (parentSignal?.aborted) throw new Error('contract aborted')
           if (controller.signal.aborted) throw new Error(`contract timed out after ${timeoutMs}ms`)
           // A reasoning route can spend the whole budget before its first visible
@@ -743,14 +805,23 @@ export function apply(ctx, config) {
             controller = new AbortController()
             timer = setTimeout(() => controller.abort(), timeoutMs)
             signal = linkSignal(controller.signal, parentSignal)
-            reply = await callVerifier(ctx, route, { ...contractCfg, verifierMaxTokens: 8192 }, input, signal, undefined, sessionId)
+            reply = await callVerifier(ctx, route, { ...contractCfg, verifierMaxTokens: 8192 }, input, signal, undefined, sessionId,hooks)
             if (parentSignal?.aborted) throw new Error('contract aborted')
             if (controller.signal.aborted) throw new Error(`contract timed out after ${timeoutMs}ms`)
           }
-          const raw = extractJson(reply.text)
+          const raw = extractContractCandidate(reply.text)
           diag({ step: 'contract-reply', goalId, provider: route.provider, model: route.model, chars: reply.text.length, finish: reply.finish })
-          if (raw === undefined) throw new Error(`contract reply was unreadable (${reply.text.length} chars, finish=${reply.finish || 'unknown'})`)
-          const contract = normalizeContract(raw)
+          if (raw === undefined || raw === null || Array.isArray(raw)) {
+            const problems=[{code:'CONTRACT_JSON',message:'未收到可独立解析的目标合同对象；按原话填写验收条目，不要返回执行报告、占位或空清单'}]
+            diag({step:'contract-structure-invalid',goalId,attempt:attempt+1,provider:route.provider,model:route.model})
+            if(attempt===0){
+              input=buildContractInput({anchor,brief,gap,base,clarifications:allClarifications,problems})
+              diag({step:'contract-retry-feedback',goalId,reason:'structure'})
+              continue
+            }
+            failure=contractInvalidError(problems);break
+          }
+          const contract = normalizeContract(raw,anchor)
           contract.goalId = goalId
           contract.anchorHash = hash
           contract.brief = String(brief ?? '').trim()
@@ -772,6 +843,10 @@ export function apply(ctx, config) {
           }
           const answeredHits = findAnsweredAmbiguities(contract, allClarifications)
           const check = validateContract(contract, anchor)
+          if (gap !== undefined && base) {
+            const amendment = validateContractAmendment(base, contract, gap)
+            if (amendment.problems.length) { check.valid = false; check.problems.push(...amendment.problems) }
+          }
           const problems = [
             ...check.problems,
             ...answeredHits.map(hit => ({
@@ -794,6 +869,7 @@ export function apply(ctx, config) {
             if (check.valid && answeredHits.length > 0) {
               const stripped = stripAnsweredBlocking(contract, allClarifications)
               diag({ step: 'contract-ambiguity-dropped', goalId, removed: stripped.removed })
+              checkedSignals.get(parentSignal)?.()
               saveContractFor(goalId, stripped.contract, sessionId)
               diag({ step: 'contract-created', goalId, revision: stripped.contract.revision, requirements: stripped.contract.requirements.length })
               return stripped.contract
@@ -801,18 +877,19 @@ export function apply(ctx, config) {
             failure = contractInvalidError(problems)
             break
           }
+          checkedSignals.get(parentSignal)?.()
           saveContractFor(goalId, contract, sessionId)
           diag({ step: 'contract-created', goalId, revision: contract.revision, requirements: contract.requirements.length })
           return contract
         } catch (error) {
-          if (parentSignal?.aborted) throw error
+          if (parentSignal?.aborted || error?.code === 'AUDIT_STALE' || error?.code === 'AUDIT_ACCESS_CHANGED' || error?.code === 'AUDIT_PERSIST_FAILED') throw error
           failure = error
           const unreachable = error?.routeUnreachable === true
             || (controller.signal.aborted && error?.afterTools !== true)
           // Only the configured attempt may refresh the configured key: a fallback
           // failing must not re-break a configured route that recovered.
           if (route.configuredRoute === true && unreachable) {
-            const reason = String(error?.message ?? error).slice(0, 200)
+            const reason = redactModelText(String(error?.message ?? error)).slice(0, 200)
             brokenRoutes.set(configuredKey, { at: Date.now(), reason })
             diag({ step: 'route-broken', session: sessionId, provider: route.provider, model: route.model, reason })
           }
@@ -1039,6 +1116,7 @@ export function apply(ctx, config) {
     const cap = 3600
     if (typeof workspaceChanges.diff === 'function') {
       for (const { file, index } of safeFiles.slice(0, 6)) {
+        checkedSignals.get(signal)?.()
         if (used >= cap - 200) break
         if (file.binary || file.oversized) continue
         try {
@@ -1060,7 +1138,7 @@ export function apply(ctx, config) {
         } catch { /* diff unavailable for this file */ }
       }
     }
-    return { files: safeFiles.map(item => item.file), diffText: lines.join('\n') }
+    return { files: safeFiles.map(item => item.file), diffText: redactModelText(lines.join('\n')) }
   }
 
   // ---- the round projection -------------------------------------------------
@@ -1440,10 +1518,11 @@ export function apply(ctx, config) {
     }
     let outcome = 'skipped'
     try {
-      if (typeof objective === 'string' && objective !== goal.objective) {
-        editGoal(agent, goal, parkPatch(goal, objective))
-      }
+      const patch=parkPatch(goal,typeof objective==='string'?objective:goal.objective)
+      const changes=Object.keys(patch).length>0
+      if(changes && !editGoal(agent,goal,patch))return {outcome:'failed: 停机记录未能保存',paused:false}
       const latest = ctx.goals.get(agent)
+      if(latest?.id!==goal.id || latest.revision!==goal.revision+(changes?1:0))return {outcome:'skipped (goal changed)',paused:false}
       if (latest !== undefined && latest.id === goal.id && latest.phase === 'active') {
         ctx.goals.pause(agent, { id: latest.id, revision: latest.revision })
         outcome = 'parked'
@@ -1669,6 +1748,12 @@ export function apply(ctx, config) {
     if (goal.id === undefined || !Number.isSafeInteger(goal.revision)) return
     const operation = change.operation
     if (operation === 'edit') {
+      const lease = audits.get(agent)
+      if (lease && goal.id === lease.goalId && !lease.mutating && goal.revision !== lease.revision
+        && !hasTrackedObjective(ownObjectives, agent, String(goal.objective ?? ''))) {
+        lease.edited = true
+        lease.controller.abort()
+      }
       syncHumanAnchorEdit(agent, goal, 'edit')
       return
     }
@@ -1731,10 +1816,13 @@ export function apply(ctx, config) {
     const asked = askNote === '' ? '' : `；${askNote}`
     const reason = `${label}${detail === '' ? '' : `：${detail}`}${verdict.reason === '' ? '' : `。${verdict.reason}`}${asked}`
     const isVisualReview = gate?.review === true || gate?.failureClass === 'UNREADABLE_VISUAL'
+    const witnessed = new Set(gate?.confirmedCriteria ?? [])
     const parked = {
       ...verdict,
+      criteria:(verdict.criteria??[]).map(item=>item.status==='met'&&!witnessed.has(item.id)?{...item,status:'unknown'}:item),
       passed: false,
-      outcome: 'MET',
+      forcePark: true,
+      outcome: 'UNKNOWN',
       nextFocus: '',
       nextFocusCriterion: '',
       left: [],
@@ -1745,7 +1833,7 @@ export function apply(ctx, config) {
       auditNotice: isVisualReview
         ? `（${label}${detail === '' ? '' : `：${detail}`}${asked}；不再开新轮，查看产物并在对话中回复确认后按播放继续，或切换支持视觉的验证器）`
         : `（${label}${detail === '' ? '' : `：${detail}`}${asked}；不再开新轮，补证据或确认后按播放继续）`,
-      auditFocus: '目标已达成；先补证据或人工确认，不重新铺开工作。',
+      auditFocus: '验证器认为工作已完成；先补证据或人工确认，不重新铺开工作。',
     }
     return applyVerdict(agent, goalId, expectedRevision, parked, anchor, brief, [], acceptance, round, auditedTurn, route, contract, undefined, triggerTurn)
   }
@@ -1762,7 +1850,9 @@ export function apply(ctx, config) {
     // `triggerTurn` (the turn that initiated this audit), NOT `auditedTurn`:
     // when repairing a stranded earlier round (`auditedTurn < triggerTurn`),
     // `facts.turn === triggerTurn` is expected and must not skip the repair!
-    const facts = roundFacts(agent.session, agent.session.snapshotEvents(), goalId)
+    const ownerSession=agent.session, eventsAtEntry=ownerSession.snapshotEvents()
+    const beforeScope=accessFence(ownerSession,eventsAtEntry).key
+    const facts = roundFacts(ownerSession,eventsAtEntry,goalId)
     if (Number(facts.turn) > Number(triggerTurn)) {
       unsee(agent?.session, `${goalId}:${auditedTurn}`)
       return `round ${round}: skipped (a newer turn already started)`
@@ -1781,22 +1871,19 @@ export function apply(ctx, config) {
     }
     // A pause/block landed after this turn closed: the person parked the goal,
     // so neither finishing it nor re-aiming it is ours to do.
-    if (current.phase !== 'active') {
+    if (!mounted || !cfg.enabled || current.phase !== 'active') {
       unsee(agent?.session, `${goalId}:${auditedTurn}`)
       return `round ${round}: skipped (goal is ${current.phase})`
     }
     const ref = { id: current.id, revision: current.revision }
+    const audit = { goalId, turn: auditedTurn, revision: current.revision + 1 }
 
     // The ledger that will be written if this verdict iterates: what the
     // verifier says is still open, or — when it forgot to restate the field
     // at all — what the goal already carried. An explicit empty `left` is a
     // resolution, not an omission: otherwise a verifier that closes every
-    // carried item could never let the goal pass.
-    //
-    // 2.28: when the verdict carries `criteria` + `ledger`, a ledger item bound
-    // to a met criterion is closed by the Host, not by the verifier remembering
-    // to restate `left: []`. That removes the "old ledger blocks a finished
-    // goal" round without weakening the ledger for unbound work.
+    // carried item could never let the goal pass. Old obligations also require
+    // a criterion-bound, scope-validated settlement receipt before disappearing.
     const rawCriteria = Array.isArray(verdict.criteria) ? verdict.criteria : []
     const contractCritical = Array.isArray(contract?.requirements)
       ? new Map(contract.requirements.map(item => [item.id, item.critical === true]))
@@ -1850,6 +1937,7 @@ export function apply(ctx, config) {
     const effective = bound.verdict
 
     if (effective.passed) {
+      if (!progress?.commitReceipt) throw new Error('验收提交缺少当前范围的核验记录')
       // A pass has to leave its own reason on the goal before closing it: the
       // projection and the expanded row read the verdict from the objective,
       // and a bare `complete` would keep showing the previous round's failure
@@ -1864,7 +1952,7 @@ export function apply(ctx, config) {
             focus: parseObjective(current.objective).focus,
             acceptance: nextAcceptance,
             verdict: {
-              kind: 'passed',
+              kind: 'passed', audit,
               anchorHits: effective.anchorHits ?? [],
               reason: effective.reason,
               route,
@@ -1875,10 +1963,21 @@ export function apply(ctx, config) {
         const edited = passedObjective === current.objective
           ? current
           : editGoal(agent, current, { objective: passedObjective })
-        const target = edited ?? current
-        if (target.phase !== 'complete') {
-          ctx.goals.complete(agent, { id: target.id, revision: target.revision })
+        if (!edited) throw new Error('无法写入通过判决；目标尚未完成')
+        const target = edited
+        if (target.id !== goalId || target.objective !== passedObjective || target.revision !== current.revision+(passedObjective===current.objective?0:1)) return 'goal changed; skipped'
+        // edit publishes synchronously: an observer may replace an already-read file
+        // or the current goal/session before this second Host operation.
+        const seal = progress.seal(target)
+        if (seal.stale) return 'goal changed; skipped'
+        if (!seal.ok) {
+          const reason = '最终提交前证据已改变：'+seal.problems.map(p=>p.message).slice(0,3).join('；')
+          const stopped = parkGoal(agent,target,{anchor,brief,carried,focus:reason,notice:'（仅重审受影响的验收证据；按播放恢复）',
+            acceptance:contractAcceptance(contract,effective.acceptance,seal.criteria).acceptance,
+            verdict:{kind:'stopped',audit:{...audit,revision:target.revision+1},reason,route}})
+          return `round ${round}: stopped (${stopped.outcome}) — ${reason}`
         }
+        ctx.goals.complete(agent, { id: target.id, revision: target.revision })
       }
       return `round ${round}: verified complete`
     }
@@ -1946,18 +2045,31 @@ export function apply(ctx, config) {
     }
     // A contract question or a criterion dispute is explicitly a stop, even
     // when its preserved ledger could otherwise supply a fallback focus.
+    // Planning only: no change to contract acceptance, authority, pause decisions,
+    // or the final completion gate. Unknown/non-comparable observations are a no-op.
+    let controlledStall=stall.stalled
+    let handoffReason=''
+    if(progress?.plan && effective.forcePark!==true && effectiveFocus && round<roundCap(current,cfg)) {
+      const ids=focusIds.length?focusIds:criticalUnmet.map(c=>c.id)
+      const handoff=progress.plan(ids,stall.stalled,roundCap(current,cfg)-round)
+      if(handoff) {
+        if(handoff.decision==='continue')controlledStall=false
+        if(handoff.decision==='park'){controlledStall=true;handoffReason=handoff.reason||'同一证据缺口连续未推进。'}
+        if(handoff.focusHint) effectiveFocus+='\n'+handoff.focusHint
+      }
+    }
     const stopped = effective.forcePark === true
       ? 'no next focus'
       : (effectiveFocus === ''
         ? 'no next focus'
         : (round >= roundCap(current, cfg)
           ? 'budget reached'
-          : (stall.stalled ? 'stalled' : '')))
+          : (controlledStall ? 'stalled' : '')))
     if (stopped !== '') {
       const notice = typeof effective.auditNotice === 'string' && effective.auditNotice !== ''
         ? effective.auditNotice
         : (stopped === 'stalled'
-          ? (stall.kind === 'criteria'
+          ? (handoffReason ? `${PARK.stalled}${handoffReason}）` : stall.kind === 'criteria'
             ? `${PARK.stalled}连续 ${cfg.stallRounds} 轮没有任何一条要求从 unmet 变成 met，需人决定方向）`
             : `${PARK.stalled}账本已连续 ${cfg.stallRounds} 轮无变化，前几轮的焦点一项都没推进，需人决定方向）`)
           : stopped === 'budget reached'
@@ -1979,7 +2091,7 @@ export function apply(ctx, config) {
         notice,
         // The anchor clauses the verdict checked ride along: the park says
         // what was being aimed at when it stopped.
-        verdict: { kind: 'stopped', anchorHits: effective.anchorHits ?? [], reason: effective.reason, route },
+        verdict: { kind: 'stopped', audit, anchorHits: effective.anchorHits ?? [], reason: effective.reason, route },
         cap: cfg.maxObjectiveChars,
       })
       if (String(parked.outcome).startsWith('failed')) {
@@ -2019,7 +2131,7 @@ export function apply(ctx, config) {
         // reason, no ledger, no focus. The anchor clauses it was checked
         // against are the one line that tells whether the round was still on
         // the user's path.
-        verdict: { kind: 'failed', anchorHits: effective.anchorHits ?? [], reason: effective.reason, route },
+        verdict: { kind: 'failed', audit, anchorHits: effective.anchorHits ?? [], reason: effective.reason, route },
       },
       cfg.maxObjectiveChars,
     )
@@ -2029,10 +2141,16 @@ export function apply(ctx, config) {
       ctx.goals.edit(agent, ref, { objective })
     }
     const latest = ctx.goals.get(agent)
-    if (latest !== undefined && latest.id === goalId && latest.phase === 'active'
-      && latest.activation === 'disarmed') {
-      ctx.goals.resume(agent, { id: latest.id, revision: latest.revision })
+    if (!latest || latest.id!==goalId || latest.phase!=='active' || latest.objective!==objective
+      || latest.revision!==current.revision+(objective!==current.objective?1:0) || !currentAudit(agent,ownerSession,goalId,latest.revision,triggerTurn))
+      return 'goal changed; skipped'
+    if (accessFence(ownerSession,ownerSession.snapshotEvents()).key!==beforeScope) {
+      const result=parkGoal(agent,latest,{anchor,brief,carried:nextCarried,acceptance:nextAcceptance,
+        focus:'重新核对当前授权范围，不重做可能已产生外部效果的步骤。',notice:'（授权范围已变，未自动派发下一轮）',
+        verdict:{kind:'stopped',audit:{...audit,revision:latest.revision+1},reason:'原范围的推进指引已作废。',route}})
+      return `round ${round}: stopped (${result.outcome})`
     }
+    if (latest.activation === 'disarmed') ctx.goals.resume(agent, { id: latest.id, revision: latest.revision })
     return `round ${round}: iterate → ${effectiveFocus}`
   }
 
@@ -2070,15 +2188,8 @@ export function apply(ctx, config) {
     // this audit on — before the verifier is told the ceiling and before the
     // objective's own budget note is written, so the host's `Round: n/M` and
     // the note never disagree within one round.
-    const budget = budgetPatch(goal, cfg, 'audit')
-    if (budget.maxGoalRounds !== undefined) {
-      const fresh = editGoal(agent, goal, budget)
-      if (fresh !== undefined) {
-        diag({ step: 'budget-synced', session: session.id, goalId: goal.id, budget: cfg.maxRounds, operation: 'audit' })
-        goal = fresh
-      }
-    }
-
+    // Durable edits, including budget adjustment and parking, must wait for the
+    // session/event publisher to unwind. Only claim the driver synchronously.
     const events = session.snapshotEvents()
     const facts = roundFacts(session, events, goal.id)
     // The first round of a goal is opened by the message that created it, so
@@ -2116,12 +2227,16 @@ export function apply(ctx, config) {
         // A round that can never be audited must not leave the goal reading
         // "in progress" for the rest of the session: park it where the person
         // can see the interrupted round and press play to re-run it.
-        parkBrokenRound(agent, goal, 'repair', `turn ${auditedTurn} ended with ${repairedReason}`)
+        if (goal.activation === 'armed') ctx.goals.disarm(agent)
+        queueMicrotask(() => {
+          if (currentAudit(agent, session, goal.id, goal.revision, turn))
+            parkBrokenRound(agent, goal, 'repair', `turn ${auditedTurn} ended with ${repairedReason}`)
+        })
         return
       }
     }
     const goalId = goal.id
-    const expectedRevision = goal.revision
+    let expectedRevision = goal.revision
     const round = goalRound?.round ?? 0
     const current = parseObjective(goal.objective)
     const anchorInfo = resolveAnchor(events, goalId, current, session.id)
@@ -2134,12 +2249,6 @@ export function apply(ctx, config) {
       return
     }
     // The anchor is paid for on every round and in every verifier input.
-    if (anchor.length > cfg.maxObjectiveChars) {
-      const parked = parkObjectiveOverBudget(agent, goal, anchor.length, cfg.maxObjectiveChars)
-      trace({ step: 'skip', turn, why: 'anchor-over-budget', goalId, round, chars: anchor.length, cap: cfg.maxObjectiveChars })
-      warn(parked)
-      return
-    }
     if (seen(session, `${goal.id}:${auditedTurn}`)) {
       trace({ step: 'skip', turn, why: 'already-verified', auditedTurn })
       return
@@ -2154,10 +2263,37 @@ export function apply(ctx, config) {
     }
     trace({ step: 'verify-start', turn, auditedTurn, round, goalId, revision: expectedRevision, anchorSource: anchorInfo.source })
 
-    const run = async (maintenanceSignal) => {
+    const lease = { controller: new AbortController(), session, goalId, revision: expectedRevision, turn, edited: false, mutating: false }
+    audits.get(agent)?.controller.abort()
+    audits.set(agent, lease)
+    const run = async (hostSignal) => {
+      const maintenanceSignal = linkSignal(lease.controller.signal, hostSignal)
+      const access=accessFence(session,session.snapshotEvents())
+      const assertFresh = () => {
+        if (audits.get(agent) !== lease || maintenanceSignal.aborted || !currentAudit(agent, session, goalId, expectedRevision, turn)) throw stale()
+        const live=currentConfig()
+        if(live.provider!==cfg.provider || live.model!==cfg.model || live.artifactTools!==cfg.artifactTools || live.artifactCheck!==cfg.artifactCheck || live.askUser!==cfg.askUser || access.key!==accessFence(session,session.snapshotEvents()).key)throw Object.assign(new Error('权限、模型或工作区已改变；按新范围重新核验，不复用旧观察'),{code:'AUDIT_ACCESS_CHANGED'})
+      }
+      checkedSignals.set(maintenanceSignal, assertFresh)
       let usedRoute = ''
       let effectiveAnchor = anchor
       try {
+        await Promise.resolve() // a mock/legacy maintenance callback may run inside session.append
+        assertFresh()
+        const budget = budgetPatch(goal, cfg, 'audit')
+        if (budget.maxGoalRounds !== undefined) {
+          lease.mutating = true
+          let fresh
+          try { fresh = editGoal(agent, goal, budget) } finally { lease.mutating = false }
+          if (!fresh) throw new Error('无法对齐目标轮次预算')
+          goal = fresh
+          expectedRevision = lease.revision = fresh.revision
+        }
+        if (anchor.length > cfg.maxObjectiveChars) {
+          warn(parkObjectiveOverBudget(agent, goal, anchor.length, cfg.maxObjectiveChars))
+          unsee(session, `${goalId}:${auditedTurn}`)
+          return
+        }
         if (maintenanceSignal?.aborted) {
           unsee(session, `${goalId}:${auditedTurn}`)
           trace({ step: 'verify-aborted', turn, round })
@@ -2170,6 +2306,7 @@ export function apply(ctx, config) {
         } catch (error) {
           warn(`checkpoint before verifying turn ${turn} failed: ${error?.message ?? error}`)
         }
+        assertFresh()
         const settled = session.snapshotEvents()
         // If this goal was parked on a contract ambiguity or criterion dispute
         // and the user answered in chat before resuming, fold those answers
@@ -2203,35 +2340,116 @@ export function apply(ctx, config) {
         })
         /** A Host-initiated question, asked outside any verifier model attempt. */
         const askWithDeadline = async ({ id, header, question, options }) => {
+          assertFresh()
           if (askSession.available !== true) return { status: 'unavailable', reason: '宿主未提供官方问答框' }
           // The ask session owns the deadline: the Host rejects with ASK_TIMED_OUT,
           // and the session's own backstop turns an abort into a `timeout` outcome.
           // A second timer here would abort the parent signal first, and a person
           // who simply did not answer would be thrown out as a broken verifier.
-          return askSession.askForDoubt({ id, header, question, options, signal: maintenanceSignal })
+          const answer=await askSession.askForDoubt({ id, header, question, options, signal: maintenanceSignal })
+          assertFresh()
+          return answer
         }
-        /** Ask whether the person accepts the current artifacts despite a proof gap. */
+        // Ask about exact versions. A human decision cannot manufacture a missing
+        // file, replace a failed check, or stand in for an unmet requirement.
+        const approvedGaps = []
+        const directResponseCriterionIds=new Set()
         const askEvidenceGap = async (verdict, gapGate, gapLabel) => {
-          const ask = await askWithDeadline({
-            id: 'evidence-gap',
-            header: '确认产物证据',
-            question: questionFromEvidenceGap(gapGate, gapLabel),
-            options: [
-              { label: '接受当前产物，完成目标', description: '按现状收工，不再补证据' },
-              { label: '不接受，我补充证据', description: '目标暂停，等你补齐后按播放继续' },
-            ],
-          })
-          if (ask.status === 'answered' && answersAccept(ask.answers)) {
-            const { gate: _gate, ...rest } = verdict
-            return {
-              accepted: true,
-              verdict: { ...rest, passed: true, reason: `${verdict.reason}（用户已确认接受当前产物：${answersSummary(ask.answers)}）` },
+          assertFresh()
+          const problems = gapGate?.problems ?? []
+          const humanCodes = new Set(['ARTIFACT_UNREADABLE_VISUAL','REF_UNREADABLE_VISUAL','REF_NOT_FRESH','ARTIFACT_NO_READBACK','WRITE_NO_READBACK','REFS_MISSING','REF_NOT_RELEVANT','VERIFIER_NOT_READ','ARTIFACT_UNCHECKED','ARTIFACT_RECEIPT_MISSING','VISUAL_COVERAGE_MISSING'])
+          const affected = new Set(problems.map(p => p.artifactId).filter(Boolean))
+          const targets = audit.manifest.filter(i => i.hash && (affected.has(i.id) || (!affected.size && i.relevant)))
+          const recovery = evidenceRecovery(verdict,problems)
+          if (recovery) return { recovered:true, verdict:recovery }
+          // Resolve ambiguous legacy proof methods without feeding executor claims into the classifier.
+          if(problems.length && problems.every(p=>p.code==='CRITERION_MODE_CLARIFICATION')) {
+            const ids=[...new Set(problems.map(p=>p.criterionId).filter(Boolean))]
+            const rs=contract.requirements.filter(r=>ids.includes(r.id))
+            const key=JSON.stringify([goalId,anchorSignature,contract.revision,rs.map(r=>[r.id,r.quote,r.statement,r.evidenceNeeded])])
+            let modes=channelByAgent.get(agent)
+            if(modes?.key!==key) {
+              modes={key,items:new Map()}
+              try {
+                const prompt='只标记冻结条目的证据渠道，不做完成判决。只有用户要求交付的就是聊天里这份可阅读文本，才能选 response；凡需操作、制作文件、验证真实状态或实际执行必须 external。无法确定选 unknown。按下列 id 返回 {"modes":[{"id":"…","method":"response|external|unknown","quote":"逐字引用支持该渠道的用户原话"}]}。执行者的自述不是证据。\n用户原话：'+effectiveAnchor+'\n冻结条目：'+JSON.stringify(rs.map(r=>({id:r.id,quote:r.quote,statement:r.statement})))
+                const ctrl=new AbortController(), t=setTimeout(()=>ctrl.abort(),Math.min(cfg.verifierTimeoutMs||60000,45000))
+                try {
+                  const parsed=extractJson((await callVerifier(ctx,used,{...cfg,system:'只用用户的原始要求区分实际交付物与关于交付的描述。请只输出 JSON。',verifierMaxTokens:900},prompt,linkSignal(ctrl.signal,maintenanceSignal),undefined,session.id,{assertScope:assertFresh})).text)
+                  for(const m of Array.isArray(parsed?.modes)?parsed.modes:[]) if(ids.includes(m?.id)&&['response','external'].includes(m.method)&&typeof m.quote==='string'&&m.quote.trim()&&effectiveAnchor.includes(m.quote)) modes.items.set(m.id,m.method)
+                } finally { clearTimeout(t) }
+              } catch { /* no valid scope: never grant response fallback */ }
+              assertFresh()
+              channelByAgent.set(agent,modes)
             }
+            for (const req of rs) {
+              let mode=modes.items.get(req.id)
+              if(!mode) {
+                const q='scope-'+req.id
+                const ask=await askWithDeadline({id:q,header:'确认交付范围',question:`「${req.statement}」是验收对话里实际给出的内容，还是需要验证外部操作的结果？`,
+                  options:[{label:'验收答复内容本身'},{label:'需要实际操作结果'}]})
+                assertFresh()
+                const a=ask.status==='answered'&&ask.answers?.find(a=>a.id===q&&!a.custom&&a.selected?.length===1)
+                mode=a?.selected?.[0]==='验收答复内容本身'?'response':a?.selected?.[0]==='需要实际操作结果'?'external':undefined
+                if(!mode)return {accepted:false,note:'交付范围未确认；未将执行方自述当成实际操作结果'}
+                modes.items.set(req.id,mode)
+              }
+              if(mode==='external') {
+                const p={code:'EXTERNAL_RESULT_REQUIRED',repair:'executor-evidence',criterionId:req.id,message:'提交本项实际操作的可核对结果或回执；不要把口头说明当作操作，不为验收新建无关文件。'}
+                const recovery=evidenceRecovery(verdict,[p])
+                return recovery?{recovered:true,verdict:recovery}:{accepted:false,note:p.message}
+              }
+              directResponseCriterionIds.add(req.id)
+            }
+            const {gate:_gate,...confirmed}=verdict
+            const token='response:'+report?.event?.seq
+            return {accepted:true,verdict:{...confirmed,passed:true,criteria:confirmed.criteria.map(c=>ids.includes(c.id)?{...c,evidenceRefs:[...new Set([...(c.evidenceRefs??[]),token])]}:c)}}
           }
-          const phrase = ask.status === 'answered'
-            ? `已向你提问，你的回答：${answersSummary(ask.answers)}；未确认接受当前产物`
-            : `${askOutcomePhrase(ask, { timeoutMs: cfg.askUserTimeoutMs }) || '未能向你提问'}；证据缺口仍未获确认`
-          return { accepted: false, note: phrase }
+          if (problems.length && problems.every(p=>p.code==='CRITERION_HUMAN_MISSING')) {
+            const ids=[...new Set(problems.map(p=>p.criterionId).filter(Boolean))]
+            const criteria=verdict.criteria.map(c=>({...c}))
+            for(const id of ids) {
+              const req=contract.requirements.find(r=>r.id===id)
+              if(!req || req.evidencePolicy?.kind!=='human')return {accepted:false,note:'确认范围与当前合同不符'}
+              const qid='accept-'+id
+              const ask=await askWithDeadline({id:qid,header:'确认本项验收',question:`是否接受这一项为已达成？\n${id}：${req.statement}\n用户原话：${req.quote}`,
+                options:[{label:'接受当前产物，完成目标',description:'仅确认此项，其他要求仍须分别验收'},{label:'不接受，我补充证据',description:'不得据此标记完成'}]})
+              assertFresh()
+              if(ask.status!=='answered'||!answersAccept(ask.answers,{questionId:qid}))return {accepted:false,note:'该条要求未获明确确认'}
+              const witness='human:'+id
+              available.add(witness)
+              const c=criteria.find(x=>x.id===id)
+              if(c)c.evidenceRefs=[...new Set([...(c.evidenceRefs??[]),witness])]
+            }
+            const {gate:_gate,...confirmed}=verdict
+            return {accepted:ids.length>0,verdict:{...confirmed,passed:true,criteria,reason:verdict.reason+'（用户已逐项确认）'}}
+          }
+          if(!gapGate.review && !problems.some(p=>p.repair==='human-review')) {
+            return {accepted:false,note:'可用工具未取得充分证据；不要求人工替验证器签字'}
+          }
+          if (!targets.length || problems.some(p => !humanCodes.has(p.code)))
+            return { accepted:false, note:'此缺口不能通过签字代替实际证据' }
+          const staged = []
+          for (const item of targets) {
+            const reqs = visualReqs().filter(r=>r.artifactId===item.id)
+            const critical = contract.requirements.filter(r=>r.critical!==false).map(r=>r.id)
+            const ids = reqs.length ? [...new Set(reqs.map(r=>r.criterionId))] : critical
+            const location = reqs.map(r=>[r.artifact, r.pages==='all'?'所有页':Array.isArray(r.pages)?'第 '+r.pages.join('、')+' 页':'',r.sheet,r.range].filter(Boolean).join(' ')).join('；')
+            const ask = await askWithDeadline({
+              id: 'evidence-gap', header:'确认产物证据',
+              question: questionFromEvidenceGap(gapGate,gapLabel) + `\n仅此项：${item.path}（版本 ${item.hash}；验收项 ${ids.join('、')}${location ? '；'+location : ''}）。`,
+              options:[{label:'接受当前产物，完成目标',description:'只确认上面列出的版本和验收范围'},{label:'不接受，我补充证据',description:'保留目标和待补事项'}],
+            })
+            assertFresh()
+            if (ask.status !== 'answered' || !answersAccept(ask.answers, {questionId:'evidence-gap'}))
+              return {accepted:false, note:ask.status==='answered'?'未确认接受当前产物：'+answersSummary(ask.answers):askOutcomePhrase(ask,{timeoutMs:cfg.askUserTimeoutMs})}
+            const scope = evidenceScope()
+            const base = {sessionId:scope.sessionId,goalId,revision:scope.revision,contractRevision:scope.contractRevision,anchorHash:scope.anchorHash,id:item.id,hash:item.hash,criterionIds:ids}
+            if (reqs.length) staged.push(...reqs.map(r=>({...base,criterionIds:[r.criterionId],pages:r.pages,sheet:r.sheet,range:r.range})))
+            else staged.push(base)
+          }
+          approvedGaps.push(...staged)
+          const {gate:_gate,...rest}=verdict
+          return {accepted:true,verdict:{...rest,passed:true,reason:`${verdict.reason}（用户已确认接受当前产物：${targets.map(i=>i.id+'@'+i.hash).join('、')}）`}}
         }
 
         const parkedQ = findPendingQuestionSeq(settled, goalId)
@@ -2280,7 +2498,7 @@ export function apply(ctx, config) {
               effectiveAnchorSignature = mergedHash
               trace({ step: 'anchor-clarified', turn, round, kind: parkedQ.kind, count: clarifications.length })
             } else {
-              diag({ step: 'anchor-write-failed', session: session.id, goalId })
+              throw storageFailure('用户补充确认')
             }
           }
         }
@@ -2288,7 +2506,9 @@ export function apply(ctx, config) {
         // the previous manifest reconciled against them. Also pull native
         // `workspaceChanges` when the Host provides it.
         const workspace = resolveSessionWorkspace(settled, session)
+        assertFresh()
         const wsDiff = await collectWorkspaceDiff(session, settled, auditedTurn, maintenanceSignal)
+        assertFresh()
         let audit = { manifest: [], writes: [], checks: [] }
         let auditError = ''
         let artifactsChanged = wsDiff.files.length > 0
@@ -2331,7 +2551,7 @@ export function apply(ctx, config) {
               unreadable: audit.manifest.filter(item => item.status === 'unreadable').length,
             })
           } catch (error) {
-            auditError = String(error?.message ?? error)
+            auditError = redactModelText(String(error?.message ?? error))
             trace({ step: 'artifact-scan-failed', turn, round, reason: auditError.slice(0, 200) })
             warn(`artifact scan failed on round ${round}: ${auditError}`)
           }
@@ -2393,7 +2613,9 @@ export function apply(ctx, config) {
             brief = clarifiedBrief
           },
         })
+        assertFresh()
         contract = resolved.contract
+        if(cfg.artifactCheck && workspace) registerContractArtifacts({contract,manifest:audit.manifest,root:workspace,anchor:effectiveAnchor})
         brief = resolved.brief
         const blocking = (contract.ambiguities ?? []).filter(item => item.blocking === true)
         if (blocking.length > 0) {
@@ -2418,7 +2640,7 @@ export function apply(ctx, config) {
             }
             if (writeSidecar('goal-iteration-anchors', goalId, nextSnap, session.id)) {
               activeSnapshot = nextSnap
-            }
+            } else throw storageFailure('已确认问题状态')
           }
         }
         // What the previous verdicts concluded about each requirement. Without
@@ -2443,77 +2665,60 @@ export function apply(ctx, config) {
         // confirmed in chat afterwards without modifying those visual files,
         // waive the visual-unreadable gate for the exact confirmed file hashes
         // and surface the person's confirmation in `clarifications`.
-        const visualPathKey = p => (process.platform === 'win32' ? String(p).toLowerCase() : String(p))
+        // A parked review is a request, not a pre-approval. Bind a reply to the
+        // same contract and file version. Multiple files require naming one.
+        const visualPathKey = p => process.platform === 'win32' ? String(p).toLowerCase() : String(p)
         const humanConfirmedVisualIds = new Set()
         const pendingVisual = activeSnapshot?.pendingVisualReview
-        if (pendingVisual !== undefined && pendingVisual !== null
-          && typeof pendingVisual === 'object'
-          && Number.isFinite(Number(pendingVisual.seq))
-          && pendingVisual.hashes !== undefined && pendingVisual.hashes !== null
-          && typeof pendingVisual.hashes === 'object') {
-          const visualReplies = findHumanMessagesAfter(settled, Number(pendingVisual.seq))
-            // Only an explicit confirmation waives the gate. A person who
-            // replies "继续" or "？" after a visual park means "resume", not
-            // "the pixels are right".
-            .filter(item => confirmsVisualReview(item.text))
-          if (visualReplies.length > 0) {
-            for (const item of audit.manifest) {
-              // Only an image is something a person can look at. A .zip or an
-              // unrenderable binary never enters human visual confirmation.
-              if (item.kind !== 'image') continue
-              if (item.hash !== undefined && pendingVisual.hashes[visualPathKey(item.path)] === item.hash) {
-                humanConfirmedVisualIds.add(item.id)
-              }
-            }
-            if (humanConfirmedVisualIds.size > 0) {
-              const existingClariSeqs = new Set(clarifications.map(item => Number(item.seq)))
-              for (const msg of visualReplies) {
-                if (!existingClariSeqs.has(Number(msg.seq))) {
-                  clarifications.push(msg)
-                  existingClariSeqs.add(Number(msg.seq))
-                }
-              }
-              trace({ step: 'visual-review-confirmed', turn, round, ids: [...humanConfirmedVisualIds] })
-            }
+        const evidenceScope = () => ({sessionId:session.id,root:workspace,goalId,revision:expectedRevision,
+          contractRevision:contract.revision,anchorHash:anchorSignature,turn:auditedTurn,accessKey:access.key})
+        const visualReqs = () => visualRequirementsFor(contract,audit.manifest,workspace)
+        if (pendingVisual?.goalId===goalId && pendingVisual.anchorHash===anchorSignature
+          && pendingVisual.contractRevision===contract.revision && Array.isArray(pendingVisual.items)) {
+          const replies=findHumanMessagesAfter(settled,Number(pendingVisual.seq)).filter(msg=>confirmsVisualReview(msg.text))
+          for(const rec of pendingVisual.items) {
+            const item=audit.manifest.find(i=>i.id===rec.id && i.hash===rec.hash && visualPathKey(i.path)===visualPathKey(rec.path))
+            const name=String(rec.path).split(/[\\/]/).pop()
+            const reply=replies.find(m=>pendingVisual.items.length===1 || (name && m.text.includes(name)))
+            if(!item || !reply) continue
+            approvedGaps.push({...rec,...evidenceScope()})
+            humanConfirmedVisualIds.add(item.id)
+            if(!clarifications.some(m=>m.seq===reply.seq))clarifications.push(reply)
           }
         }
-        const recordPendingVisualReview = (gapGate, outcomeText) => {
-          if (/skipped/.test(String(outcomeText ?? ''))) return
-          const isVisualReview = gapGate?.review === true || gapGate?.failureClass === 'UNREADABLE_VISUAL'
-          if (!isVisualReview) return
-          const hashes = {}
-          const affected = new Set(Array.isArray(gapGate?.affectedArtifacts) ? gapGate.affectedArtifacts : [])
-          for (const item of audit.manifest) {
-            // Independent of `artifacts.isVisual`: only an image can be
-            // confirmed by a person looking at it.
-            if (item.hash !== undefined && item.kind === 'image'
-              && (item.relevant || affected.has(item.id))) {
-              hashes[visualPathKey(item.path)] = item.hash
-            }
+        const recordPendingVisualReview = (gate,outcome) => {
+          if (/skipped|failed:/.test(String(outcome)) || !(gate?.review || gate?.failureClass==='UNREADABLE_VISUAL')) return
+          const ids=new Set(gate.problems?.map(p=>p.artifactId).filter(Boolean))
+          const items=[]
+          for(const i of audit.manifest.filter(i=>i.hash && (ids.has(i.id)||(!ids.size && i.relevant)) && (i.kind==='image'||officeRenderExtension(i.path)))) {
+            const reqs=visualReqs().filter(r=>r.artifactId===i.id)
+            const base={id:i.id,path:i.path,hash:i.hash}
+            if(reqs.length)items.push(...reqs.map(r=>({...base,criterionIds:[r.criterionId],pages:r.pages,sheet:r.sheet,range:r.range})))
+            else items.push({...base,criterionIds:contract.requirements.filter(r=>r.critical!==false).map(r=>r.id)})
           }
-          if (Object.keys(hashes).length === 0) return
-          const afterEvents = agent.session.snapshotEvents()
-          const latestSeq = afterEvents.length > 0 ? Number(afterEvents[afterEvents.length - 1]?.seq ?? 0) : 0
-          const baseSnap = activeSnapshot ?? makeAnchorSnapshot({
-            goalId,
-            capture: {
-              segments: [{ text: effectiveAnchor, seq: 0, turn: 0 }],
-              text: effectiveAnchor,
-              source: anchorInfo.source,
-              contextIncomplete: false,
-              hash: effectiveAnchorSignature,
-            },
-            objective: goal.objective,
-          })
-          const nextSnap = {
-            ...baseSnap,
-            pendingVisualReview: { seq: latestSeq, hashes },
-          }
-          if (writeSidecar('goal-iteration-anchors', goalId, nextSnap, session.id)) {
-            activeSnapshot = nextSnap
+          if(items.length && activeSnapshot) {
+            const next={...activeSnapshot,pendingVisualReview:{goalId,anchorHash:anchorSignature,contractRevision:contract.revision,seq:latestSessionSeq(agent),items}}
+            if(writeSidecar('goal-iteration-anchors',goalId,next,session.id))activeSnapshot=next
           }
         }
-        const makeInput = (visionCapable, officeRenderCapable, manifest = audit.manifest) => buildVerifierInput({
+        const channelKey=JSON.stringify([goalId,anchorSignature,contract.revision,workspace,contract.requirements.map(r=>[r.id,r.quote,r.statement,r.evidenceNeeded,r.evidencePolicy])])
+        const available = new Set(audit.checks.filter(c=>c.ok===true && c.outputHash && Number.isFinite(c.seq)).map(c=>`check:${c.seq}:${c.outputHash}`))
+        if (report?.event?.seq!==undefined && report.text?.trim()) available.add('response:'+report.event.seq)
+        let inTurn=false
+        for(const evt of settled) {
+          if(evt.type==='turn/start') inTurn=Number(evt.data?.turn)===Number(auditedTurn)
+          if(evt.type==='turn/end') inTurn=false
+          if(!inTurn || evt.type!=='tool/result')continue
+          const m=evt.data?.message
+          if(m?.isError!==false || !Array.isArray(m.content) || !m.content.length || (m.exitCode!==undefined && m.exitCode!==0))continue
+          if(m.content.some(c=>c?.type==='json' && (c.value?.success===true || c.value?.ok===true))) available.add('host:'+evt.seq)
+        }
+        const receiptKeys = receipts => {
+          const keys = new Set(available)
+          for(const r of receipts?.values?.() ?? []) if(r.hash && (r.bodyRead || r.visual)) keys.add(`artifact:${r.id}:${r.hash}`)
+          return keys
+        }
+        const makeInput = (visionCapable, officeRenderCapable, manifest = audit.manifest, toolsReadable=false, previousObservations) => buildVerifierInput({
           anchor: effectiveAnchor,
           brief,
           contract,
@@ -2531,6 +2736,7 @@ export function apply(ctx, config) {
           evidence: roundEvidence,
           artifacts: artifactSection(manifest, {
             maxChars: cfg.maxArtifactTotalChars,
+            includeExcerpts: !toolsReadable,
             maxArtifacts: cfg.maxArtifacts,
             visionCapable,
             officeRenderCapable,
@@ -2539,9 +2745,10 @@ export function apply(ctx, config) {
           priorCriteria,
           criteriaTrail,
           workspaceDiff: wsDiff.diffText,
+          evidenceReceipts: receiptKeys(previousObservations),
           clarifications,
         })
-        let input = makeInput(false, false)
+        let input = '' // built lazily for the actual route; do not extract the same files twice
 
         let text = null
         let failure = null
@@ -2557,7 +2764,7 @@ export function apply(ctx, config) {
           let state = readsByRoute.get(rKey)
           if (state === undefined) {
             state = {
-              readIds: new Set(),
+              receipts: new Map(), readIds: new Set(),
               visualReadIds: new Set(),
               renderFailedIds: new Set(),
               manifest: audit.manifest.map(item => ({ ...item })),
@@ -2620,12 +2827,22 @@ export function apply(ctx, config) {
           const signal = linkSignal(attemptController.signal, maintenanceSignal)
           let timer
           try {
+            assertFresh()
             const visionCapable = await routeSupportsVision(attempt, signal)
+            assertFresh()
             const currentOfficeKit = getOfficeKit()
             const currentAttachments = getAttachments()
             const officeRenderCapable = visionCapable && typeof currentOfficeKit?.renderImages === 'function'
             const priorReads = routeReadsOf(attempt)
-            const baseInput = makeInput(visionCapable, officeRenderCapable, priorReads.manifest)
+            const routeKey=attempt.provider+'|'+attempt.model
+            const prev=observedByAgent.get(agent)
+            if(access.pinned && prev?.accessKey===access.key && prev.routeKey===routeKey && prev.key===channelKey && prev.nextRevision===expectedRevision && !priorReads.receipts.size) {
+              const sameIntent=auditedTurn>prev.turn && parseObjective(goal.objective).verdict?.audit?.goalId===goalId
+                && goal.objective===prev.nextObjective
+              const rebound=rebaseReadReceipts(prev.receipts,{manifest:priorReads.manifest,scope:{...evidenceScope(),routeKey},previousScope:prev.scope,unchangedIntent:sameIntent})
+              for(const [id,r] of rebound) {priorReads.receipts.set(id,r);if(r.bodyRead||r.visual)priorReads.readIds.add(id);if(r.visual)priorReads.visualReadIds.add(id)}
+            }
+            const baseInput = makeInput(visionCapable, officeRenderCapable, priorReads.manifest,cfg.artifactTools,priorReads.receipts)
             const askEnabled = askSession.available
             const askNote = askEnabled
               ? `\n\n【可用动作：向用户提问】如果你对锚点/合同的理解、某条判据是否成立、或产物里的事实有疑问，且答案必须由人给出、会改变本轮判决或下一轮方向，可调用 ${ASK_TOOL_NAME}（本轮最多 ${cfg.askUserMax} 次，单次最多等待 ${Math.round(cfg.askUserTimeoutMs / 1000)} 秒）。一次问清，给出选项与影响；不要问执行模型已经能回答的实现细节，不要用它代替读产物。得到回答后，把影响下一轮的结论写进 reason、nextFocus 或 acceptance，让执行模型看得到。用户跳过或超时后按现有证据判决，把该点记为 unknown 或 left，不要因此判通过；不要在问题里粘贴密钥或凭据。若锚点/合同明确说「由我确认」「等我确认」「经我同意」而证据里还没有确认结果，本轮必须直接调用 ${ASK_TOOL_NAME} 问清，不要只把确认清单写进 nextFocus 让执行模型去问。`
@@ -2663,7 +2880,7 @@ export function apply(ctx, config) {
               officeRender: officeRenderCapable,
               ask: askEnabled,
             })
-            toolkit = (cfg.artifactTools && priorReads.manifest.length > 0) || askEnabled
+            toolkit = (cfg.artifactTools && (priorReads.manifest.length > 0 || audit.checks.length > 0)) || askEnabled
               ? createArtifactToolkit({
                 manifest: priorReads.manifest,
                 root: workspace,
@@ -2675,14 +2892,16 @@ export function apply(ctx, config) {
                 attachments: currentAttachments,
                 officeKit: currentOfficeKit,
                 sessionId: session.id,
+                priorReceipts: priorReads.receipts, scope:{...evidenceScope(),routeKey}, checks:audit.checks,
                 priorReadIds: priorReads.readIds,
                 priorVisualReadIds: priorReads.visualReadIds,
                 priorRenderFailedIds: priorReads.renderFailedIds,
-                enableArtifacts: cfg.artifactTools && priorReads.manifest.length > 0,
+                enableArtifacts: cfg.artifactTools && (priorReads.manifest.length > 0 || audit.checks.length > 0),
                 askSession,
               })
               : undefined
             const reply = await callVerifier(ctx, attempt, callCfg, prompt, signal, toolkit, session.id, {
+                assertScope:assertFresh,
               // A tool read (a page render, a 4 MB document, a person answering
               // the question box) is its own phase: the route must not be billed
               // for it, or a healthy route gets circuit-broken for ten minutes
@@ -2700,6 +2919,7 @@ export function apply(ctx, config) {
               },
             })
             if (toolkit !== undefined) {
+              priorReads.receipts = mergeEvidenceReceipts(priorReads.receipts,toolkit.receipts)
               for (const id of toolkit.readIds) priorReads.readIds.add(id)
               for (const id of toolkit.visualReadIds) priorReads.visualReadIds.add(id)
               for (const id of toolkit.renderFailedIds) priorReads.renderFailedIds.add(id)
@@ -2799,6 +3019,9 @@ export function apply(ctx, config) {
                 },
               })
               contract = gapResolved.contract
+              assertFresh()
+              if(cfg.artifactCheck && workspace) registerContractArtifacts({contract,manifest:priorReads.manifest,root:workspace,anchor:effectiveAnchor})
+              priorReads.receipts.clear()
               brief = gapResolved.brief
               const stillBlocking = (contract.ambiguities ?? []).filter(item => item.blocking === true)
               if (stillBlocking.length > 0) {
@@ -2868,7 +3091,7 @@ export function apply(ctx, config) {
               return
             }
             if (parsed !== undefined && quoteAnchor(normalizeVerdict(parsed).anchorHits, effectiveAnchor).length > 0) {
-              const contractCheck = gateContractVerdict(normalizeVerdict(parsed), contract)
+              const contractCheck = gateContractVerdict(normalizeVerdict(parsed), contract, {carried,evidenceReceipts:receiptKeys(priorReads.receipts)})
               if (!contractCheck.ok) {
                 if (contractRetried === false) {
                   contractRetried = true
@@ -3010,7 +3233,7 @@ export function apply(ctx, config) {
             }
             break
           } catch (error) {
-            if (maintenanceSignal?.aborted) throw error
+            if (maintenanceSignal?.aborted || error?.code === 'AUDIT_STALE' || error?.code === 'AUDIT_ACCESS_CHANGED' || error?.code === 'AUDIT_PERSIST_FAILED') throw error
             failure = error
             // Only an unreachable route is remembered. A model that answered
             // with garbage did answer; the next audit should still try it first
@@ -3023,7 +3246,7 @@ export function apply(ctx, config) {
             // fallback failing used to re-break a configured route that had
             // already recovered, because it happened to be index 0.
             if (attempt.configuredRoute === true && unreachable) {
-              const reason = String(error?.message ?? error).slice(0, 200)
+              const reason = redactModelText(String(error?.message ?? error)).slice(0, 200)
               brokenRoutes.set(key, { at: Date.now(), reason })
               trace({ step: 'route-broken', turn, provider: attempt.provider, model: attempt.model, reason })
             }
@@ -3065,7 +3288,82 @@ export function apply(ctx, config) {
         // The Host gate, not the prompt, is what makes a pass mean "the current
         // artifact state supports it". A write with no read-back, a changed or
         // deleted tracked file, or a missing artifactRef stops the pass here.
-        const verdict = cfg.artifactCheck
+        let allReceipts = mergeEvidenceReceipts(toolkit?.receipts)
+        let approvedReceipt, preparedProof
+        let immediateProof
+        const commitProof = (candidate, priorReceipt, afterOwnEdit=false) => {
+          if (!afterOwnEdit) assertFresh()
+          const currentEvents=session.snapshotEvents()
+          const liveWorkspace=resolveSessionWorkspace(currentEvents,session)
+          if(liveWorkspace!==workspace || accessFence(session,currentEvents).key!==access.key) {
+            const problem={code:'EVIDENCE_SCOPE_UNAVAILABLE',repair:'human-review',message:'核验期间权限、模型或工作区已改变，旧签收无效；请确认当前范围后恢复'}
+            return {ok:false,problems:[problem],dependencies:[],changed:[]}
+          }
+          const scope = {...evidenceScope(),routeKey:used.provider+'|'+used.model,availableReceipts:receiptKeys(allReceipts),directResponseCriterionIds}
+          const capabilities={artifactTools:cfg.artifactTools&&!usedToolsDegraded,visionCapable:usedVisionCapable,
+            officeRenderCapable:usedOfficeRenderCapable,renderFailedIds:toolkit?.renderFailedIds}
+          const settledRefs=(candidate.settlements??[]).map(s=>[...allReceipts.values()].find(r=>s.receipt===`artifact:${r.id}:${r.hash}`)).filter(Boolean).map(r=>({id:r.id,hash:r.hash}))
+          const checked=settledRefs.length?{...candidate,artifactRefs:[...(candidate.artifactRefs??[]),...settledRefs]}:candidate
+          const proof=verifyEvidenceCommit({anchor:effectiveAnchor,manifest:audit.manifest,contract,verdict:checked,receipts:allReceipts,
+            scope,checks:audit.checks,approvedGaps,priorReceipt,capabilities})
+          return proof
+        }
+        const displayGate=(gate,candidate)=>{
+          // Only mark individually proven items green. An unverified model claim
+          // remains in the decision reason but never becomes a green checklist row.
+          const proof=commitProof(candidate)
+          const invalidCriteria=new Set(gate.problems?.map(p=>p.criterionId).filter(Boolean))
+          const invalidFiles=new Set(gate.problems?.map(p=>p.artifactId).filter(Boolean))
+          const unresolvedFiles=gate.problems?.some(p=>p.code==='REFS_MISSING' || p.code==='REF_NOT_RELEVANT')
+          const confirmed=(proof.receipt?.claims??[]).filter(c=>!invalidCriteria.has(c.criterionId)
+            && (!c.id||(!invalidFiles.has(c.id)&&!unresolvedFiles)))
+          return {...gate,confirmedCriteria:confirmed.map(c=>c.criterionId)}
+        }
+        const gateWithProof = (candidate,proof) => {
+          if(proof.ok) { immediateProof=proof.receipt; return candidate }
+          const problems=proof.problems
+          const review=problems.every(p=>p.repair==='human-review')
+          return {...candidate,passed:false,gate:{ok:false,allowPass:false,blocking:true,outcomeMet:true,
+            failureClass:review?'UNREADABLE_VISUAL':'EVIDENCE_GAP',review,repairable:problems.some(p=>p.repair==='same-round-read'),
+            affectedArtifacts:[...new Set(problems.map(p=>p.artifactId).filter(Boolean))],problems}}
+        }
+        // Return work to the executor ONLY if it can produce the missing evidence inside
+        // this goal. Never ask it to invent a receipt, change contracts, or broaden access.
+        let counterDirected=false, currentCounter='', fieldProof
+        // A truthfully refuted field is an existing requirement, not a new free-text debt.
+        // Keep real unresolved obligations; correct only the criterion actually inspected.
+        function addressFieldConflicts(candidate, conflicts) {
+          const ids=[...new Set(conflicts.map(p=>p.criterionId))], bound=new Set(ids)
+          const settled=new Set((candidate.settlements??[]).filter(s=>bound.has(s.criterionId)).map(s=>s.text))
+          const detail=conflicts.slice(0,3).map(p=>p.criterionId+'：'+p.message).join('；')
+          counterDirected=true
+          return {...candidate,passed:false,outcome:'UNMET',
+            criteria:(candidate.criteria??[]).map(c=>bound.has(c.id)?{...c,status:'unmet'}:c),
+            settledTexts:(candidate.settledTexts??[]).filter(t=>!settled.has(t)),
+            nextFocus:'只修正交付物中仍与原要求不符的字段。'+detail,nextFocusCriterion:ids[0],nextFocusCriteria:ids,
+            reason:'当前文件的实际字段与判定不一致。'+detail}
+        }
+        function evidenceRecovery(candidate,problems) {
+          // These are fresh version-bound Host findings, never verifier prose or a stale sidecar.
+          if(problems.length && problems.every(p=>p.code==='JSON_FIELD_MISMATCH' && p.criterionId && p.pending?.length))
+            return addressFieldConflicts(candidate,problems)
+          const kind = p=> p.repair==='executor-evidence' || ['ARTIFACT_MISSING','REF_MISSING','ARTIFACT_STALE','REF_HASH_MISMATCH','WRITE_NOT_TRACKED','CITED_PATH_MISSING'].includes(p.code)
+          const gaps = problems.filter(p=>kind(p) && p.code!=='EVIDENCE_SCOPE_UNAVAILABLE')
+          if (!gaps.length || round>=roundCap(goal,cfg)) return undefined
+          const labels=gaps.slice(0,4).map(p=>[p.criterionId,p.artifactId,p.message].filter(Boolean).join('：'))
+          const focus='只补验收证据：'+labels.join('；')
+          if(current.focus === focus || carried.includes(focus))return undefined
+          const critical=contract.requirements.filter(r=>r.critical!==false)
+          const matching=new Set(gaps.map(p=>p.criterionId).filter(Boolean))
+          if(!matching.size && critical.length===1) matching.add(critical[0].id)
+          const criteria=(candidate.criteria??[]).map(c=>matching.has(c.id)?{...c,status:'unmet'}:c)
+          const ledger=[...new Set([...carried,focus])]
+          return {...candidate,passed:false,outcome:'UNKNOWN',forcePark:false,criteria,nextFocus:focus,
+            nextFocusCriterion:[...matching][0]??'',nextFocusCriteria:[...matching],left:ledger,leftSpecified:true,
+            ledgerItems:ledger.map(text=>({text,criterionId:'',blocking:true})),ledgerSpecified:true,
+            reason:'当前证据不足；下一轮只补上述可核验项，不重复整项任务。'}
+        }
+        let verdict = cfg.artifactCheck
           ? gateVerdict(quoted, {
             manifest: audit.manifest,
             writes: audit.writes,
@@ -3077,6 +3375,7 @@ export function apply(ctx, config) {
             humanConfirmedIds: humanConfirmedVisualIds,
           })
           : quoted
+        if (verdict.passed && !auditError) verdict=gateWithProof(verdict,commitProof(verdict))
         // A scan that could not run cannot prove the artifacts are current. Do
         // not turn that into a pass, and do not save the empty manifest over the
         // real one: the next round needs the history this one failed to read.
@@ -3151,11 +3450,12 @@ export function apply(ctx, config) {
             saveManifest(session.id, audit.manifest, goalId)
           }
         }
-        if (cfg.artifactCheck && semanticMet && cited.passed === false && gate !== undefined) {
+        if (semanticMet && cited.passed === false && gate !== undefined) {
           const label = gate.review === true || gate.failureClass === 'UNREADABLE_VISUAL'
-            ? '目标已达成 · 待人工确认'
-            : '目标已达成 · 证据待补'
+            ? '验证器判定已达成 · 待人工确认'
+            : '验证器判定已达成 · 证据待补'
           if (gate.repairable === true && gate.review !== true) {
+            assertFresh()
             const closureToolkit = cfg.artifactTools && audit.manifest.length > 0
               ? createArtifactToolkit({
                 manifest: audit.manifest,
@@ -3168,6 +3468,7 @@ export function apply(ctx, config) {
                 attachments: getAttachments(),
                 officeKit: getOfficeKit(),
                 sessionId: session.id,
+                priorReceipts:toolkit?.receipts, scope:{...evidenceScope(),routeKey:used.provider+'|'+used.model}, checks:audit.checks,
                 priorRenderFailedIds: toolkit?.renderFailedIds,
               })
               : undefined
@@ -3184,6 +3485,7 @@ export function apply(ctx, config) {
             // A tool read/render inside the closure is its own phase: the
             // route must not be billed (or aborted) for work it was told to do.
             const closureHooks = {
+                assertScope:assertFresh,
               onToolStart: () => {
                 if (closureTimer !== undefined) {
                   clearTimeout(closureTimer)
@@ -3217,7 +3519,8 @@ export function apply(ctx, config) {
               const closedHits = quoteAnchor(closedRaw.anchorHits, effectiveAnchor)
               if (closedHits.length === 0) throw new Error('closure quoted no verbatim clause of the anchor')
               const closedQuoted = { ...closedRaw, anchorHits: closedHits }
-              const closedContract = gateContractVerdict(closedQuoted, contract)
+              allReceipts = mergeEvidenceReceipts(allReceipts,closureToolkit?.receipts)
+              const closedContract = gateContractVerdict(closedQuoted, contract, {carried,evidenceReceipts:receiptKeys(allReceipts)})
               if (!closedContract.ok) {
                 throw new Error(`closure contract invalid: ${closedContract.problems.map(item => item.code).join(', ')}`)
               }
@@ -3253,6 +3556,7 @@ export function apply(ctx, config) {
                   humanConfirmedIds: humanConfirmedVisualIds,
                 })
                 : closed
+              if (closedGate.passed && !auditError) closedGate=gateWithProof(closedGate,commitProof(closedGate))
               if (closedGate.passed === true) {
                 const closedCites = verifyCitedPaths(closedGate.reason, existsSync)
                 if (closedCites.missing.length > 0) {
@@ -3335,17 +3639,17 @@ export function apply(ctx, config) {
                 trace({ step: 'closure-reject', turn, round, reason: closedGate.reason })
               } else {
                 const closedLabel = closedGate.gate?.review === true || closedGate.gate?.failureClass === 'UNREADABLE_VISUAL'
-                  ? '目标已达成 · 待人工确认'
-                  : '目标已达成 · 证据待补'
+                  ? '验证器判定已达成 · 待人工确认'
+                  : '验证器判定已达成 · 证据待补'
                 persistManifest()
                 const closedGapGate = closedGate.gate ?? gate
                 const decision = await askEvidenceGap(closedGate, closedGapGate, closedLabel)
-                if (decision.accepted) {
-                  trace({ step: 'evidence-gap-confirmed', turn, round })
+                if (decision.accepted || decision.recovered) {
+                  trace({ step: decision.accepted?'evidence-gap-confirmed':'evidence-recovery-focus', turn, round })
                   finalVerdict = decision.verdict
                   finalRoute = `${usedRoute} +closure`
                 } else {
-                const parked = parkEvidenceGap(agent, goalId, expectedRevision, closedGate, effectiveAnchor, brief, acceptance, round, auditedTurn, usedRoute, closedLabel, closedGapGate, contract, turn, decision.note)
+                const parked = parkEvidenceGap(agent, goalId, expectedRevision, closedGate, effectiveAnchor, brief, acceptance, round, auditedTurn, usedRoute, closedLabel, displayGate(closedGapGate,closedGate), contract, turn, decision.note)
                 recordPendingVisualReview(closedGapGate, parked)
                 trace({ step: 'closure-parked', turn, round, outcome: parked })
                 warn(parked)
@@ -3353,17 +3657,17 @@ export function apply(ctx, config) {
                 }
               }
             } catch (closureError) {
-              if (maintenanceSignal?.aborted) throw closureError
+              if (maintenanceSignal?.aborted || closureError?.code === 'AUDIT_STALE' || closureError?.code === 'AUDIT_ACCESS_CHANGED' || closureError?.code === 'AUDIT_PERSIST_FAILED') throw closureError
               const reason = String(closureError?.message ?? closureError).slice(0, 200)
               trace({ step: 'closure-failed', turn, round, reason })
               persistManifest()
               const decision = await askEvidenceGap(cited, gate, label)
-              if (decision.accepted) {
-                trace({ step: 'evidence-gap-confirmed', turn, round, closureFailed: true })
+              if (decision.accepted || decision.recovered) {
+                trace({ step: decision.accepted?'evidence-gap-confirmed':'evidence-recovery-focus', turn, round, closureFailed: true })
                 finalVerdict = decision.verdict
                 finalRoute = `${usedRoute} +closure`
               } else {
-                const parked = parkEvidenceGap(agent, goalId, expectedRevision, cited, effectiveAnchor, brief, acceptance, round, auditedTurn, usedRoute, label, gate, contract, turn, decision.note)
+                const parked = parkEvidenceGap(agent, goalId, expectedRevision, cited, effectiveAnchor, brief, acceptance, round, auditedTurn, usedRoute, label, displayGate(gate,cited), contract, turn, decision.note)
                 recordPendingVisualReview(gate, parked)
                 warn(`${parked}（收口失败：${reason}）`)
                 return
@@ -3374,11 +3678,11 @@ export function apply(ctx, config) {
           } else {
             persistManifest()
             const decision = await askEvidenceGap(cited, gate, label)
-            if (decision.accepted) {
-              trace({ step: 'evidence-gap-confirmed', turn, round, failureClass: gate.failureClass })
+            if (decision.accepted || decision.recovered) {
+              trace({ step: decision.accepted?'evidence-gap-confirmed':'evidence-recovery-focus', turn, round, failureClass: gate.failureClass })
               finalVerdict = decision.verdict
             } else {
-            const parked = parkEvidenceGap(agent, goalId, expectedRevision, cited, effectiveAnchor, brief, acceptance, round, auditedTurn, usedRoute, label, gate, contract, turn, decision.note)
+            const parked = parkEvidenceGap(agent, goalId, expectedRevision, cited, effectiveAnchor, brief, acceptance, round, auditedTurn, usedRoute, label, displayGate(gate,cited), contract, turn, decision.note)
             recordPendingVisualReview(gate, parked)
             trace({
               step: 'gate-parked',
@@ -3420,6 +3724,43 @@ export function apply(ctx, config) {
             reason: `${finalVerdict.reason}${finalVerdict.reason === '' ? '' : ' '}（${verdictAskNote}）`,
           }
         }
+        assertFresh()
+        if (finalVerdict.passed) {
+          // All successful exits converge here, also after any asynchronous question.
+          // A successful immediate proof remains valid on this synchronous call stack;
+          // human acceptance must verify the current filesystem and contract again.
+          const contractGate=gateContractVerdict(finalVerdict,contract,{carried,evidenceReceipts:receiptKeys(allReceipts)})
+          if(!contractGate.ok || auditError) throw new Error('提交前核验失败：'+(auditError || contractGate.problems.map(p=>p.message).join('；')))
+          finalVerdict=contractGate.verdict
+          const result = immediateProof && approvedGaps.length===0 ? {ok:true,receipt:immediateProof} : commitProof(finalVerdict,immediateProof)
+          if(result.ok) {
+            const claims=result.receipt.claims??[]
+            for(const r of contract.requirements.filter(r=>r.critical!==false)) {
+              if(claims.filter(c=>c.criterionId===r.id).length!==1)throw new Error('缺少唯一、可追溯的验收来源：'+r.id)
+            }
+            const receipt={version:1,stage:'prepared',sessionId:session.id,goalId,revision:expectedRevision,turn:auditedTurn,anchorHash:anchorSignature,claims,
+              contractRevision:contract.revision,dependencies:result.receipt.dependencies,
+              criteria:(finalVerdict.criteria??[]).map(c=>({id:c.id,status:c.status,evidenceRefs:c.evidenceRefs??[],
+                ...(c.evidence?{evidence:redactModelText(String(c.evidence)).slice(0,240)}:{})})),
+              approvals:approvedGaps.map(({id,hash,criterionIds,pages,sheet,range})=>({id,hash,criterionIds,pages,sheet,range}))}
+            if(!writeSidecar('goal-iteration-acceptance',goalId,receipt,session.id))throw storageFailure('验收凭据')
+            approvedReceipt=receipt
+            preparedProof=result.receipt
+          } else {
+            finalVerdict=evidenceRecovery(finalVerdict,result.problems) ?? {...finalVerdict,passed:false,forcePark:true,outcome:'UNKNOWN',
+              auditNotice:'（当前证据已改变或不足，不使用旧签收）',reason:result.problems.map(p=>p.message).join('；')}
+          }
+        }
+        // An unpaid ledger may already have changed passed=true to false. That
+        // aggregation must not leave a known-false component green or defeat stall detection.
+        if(!finalVerdict.passed && !finalVerdict.forcePark && !counterDirected && cfg.artifactCheck && !auditError && allReceipts.size) {
+          const claimed=new Set((finalVerdict.criteria??[]).filter(c=>c.status==='met').map(c=>c.id))
+          if(contract.requirements.some(r=>claimed.has(r.id)&&r.critical!==false&&r.evidencePolicy?.jsonTests?.length)) {
+            fieldProof=commitProof(finalVerdict)
+            const bad=fieldProof.problems.filter(p=>p.code==='JSON_FIELD_MISMATCH' && claimed.has(p.criterionId) && p.pending?.length)
+            if(bad.length)finalVerdict=addressFieldConflicts(finalVerdict,bad)
+          }
+        }
         const regressed = detectRegression(priorCriteria, finalVerdict.criteria)
         if (regressed.length > 0) {
           finalVerdict = {
@@ -3428,11 +3769,68 @@ export function apply(ctx, config) {
           }
           trace({ step: 'regression', turn, round, ids: regressed })
         }
+        let handoffState, handoffFocus
+        const hasMeasure=r=>r.critical!==false && (r.evidencePolicy?.jsonTests?.length ||
+          (r.evidencePolicy?.kind==='visual' && (r.evidencePolicy.pages||r.evidencePolicy.range||r.evidencePolicy.sheet)))
+        const stepRoute=used.provider+'|'+used.model
+        const progressKey=access.pinned && contract.requirements.some(hasMeasure)?anchorHash([{text:JSON.stringify([session.id,channelKey,stepRoute,access.key,contract.requirements])}]):''
+        const previous=handoffs.get(agent)
+        const bounds=previous?turnBounds(settled,auditedTurn):undefined
+        // rc.4 UserMessage has source but no turn; the enclosing durable events own it.
+        const admitted=bounds?.start>=0 && bounds.end>bounds.start?settled.filter(e=>e.seq>bounds.start && e.seq<bounds.end
+          && e.type==='user/message' && e.data?.source?.kind==='goal').map(e=>e.data.source):[]
+        const admission=previous && auditedTurn>previous.turn && goal.objective===previous.objective && expectedRevision===previous.revision
+          && current.verdict?.audit?.goalId===goalId && current.verdict.audit.turn===previous.turn && admitted.length===1
+          && admitted[0].goalId===goalId && admitted[0].round===round && admitted[0].revision===expectedRevision
+        const plan=(ids,legacyStalled,budgetRemaining)=>{
+          if (!progressKey || !ids.length || !cfg.artifactCheck) return
+          const wanted=new Set(ids)
+          if(!contract.requirements.some(r=>wanted.has(r.id)&&hasMeasure(r)))return
+          handoffFocus=JSON.stringify([...wanted].sort())
+          const prior=admission && previous.key===progressKey && previous.focus===handoffFocus?previous.state:undefined
+          if(auditError || !allReceipts.size){handoffState=invalidateProgressState(prior,round);return}
+          const proof=fieldProof??commitProof(finalVerdict)
+          const snapshot=observeProgress({anchor:effectiveAnchor,contract,scope:{...evidenceScope(),routeKey:stepRoute},
+            manifest:audit.manifest,receipts:allReceipts,proof})
+          const result=assessFocusProgress({scopeKey:progressKey,focusIds:ids,prior,current:snapshot,legacyStalled,round,budgetRemaining})
+          handoffState=result.state??invalidateProgressState(prior,round)
+          const fields=proof.problems.filter(p=>p.code==='JSON_FIELD_MISMATCH' && wanted.has(p.criterionId) && p.pending?.length)
+            .map(p=>[p.criterionId,[...p.pending].sort()]).sort(([a],[b])=>a.localeCompare(b))
+          if(fields.length && (counterDirected || (prior && previous.counter))) {
+            currentCounter=anchorHash([{text:JSON.stringify(fields)}])
+            if(prior && previous.counter===currentCounter && result.signal!=='advanced') {
+              trace({step:'focus-counterexample-repeated',turn:auditedTurn,round})
+              return {...result,decision:'park',reason:'已定向补作一次，当前交付物仍有完全相同的字段不符合原要求；未再开轮。'}
+            }
+          }
+          trace({step:'focus-progress',turn:auditedTurn,round,signal:result.signal,decision:result.decision})
+          return result
+        }
         const outcome = applyVerdict(agent, goalId, expectedRevision, finalVerdict, effectiveAnchor, brief, carried, acceptance, round, auditedTurn, finalRoute, contract, {
-          trail: criteriaTrail,
+          trail: criteriaTrail, commitReceipt:approvedReceipt, plan,
+          seal(target) {
+            if(audits.get(agent)!==lease || maintenanceSignal.aborted || !currentAudit(agent,session,goalId,target.revision,turn))return {stale:true}
+            const proof=commitProof(finalVerdict,preparedProof,true)
+            if(proof.ok)return proof
+            const bad=new Set(proof.problems.map(p=>p.criterionId).filter(Boolean))
+            const changed=new Set([...proof.changed,...proof.problems.map(p=>p.artifactId).filter(Boolean)])
+            const good=new Set((proof.receipt?.claims??[]).filter(c=>!bad.has(c.criterionId)&&!changed.has(c.id)).map(c=>c.criterionId))
+            const criteria=(finalVerdict.criteria??[]).map(c=>c.status==='met'&&!good.has(c.id)?{...c,status:'unknown'}:c)
+            finalVerdict={...finalVerdict,passed:false,criteria,reason:proof.problems.map(p=>p.message).join('；'),settledTexts:[]}
+            return {...proof,criteria}
+          },
           regressed,
           artifactsChanged,
         }, turn)
+        if (outcome.includes(': iterate') && handoffState) {
+          const next=ctx.goals.get(agent)
+          if(next?.phase==='active'&&next.id===goalId)handoffs.set(agent,{state:handoffState,counter:currentCounter,key:progressKey,focus:handoffFocus,objective:next.objective,revision:next.revision,turn:auditedTurn})
+        } else handoffs.delete(agent)
+        if (outcome.includes(': iterate') && allReceipts?.size) {
+          const next=ctx.goals.get(agent)
+          if(access.pinned && next?.id===goalId && next.phase==='active')observedByAgent.set(agent,{accessKey:access.key,key:channelKey,turn:auditedTurn,routeKey:used.provider+'|'+used.model,
+            nextRevision:next.revision,nextObjective:next.objective,scope:{...evidenceScope(),routeKey:used.provider+'|'+used.model},receipts:new Map([...allReceipts].slice(0,cfg.maxArtifacts))})
+        } else if(!outcome.includes('skipped')) observedByAgent.delete(agent)
         trace({ step: 'verdict', turn, round, passed: finalVerdict.passed, anchorHits: finalVerdict.anchorHits, outcome })
         warn(outcome)
         // Remember what this round concluded, so the next audit can tell a
@@ -3445,6 +3843,7 @@ export function apply(ctx, config) {
             focus: current.focus,
             left: carriedAfter(finalVerdict, carried),
             criteria: finalVerdict.criteria,
+            ...(handoffState?{progress:handoffState}:{}),
           })
           if (!writeSidecar('goal-iteration-rounds', goalId, next, session.id)) {
             diag({ step: 'round-state-write-failed', goalId, round })
@@ -3459,26 +3858,26 @@ export function apply(ctx, config) {
           trace({ step: 'round-wait-timeout', turn, round })
         }
       } catch (error) {
-        if (maintenanceSignal?.aborted) {
+        if (maintenanceSignal.aborted || error?.code === 'AUDIT_STALE' || !currentAudit(agent, session, goalId, expectedRevision, turn)) {
           unsee(session, `${goalId}:${auditedTurn}`)
-          trace({ step: 'verify-aborted', turn, round })
+          trace({ step: 'verify-superseded', turn, round })
           return
         }
         // A broken verifier cannot confirm anything, and leaving the goal
         // disarmed-but-active hides that from the person: it reads "in progress"
         // while nothing will ever move it. Park it where it can be seen, and
         // hand the turn back so the round is audited again once resumed.
-        // A contract that stayed invalid after its corrective retry is its own
-        // failure, not a verifier fault: park it with a readable reason so the
-        // person (and the row) sees 「合同未通过校验」 instead of 「验证器故障」.
-        const contractInvalid = error?.code === 'CONTRACT_INVALID'
-        const reason = error?.message ?? String(error)
+        // A malformed or empty contract is a verifier fault, not ambiguity in the
+        // person's goal. An ungrounded contract is reported separately.
+        const structural = error?.code === 'CONTRACT_STRUCTURE_FAILED'
+        const contractInvalid = structural || error?.code === 'CONTRACT_INVALID'
+        const reason = redactModelText(String(error?.message ?? error))
         trace({ step: 'verify-failed', turn, round, reason })
         warn(`${contractInvalid ? 'contract invalid' : 'verifier failed'} on round ${round}: ${reason}`)
         unsee(session, `${goalId}:${auditedTurn}`)
         try {
           const parked = ctx.goals.get(agent)
-          if (parked !== undefined && parked.id === goalId && parked.phase === 'active') {
+          if (parked?.id === goalId && parked.revision === expectedRevision && parked.phase === 'active') {
             // Say why. A goal that parks with nothing on it is indistinguishable
             // from one that gave up by itself: the person sees 「目标已暂停」and
             // has no way to learn the audit never actually failed.
@@ -3486,12 +3885,12 @@ export function apply(ctx, config) {
               anchor: effectiveAnchor,
               brief,
               carried,
-              focus: PARK.error,
+              focus: structural?'从原目标重新建立验收清单，不重复执行已做的工作。':PARK.error,
               acceptance,
-              notice: contractInvalid
-                ? `${PARK.contractInvalid}${String(error?.detail ?? reason).slice(0, 120)}；恢复后会重新生成合同）`
+              notice: structural?`${PARK.contractUnavailable}验证器纠正后仍未给出完整、可用的验收清单。目标未失败；按播放重试，或先切换验证器）`:contractInvalid
+                ? `${PARK.contractInvalid}${redactModelText(String(error?.detail ?? reason)).slice(0, 120)}；恢复后会重新生成合同）`
                 : `${PARK.verifier}，目标发生错误；恢复后重审这一轮）`,
-              verdict: { kind: contractInvalid ? 'contract' : 'broken', reason: String(reason).slice(0, 160), route: usedRoute },
+              verdict: { kind: contractInvalid && !structural ? 'contract' : 'broken', audit: { goalId, turn: auditedTurn, revision: parked.revision + 1 }, reason: String(reason).slice(0, 160), route: usedRoute },
               cap: cfg.maxObjectiveChars,
             })
             if (result.paused) trace({ step: 'parked', turn, round, phase: 'paused' })
@@ -3502,6 +3901,9 @@ export function apply(ctx, config) {
         } catch (pauseError) {
           warn(`could not park the goal after verifier failure: ${pauseError?.message ?? pauseError}`)
         }
+      } finally {
+        checkedSignals.delete(maintenanceSignal)
+        if (audits.get(agent) === lease) { audits.delete(agent); scheduleRecheck(agent, lease) }
       }
     }
 
@@ -3562,8 +3964,11 @@ export function apply(ctx, config) {
         setTimeout(() => {
           try {
             const latest = ctx.goals.get(agent)
-            if (latest === undefined || latest.id !== goal.id) return
+            if (!mounted || !currentConfig().enabled || agent.session !== session || ctx.agents.get(session.id) !== agent) return
+            if (!latest || latest.id !== goal.id || latestTurn(session.snapshotEvents()) > Number(turn)) return
             if (latest.phase !== 'active' && latest.phase !== 'paused') return
+            if (latest.revision !== goal.revision && !(latest.phase === 'paused'
+              && latest.objective === goal.objective && latest.revision === goal.revision + 1)) return
             parkBrokenRound(agent, latest, reason, `turn ${turn}`, {
               allowPaused: latest.phase === 'paused',
             })
@@ -3588,12 +3993,21 @@ export function apply(ctx, config) {
       }
     })
     const offDisposed = ctx.on('agent/disposed', ({ agent }) => {
+      audits.get(agent)?.controller.abort()
+      audits.delete(agent)
+      observedByAgent.delete(agent)
+      handoffs.delete(agent)
+      channelByAgent.delete(agent)
+      pendingRechecks.delete(agent)
       pendingVerifications.delete(agent)
       verified.delete(agent.session)
       disarmAuthority(agent)
     })
     const offCreated = ctx.on('agent/created', ({ agent }) => armAuthority(agent))
     return () => {
+      mounted = false
+      for (const lease of audits.values()) lease.controller.abort()
+      audits.clear()
       offIdle()
       off()
       offGoal()

@@ -39,9 +39,9 @@ DSH 的 goal 本身能建目标、能自动续轮、能记录 rounds，但完成
 | **锚点就是用户原话** | 锚点从人类消息固化，逐字不改，永不截断。模型建目标时写的摘要只能退为【目标说明】，与锚点冲突时以锚点为准。 |
 | **先立合同，再验收** | 第一次审计只读锚点和目标说明，拆出冻结的 `GoalContract`（要求、是否关键、需要什么证据、阻塞歧义）。验证器只能引用合同，不能边判边扩权。 |
 | **账本只靠证据销** | 上轮遗留只能逐条被证据销掉；验证器漏写、漏字段时保守带回，绝不凭空销账。`left` 非空代码层强制不算通过。 |
-| **通过看当前磁盘** | 本轮自述不算证据；写后没回读、文件被改坏、被删、无法读取，都会挡住 `passed:true`。 |
+| **通过看对应交付的当前证据** | 文字交付看实际正文，操作看可信结果，文件看当前授权版本。自述不能代替外部操作；写后未读、缺失或已变更的文件不能按旧证据签收。 |
 | **提问优先于停车** | 只有人能回答、且会改变判决或下一轮方向的疑问，先弹出官方问答框；问答在**同一轮审计**里返回，不把用户消息拖到下一轮。没答完才停车。 |
-| **停下来必须留下可接手的现场** | 所有非完成路径统一 `pause`，目标里保留账本、焦点或停机原因；恢复时归一整顺，不覆盖人自己改的目标。 |
+| **停下来必须留下可接手的现场** | 需要停机而非继续执行时走统一 `pause` 路径，目标里保留账本、焦点或停机原因；恢复时归一整顺，不覆盖人自己改的目标。 |
 | **如实显示，不美化过程** | 对话流一行只表达这一轮自己的真实结果；首轮用户目标执行中不渲染，这一轮跑完进入审计时立刻出现，落地后切「目标已迭代」，下一轮开始后上一行仍留在原位。 |
 | **从代码设计堵漏洞，不为特定场景硬编码** | 不写「这种情况就特判」的补丁；先找状态机、事件形状、纯函数或门禁里的真因，用统一约束覆盖同类问题。 |
 
@@ -56,7 +56,7 @@ turn N 结束（turn/end）
   ├─ 独立验证器先读合同 → 结算账本 → 逐条判 criteria → 给 passed / nextFocus / left
   ├─ Host 门禁：quoteAnchor 核对、引用路径核对、产物证据门、合同绑定、账本非空拦截
   ├─ passed 且账本空、关键项全过、无 blocking 歧义 → goals.complete
-  ├─ passed 但证据缺口 → 同一快照做一次 closure 补读 / 重判；仍不行则 park「目标已达成 · 证据待补」
+  ├─ 声称通过但证据欠缺 → 能在本轮补读就补读；需执行补作则限于原范围续轮；仍不可核验则留具体原因并停车，不冒称已达成
   ├─ 未通过 + 有焦点 → 改写目标（锚点 / 说明 / 账本 / 焦点 / 上轮判决 / 验收）→ goals.resume → 宿主自动开下一轮
   └─ 无焦点 / 预算尽 / 停滞 / 验证器坏 → 留下账本与原因 → goals.pause
 ```
@@ -78,6 +78,8 @@ turn N 结束（turn/end）
 下面按问题领域归拢，版本号对应当次正式修复。它们绝大多数不是「加个功能」，而是真实交互或真实会话回放里暴露的时序、状态归属、证据口径和前端渲染问题。
 
 ### 2.1 完成权与目标生命周期
+
+- **预算已超或授权已撤，不能偷偷再跑一轮。** 2.35.0 在锚点过长等早退分支先收回自动续轮权；2.36.1 将会话、目标修订和当前权限也纳入每次异步调用前的检查。人工暂停、改目标或授权变更后，旧审计不能再发起新的模型请求或覆盖人的决定；已发出的请求不能当作没发生，但迟到结果不再提交。
 
 - **模型自己 `complete` / `pause`**：2.6 起用 `ctx.tools.guard` 拦 `update_goal`，`blocked` 放行；系统提示按 agent 注册，只在有 active 目标时出现，普通会话不背这段规则。
 - **守卫只在 armed 时生效**：恢复会话后 `active + disarmed` 存在空档，模型仍能无审计收工。2.33 改为只要 `phase === 'active'` 就锁完成权 / 暂停权。
@@ -103,9 +105,11 @@ turn N 结束（turn/end）
 - **`create_goal` 单轮没有行**：`create_goal` 的人类初始 turn 发生在建目标前，真实事件流没有 goal round。2.28.8 在 `turn/start` 已有目标时补 `round: 0`，单轮直接完成显示「目标无需迭代」；一旦开了正式 goal round，round 0 不再画。
 - **首轮 `create_goal` 审计/问答期间行消失（2.34.6 真根因一）**：目标仍 active 的审计窗口被旧阶段条件排除，整行返回 null。改为不排除 active round 0。
 - **新一轮开始后 round 0 被抹掉（2.34.6 真根因二）**：旧查询在 `roundsStarted !== 0 || goalRounds.length > 0` 时禁用 round 0 回退，导致新一轮 `user/message` 到来后首轮行消失。改为只按 `Number(item.turn) === turn` 查当轮，查不到才回退 round 0。
-- **投影折叠与旧 checkpoint 兼容**：`goal-iteration` 投影 `stateVersion: 1`、`summary: false`、纯折叠 `foldRounds`；无目标会话忽略 `turn/start` 避免每轮推送，view 只下发轮级摘要不下发 objective 正文；`viewSchema` / `stateSchema` 永不抛，避免坏缓存让整场会话恢复失败。
+- **投影折叠与旧 checkpoint 兼容**：`goal-iteration` 投影在 2.34.6 使用 `stateVersion: 1`（2.35.0 升为 `2` 以重放旧缓存）、`summary: false`、纯折叠 `foldRounds`；无目标会话忽略 `turn/start` 避免每轮推送，view 只下发轮级摘要不下发 objective 正文；原版为容错将坏状态读为空；2.35.0 将展示容错与持久状态区分，损坏的检查点交由宿主从日志重建。
 
 ### 2.3 目标合同、验证器与提问
+
+- **合同文本异常不等于人没说清。** 空要求、坏 JSON 或结构错误由当前验证器有限自纠，只走已获许可的备用路由；最终仍无合法合同则停车并保留已有可接手信息。显式歧义容器损坏、blocking 不是布尔值、超出整单上限，或选项无法完整保留时，不能把它当成“没有阻塞”。合法空数组与旧合同里省略的可选歧义仍照常，不凭空增加提问。只有真正改变要求或需要人作决定的问题才交给人。拒绝、暂缓、附条件的回答不算同意；不同问题不能因选项相同而共用答案。
 
 - **验证器只做口头判决**：2.24 起强制 `anchorHits` 逐字引用锚点片段；运行时 `quoteAnchor` 核对，改写的、编的一律不算；全部对不上视作不可读判决，同路由追问一次，仍不行才按验证器故障停机。
 - **判决定点了不存在的文件**：2.23 起核对 `reason` 中绝对路径是否真实存在，缺一个就强制未通过；只核对绝对路径，避免账本里的「尚未生成路径」和相对路径误伤。
@@ -129,6 +133,8 @@ turn N 结束（turn/end）
 
 ### 2.4 账本、验收与判据记忆
 
+- **结算与推进分开。** 畸形、缺字段或漏项的账本不得抹去旧欠项；每次销账绑定具体条款、原欠项和当前可核凭据。新增覆盖、回退和已经计过的历史最高覆盖分别处理；同一组焦点中某份证据暂时不可读时，保留可比较部分已计过的覆盖；恢复旧成果不能重复换续轮。没有适用量尺时照原来验，不给任务强加百分比，也不靠改写待办措辞制造进度。
+
 - **验证器漏写账本就能凭空销账**：2.26.1 引入 `leftSpecified`：只有显式写了 `left`（含空数组）才算一次账本更新，缺字段保守沿用旧账本。
 - **执行模型看到的验收与验证器判的不是一份**：2.30 起【验收】由合同派生，验证器只保留 `rN｜措辞` 的措辞，合同外 id 丢弃，漏写由 Host 按合同补齐；关键要求全部保留，不被「最多 8 条」截断；排序 critical 优先、组内按合同顺序，带实时进度标记 `[已通过]` / `[未通过]` / `[回归!]` / `[待核验]`。
 - **验证器指错下轮焦点**：合同门禁要求任何 iterate 的 `nextFocus` 绑定合同里一条 `unmet` critical requirement；绑不上就清空焦点。2.30 起 `focusWithheld` 分三路：只有一条 unmet critical 就改绑它、账本非空按账本兜底、都没有才真停；不再在理由里写「已停下」却照样续轮。支持 `nextFocusCriterionIds` 合并多条耦合要求。
@@ -142,6 +148,9 @@ turn N 结束（turn/end）
 
 ### 2.5 证据、产物与收口
 
+- **证据不局限于文件。** 正文、宿主结果、文件、版式、人确认各按相应条款审；真实文件读数限定范围、版本和授权。用户明确指定一份 JSON 交付物的稳定字段和值时，本地当前值与模型判断相反就是具体反证；没有反证不代表已达成。反复同一反证只给一次定向补作，第二轮无新增则停；实物变好仍可继续。文件内抄录不是外部状态证明。
+- **分段表格与受限材料。** 同版同表的多个实际渲染区域合起来覆盖了合同要求的每一格，才能算看完该范围；整表另需整表回执。对已授权完整读取、具备明确字段断言的 JSON，确认无效 UTF-8 或坏语法是反证；权限不足、字节上限或版本变化不能冒充坏 JSON。指向受保护字段的请求不返回值也不记读证，读取普通对象时其中的敏感键仍遮盖。
+
 - **把进程 `cwd` 当会话工作区**：2.27 起工作区优先取会话 `header.cwd`，其次最新 `working-directory/change`，最后才是 durable session / `process.cwd()`。
 - **只认显式写入、漏掉 shell 产物**：2.26 起从 `tool/call` 提取写入 / 编辑 / 补丁，从读工具和读 / 验证命令提取回读；2.27 把 `present_files` / `present` 及成功 shell 输出点名的现有文件记为观察到的产物（仍不是写入自证，必须有回读或验证结果）；2.28.2 补 PowerShell 写文件命令的候选路径解析；`echo` / `test -f` 不算回读，失败的读结果不算。
 - **产物状态只看本轮自述**：2.26 起按当前磁盘重新 hash，分 `fresh` / `stale` / `missing` / `unreadable` / `unchecked`；写后没回读、stale、missing、unreadable 不能支撑通过；不做全量工作区扫描，跳过 `node_modules`、`.git`、二进制、密钥和越界路径。
@@ -152,6 +161,8 @@ turn N 结束（turn/end）
 - **工具调用重复计入证据**：2.19 去掉 assistant 消息 tool-call 块双写，只从 `tool/call` 取，轮末自述单独成段并从证据剔除。
 
 ### 2.6 投影与对话流那一行
+
+- **人工改目标不是一次失败审计。** 只有本轮真实审计才显示相应判词；普通编辑、回放恢复和其他目标的旧记录不会冒充本轮结果。持久投影状态解码损坏时由宿主从日志重建；展示输入有误则安全返回空视图。这两类容错不能互换。 2.36.1 还修复了目标更替时的历史行：停机、合同异常、验证器故障不再被误画成已迭代；原暂停原因和详情仍可查看。改的是标签归属，不是 CSS、布局、材质或动画。
 
 - **行落错位置**：2.18.2 前 `ConversationViewNode` 缺 `anchorSeq`，比较器算出 NaN；缺 `groupTree` 被卷进过程成员，折叠时藏起来。现在固定挂在 `turn/end` 的 `event.seq + 0.2`、`groupTree:'turn'`（宿主邻域：继续执行目标条 `start − 0.1`、max-tokens `+0.05`、页脚 `+0.1`、本行 `+0.2`）。
 - **Definition 注册即消失**：`events.register` 必须同时声明 `target` 和 `buildViewNode`，缺一个当场抛错、后续定义与 slot 全掉。`start(context, match, reader)` 的 reader 是第三个参数；`start` 不能返回 `undefined`，无记录返回 `{ silent: true }`。
@@ -180,12 +191,15 @@ turn N 结束（turn/end）
 
 ### 2.8 运行时、存储、安全与打包
 
-- **sidecar 原子写与多 session 隔离**：临时文件 + rename，Windows 上 `EPERM` / `EBUSY` 回退原地写；按 session + goal 分文件，旧版跨 session 单文件仅只读回退，避免并发/重启写坏。
+- **目录切换或写入失败不能消掉义务。** 已登记材料挪到授权范围外时保留待核状态，不能越界读取，也不能假装先前已经验收；路径识别保留合法特殊字符，文本送模出口统一脱敏。不声称能自动遮住图片或一切敏感信息。
+- **目录卫生按用途辨认。** `promo/` 的海报、渲染源和对比图以及忽略的 `promo-video/` 历史成片/源稿不是运行依赖，也不是临时垃圾；发行白名单不带 `promo-video/`、2× 高清原图或 Git 配置。会话回放 fixture、具名回归与其注册模块保留；注册模块本身不伪装成单独测试。安装包在项目外生成。
+
+- **sidecar 原子写与多 session 隔离**：早期临时文件 + rename 在 Windows 占用时回退原地写；2.35.0 改为独占临时文件写完刷新后再替换，失败保留原文件；按 session + goal 分文件，旧版跨 session 单文件仅只读回退，避免并发/重启写坏。
 - **无新 session 事件类型**：插件状态走投影 + 自有 sidecar，不往 session append 未知事件（未知事件可能导致会话无法重开）。
 - **诊断轮转**：`goal-iteration-diag.jsonl` 超过 `diagMaxBytes`（5MB）自动丢旧一半，每行带 session id。
 - **目录清理**：删 `debug.log` / 一次性 `tools/assemble.mjs` / 死 key 与未用样式变量；发布前确保 `npm pack --dry-run` 列表与 `files` 一致，无临时文件、旧图床失效、调试中间产物。
 - **插件包装配**：Host 入口 `index.js` 导出 `apply`、`inject`、`Config`；Client 入口 `client.js` 用 `window.__ModuleLoader__.load({ id:'dsh-goal-iteration', factory })`；`cordis.patch.yml` 插入 `goal-iteration` 行；`package.json` `dsh.bundle.patch`、`dsh.client.platform = 'web'` 与 `inject` 声明宿主包激活顺序。
-- **测试与回放**：`npm test` 覆盖 logic / artifacts / host / verdict / projection / client / questions 七套；`npm run replay` 跑脱敏四轮 fixture；真实用户会话 zip 用来还原时间线回归（如 2.34.6 的 round 0 落地后跨下一轮仍显示）；发布前 `node --check`、`git diff --check`、`npm pack --dry-run` 必跑。
+- **测试与回放**：`npm test` 覆盖 logic / artifacts / host / verdict / projection / client / questions 等基线用例及 2.35 新增的专项用例；`npm run replay` 跑脱敏四轮 fixture；真实用户会话 zip 用来还原时间线回归（如 2.34.6 的 round 0 落地后跨下一轮仍显示）；发布前 `node --check`、`git diff --check`、`npm pack --dry-run` 必跑。
 
 ### 2.9 发布与宣传图
 
@@ -195,7 +209,8 @@ turn N 结束（turn/end）
 - GitHub 发布三件套必须齐：commit / annotated tag、GitHub Release、Release 上传同名 `.tgz`（与 npm 包一致）；本机 `github.com` 的 git 端口常不通，仓库推送走 REST API，发布后轮询核对 npm latest、GitHub latest release、tag 与 asset 大小一致。
 - 只有用户明确要求「发布最新版 / 发布 x.y.z」才发布；未明确要求只整理、验证、提交或准备，不擅自发版。
 
-### 2.10 按版本索引（2.18.2 → 2.34.6）
+
+### 2.10 按版本索引（至 2.36.1）
 
 | 版本 | 主题 |
 | --- | --- |
@@ -220,6 +235,9 @@ turn N 结束（turn/end）
 | 2.34.3 | 已回答歧义不重问，仍重复时按回答执行 |
 | 2.34.4 | 新歧义同轮接着问，暂停理由不再误报 |
 | 2.34.5 | 回答不占补合同机会、中途失败保留确认、大文件不误超时、空回答归一、暂停时编辑不吞聊天回答 |
+| 2.35.0 | 按合同选择核验材料、版本与范围；明确确认、可靠停车、持久状态失败保护、投影重放 |
+| 2.36.0 | 基于实际增量决定续轮；单份 JSON 字段反证、有限视觉覆盖与授权变化隔离。历史回归 443/443（440 个具名用例、3 个注册模块加载） |
+| 2.36.1 | 异步撤权及时中止、部分焦点暂不可测时不重复计量、证据范围恢复、敏感字段遮盖和合同歧义防误放行；不改变前端设计 |
 | 2.34.6 | 新一轮上方迭代行不消失；首轮审计窗口保留行；抽屉展开收起柔和跟手；扫光字底不再截断 |
 
 ---
@@ -236,7 +254,7 @@ turn N 结束（turn/end）
 - `cordis.patch.yml` 只放行配置和插入项，不重复依赖 `dsh-base` 已挂载的 goal / agent / LLM / session 服务。
 - 展示资源必须齐全：`locale/*.json` 里的 `meta.title` / `meta.description` / 可选 `meta.detail`、`./icon`（本插件 `icon.svg`，最大值内），并在 `files` 里包含 patch、locale、icon、详情文档及全部运行期模块。
 - 详情文档（`meta.detail`）只做功能、用法与边界，不要塞安装指令；本插件指向 `docs/PLUGIN.md`，README 宣传图使用固定 tag 的 raw 链接。
-- `package.json` 声明 `exports`、`files`、`engines.dsh`、peerDependencies（本插件仅 `@deepseek-ai/schemastery`）。本插件兼容区间：`>=0.2.2-rc.5 <0.3.0-0 || >=0.3.0-rc.1 <0.4.0`，0.4 未验证。
+- `package.json` 声明 `exports`、`files`、`engines.dsh`、peerDependencies（本插件仅 `@deepseek-ai/schemastery`）。本插件兼容区间：`>=0.3.0-rc.2 <0.5.0`，0.4 未逐项验证。
 
 ### 3.2 Host 侧规范与落点
 
@@ -247,7 +265,7 @@ turn N 结束（turn/end）
 | 禁止新增 session 事件类型 | 不写新事件；状态来自既有 `goal/change`、`turn/start`、`turn/end`、`user/message` 等的投影，和 `~/.dsh` 下自有 sidecar 缓存。 |
 | 会话日志是唯一事实源，插件内存是派生缓存 | 锚点快照、合同、判据记忆、产物 manifest 都能从日志 + sidecar 重建；投影可 checkpoint 重放；sidecar 丢失时可回退 create objective / 重新扫描。 |
 | 用最弱的扩展点 | 完成权用同步 `ctx.tools.guard`（拒绝 `update_goal` complete/pause），不做全量系统提示替换；提示段用 `agent.ctx.systemPrompt.section`，只对 active agent 输出文本，普通会话空串被宿主省略；不在 waterfall 里乱改请求。 |
-| 会话派生状态放 `ctx.sessionProjections` | 注册 `goal-iteration` 投影：`stateVersion:1`、`stateSchema`、`init`、`apply` 纯同步折叠、`wire.viewSchema`/`view`、`summary:false`；无关事件返回原对象，view 引用稳定，schema 永不抛。 |
+| 会话派生状态放 `ctx.sessionProjections` | 注册 `goal-iteration` 投影：`stateVersion:2`、`stateSchema`、`init`、`apply` 纯同步折叠、`wire.viewSchema`/`view`、`summary:false`；无关事件返回原对象，view 引用稳定，视图解析容错；状态 schema 拒绝损坏缓存，让宿主重放。 |
 | 等待耐久事件，不轮询 `agent/status` | 监听 `turn/end`、`agent/status` 的 idle 转换等；同步 `disarm` 在 `turn/end` 内完成；验证通过 `agent.runMaintenance` 运行，保证 headless `whenIdle` / flush 排在验证后。 |
 | 定时器和异步任务归属 effect | 轮末评估与 pending 验证注册在插件 effect 内；`agent/disposed` 清 pending；诊断文件轮转避免无限增长。 |
 | 配置尊重用户 patch 层 | 用 `Config` schema 声明可调项；配置页保存走宿主配置编辑器（`configEditor.edit`），不读/写 profile 的 `cordis.patch.yml`；密钥不写配置，不放日志。 |
@@ -278,11 +296,15 @@ turn N 结束（turn/end）
 ### 3.4 数据与状态规范
 
 1. **投影**：`goal-iteration` 只下发当前目标轮次摘要（round、turn、ended、landed、verdict），不包含 objective 正文；历史目标走 `previous`；`summary:false` 让会话列表不付推送成本。
-2. **sidecar**：`~/.dsh/goal-iteration-*.json` 只是派生态缓存；按 session + goal 分文件；原子写；先写临时文件再 rename，Windows 遇 `EPERM/EBUSY` 回退原地写；写失败不破坏旧文件。
+2. **sidecar**：`~/.dsh/goal-iteration-*.json` 只是派生态缓存；按 session + goal 分文件；原子写；先写同目录独占临时文件并刷新，再 rename；Windows 占用或写入失败时不截断现有文件。
 3. **统一门禁**：完成权、预算 / 停机、恢复归一化、合同校验、问答、证据门、引用路径校验全部集中在 Host，不在 Client 或提示词里靠自觉。
-4. **兼容旧状态**：objective 解析兼容三段 / 四段 / 五段 / 旧「锚点·逐字不改」标题；投影 `stateVersion` 变更才丢旧 checkpoint；schema 解析宽进不出错。
+4. **兼容旧状态**：objective 解析兼容三段 / 四段 / 五段 / 旧「锚点·逐字不改」标题；投影版本改变或持久状态损坏时由宿主从日志重建；展示层的坏输入安全降级，不能借它吞掉坏检查点。
 
 ### 3.5 验证、测试与发布规范
+
+- **历史基线与本次签收口径。** 2.35.0 冻结基线 401/401（399 个具名用例 + 2 个模块加载）；2.36.0 为 443/443（440 个具名用例 + 3 个模块加载）。2.36.1 实测 453/453 个具名用例全部通过、0 跳过，不再把加载辅助模块算作测试。结果不代表实际桌面已加载此版。
+
+- **分开记证据层次。** `npm run replay` 是四轮展示样本；`npm run replay:host` 用本地官方 rc.4 的目标规则比对合法事件前缀并检查旧修订被拒，二者都不等于桌面实机。标准与受限 Windows 环境的 `npm test` 记录具名用例、跳过数；解包与工作树逐文件比对。没有真实模型或桌面数据时，不宣称真实价格、耗时或通用完成率。 目录链接型安装会直接指向已修改的源码，磁盘更新不代表正在运行的宿主已经重载；除非实际验证，不把“未执行安装或重启”写成“运行中的桌面已使用新版”。
 
 - 每个修复先有复现：单元测试或真实事件流回放脚本；回归测试进对应测试文件，`npm test` 全绿才算完成。
 - 前端纯逻辑（`resolveRow`、`foldRounds`、词典、主题 token、抽屉参数）尽量放 `logic.js` / `client.js` 可测部分，组件只负责渲染。

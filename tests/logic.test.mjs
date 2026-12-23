@@ -1007,12 +1007,12 @@ test('answered ambiguities are passed back and stale repeats are recognised and 
     ...prev,
     ambiguities: [{
       blocking: true,
-      text: '下一版本的优化可以是给建议也可以是直接改',
-      question: '本轮要的是只给下一版本的优化建议，还是直接实施下一版本的优化改动？',
-      options: [{ label: '只给优化建议' }, { label: '直接实施优化' }],
+      text: '只给建议还是直接改',
+      question: '本轮要的是优化建议还是直接实施改动?',
+      options: [{ label: '只给优化建议', description: '只给建议' }, { label: '直接实施优化' }],
     }],
   })
-  assert.equal(ambiguityAnswersMatch(reworded.ambiguities[0], clarifications[0]), true, 'the same choice reworded is still the answered question')
+  assert.equal(ambiguityAnswersMatch(reworded.ambiguities[0], clarifications[0]), true, 'cosmetic punctuation changes preserve the same resolved decision')
   const unrelated = normalizeContract({
     ...prev,
     ambiguities: [{

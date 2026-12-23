@@ -1013,6 +1013,9 @@ test('both dictionaries carry the same keys, and every key is spoken somewhere',
   for (const key of zhKeys) assert.ok(spoken.has(key), `dictionary key never used: ${key}`)
 })
 test('replay says 已完成 when a closed goal really iterated', async () => {
+  const { composeObjective } = await import('../logic.js')
+  const written = composeObjective({ anchor: 'A', focus: 'B', verdict: { kind: 'failed', reason: 'Needs a second round',
+    audit: { goalId: 'g1', turn: 1, revision: 2 } } }, 2000)
   const { replayStream } = await import('../tools/replay.mjs')
   const goal = (objective, phase = 'active') => ({ id: 'g1', objective, phase })
   const events = [
@@ -1020,7 +1023,7 @@ test('replay says 已完成 when a closed goal really iterated', async () => {
     { seq: 2, type: 'turn/start', data: { turn: 1 } },
     { seq: 3, type: 'user/message', data: { turn: 1, source: { kind: 'goal', goalId: 'g1', round: 1 } } },
     { seq: 4, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
-    { seq: 5, type: 'goal/change', data: { kind: 'goal/change', operation: 'edit', goal: goal('B') } },
+    { seq: 5, type: 'goal/change', data: { kind: 'goal/change', operation: 'edit', goal: { ...goal(written), revision: 2 } } },
     { seq: 6, type: 'turn/start', data: { turn: 2 } },
     { seq: 7, type: 'user/message', data: { turn: 2, source: { kind: 'goal', goalId: 'g1', round: 2 } } },
     { seq: 8, type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } },
@@ -1052,11 +1055,13 @@ test('a sanitised transcript reads back exactly as the screen did', async () => 
   // not need its own entry.
   const at = (seq) => trace.filter((line) => line.seq <= seq).at(-1).rows.join(' ')
   assert.equal(at(12), 'r1:自迭代')
-  assert.equal(at(31), 'r1:已迭代')
+  // The old focus-only format has no verifier receipt. Wait for the actual driver handoff.
+  assert.equal(at(31), 'r1:自迭代')
+  assert.equal(at(44), 'r1:已迭代 r2:自迭代')
   assert.equal(at(61), 'r1:已迭代 r2:已暂停')
   assert.equal(at(64), 'r1:已迭代 r2:自迭代')
   assert.equal(at(90), 'r1:已迭代 r2:· r3:自迭代')
-  assert.equal(at(91), 'r1:已迭代 r2:· r3:已迭代')
+  assert.equal(at(91), 'r1:已迭代 r2:· r3:自迭代')
   assert.equal(at(130), 'r1:已迭代 r2:· r3:已迭代 r4:已暂停')
 })
 
@@ -1546,6 +1551,43 @@ test('a half-shaped catalog degrades to typed ids instead of throwing', async ()
 })
 
 // ── a second goal in one session keeps the earlier lines ────────────────────
+
+test('starting another goal preserves the rendered parking verdict and its reason', async () => {
+  const { composeObjective, emptyRounds, foldRounds, roundsView } = await import('../logic.js')
+  for (const [kind, visible] of [
+    ['stopped', '目标已暂停'], ['contract', '目标已暂停 · 目标合同未通过校验'],
+    ['broken', '目标已暂停 · 目标发生错误'], ['failed', '目标已迭代'],
+  ]) {
+    const { captured, render, t } = boot(), view = rowComponent(captured)
+    let seq = 0
+    const event = (type, data) => ({ seq: ++seq, type, data })
+    const change = (id, operation, revision, objective, phase, roundsStarted) => event('goal/change', {
+      kind: 'goal/change', version: 1, operation, goal: { id, revision, objective, phase }, roundsStarted,
+    })
+    const anchor = 'Render a report', reason = 'Fixture ' + kind
+    const rewritten = composeObjective({ anchor, focus: 'Check it',
+      verdict: { kind, reason, audit: { goalId: 'first', turn: 1, revision: 2 } } }, 2000)
+    const parked = kind !== 'failed', phase = parked ? 'paused' : 'active'
+    const events = [change('first', 'create', 1, anchor, 'active', 0), event('turn/start', { turn: 1 }),
+      event('user/message', { role: 'user', source: { kind: 'goal', goalId: 'first', round: 1, revision: 1 } }),
+      event('turn/end', { turn: 1, reason: { kind: 'completed' } }), change('first', 'edit', 2, rewritten, 'active', 1),
+      change('first', parked ? 'pause' : 'resume', 3, rewritten, phase, 1)]
+    const first = events.reduce(foldRounds, emptyRounds())
+    const archived = foldRounds(first, change('second', 'create', 1, 'New goal', 'active', 0))
+    const draw = (state, id, phase) => render(view, {
+      t, node: { data: { turn: 1 } }, useProjection: faces({ goal: { id, phase } }, roundsView(state)),
+    })
+    const label = visible + ' · 展开本轮判决'
+    assert.equal(wordsOf(draw(first, 'first', phase)), label, kind)
+    const row = draw(archived, 'second', 'active')
+    assert.equal(wordsOf(row), label, kind)
+    assert.equal(Object.hasOwn(rowElement(row).props, 'data-paused'), parked)
+    assert.equal(rowElement(row).props['data-archived'], '')
+    assert.equal(Object.hasOwn(row.props, 'data-settled'), true)
+    rowElement(row).props.onClick()
+    assert.match(textOf(draw(archived, 'second', 'active')), new RegExp(reason))
+  }
+})
 
 test('a second goal keeps the earlier goal’s lines as archived rows', () => {
   const { captured, render, t } = boot()

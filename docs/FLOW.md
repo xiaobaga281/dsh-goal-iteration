@@ -2,6 +2,12 @@
 
 这份文档只讲宿主的既有机制：目标怎么被创建、谁开下一轮、每一轮的边界在哪、插件只能在哪些缝里动手。凡是写「实测」的地方都有会话日志里的 seq 作证。
 
+> **2.36.1 异步边界**：每次发起新的模型请求前重新确认当轮效力。人工暂停、撤权或变更范围后不能继续派发；过期结果不递交。
+
+> **2.36.0 续轮路径**：只在原本要选择续轮或因停滞停车时比较同一冻结要求的可核验增量。真实增长可继续剩余范围；复读、无关改动或回退不能延长预算。验收与进展是两条路径，进展不产生通过判词，也不替代人工确认。
+
+> **2.35.0 完成路径**：轮末同步收回续轮权，再进入审计；判决、补证或人工确认均不可越过目标/修订校验和最终证据检查。过期判决无权改写人工编辑的新目标。后文中的历史例子按当时版本阅读。
+
 ## 一、三个参与方
 
 | 参与方 | 位置 | 职责 |
@@ -131,7 +137,7 @@ Continue working toward the objective in this same session. …
 
 所以 2.21 起插件只注册**一个** Definition：`goal-iteration-end` 认 `turn/end`，`start()` 只返回 `{ turn }`（不是合法轮次返回 `{ silent: true }`），`buildViewNode` 只写 `anchorSeq: start.event.seq + 0.2`、`groupTree: 'turn'`。行的内容不再靠 Definition 一路带着走——Definition 在浏览器侧跑，`start` 拿到的 context 快照里**没有 projections**，它读不到 Host 的折叠结果。数据由组件自己用 `useProjection('goal')` + `useProjection('goal-iteration')` 取。
 
-投影单元 `goal-iteration` 在 Host 侧注册（`ctx.sessionProjections.register`，随 fiber 清理），`stateVersion: 1`、`wire.summary: false`（会话列表不付这份钱）。`apply` 是纯折叠 `foldRounds`：goal 源消息开出新轮（`round` / `turn`）、有目标时 `turn/start` 推进 `turn`（无目标会话原样返回，不然每轮都会让宿主往浏览器推一次视图）、`turn/end` 写这一轮的 `ended`（没有 `reason.kind` 就不动）、`goal/change` 更新 `objective` 与 `roundsStarted` 并在 `edit`/`complete` 时把判决挂到等它的那一轮上。`wire.view` 只下发 `{ goalId, roundsStarted, rounds: [{round, turn, ended, landed, verdict}] }`——**没有 objective 正文**，`landed` 在折叠里就算死了。两条必须守住的规矩：无关事件返回**原对象**（宿主靠 `Object.is` 判断「没动」），`viewSchema.parse` / `stateSchema.parse` **永不抛**（前者在每次视图读取时跑，后者在会话恢复时跑且没有 try/catch，一抛就是整个会话恢复失败）。
+投影单元 `goal-iteration` 在 Host 侧注册（`ctx.sessionProjections.register`，随 fiber 清理），`stateVersion: 2`、`wire.summary: false`（会话列表不付这份钱）。`apply` 是纯折叠 `foldRounds`：goal 源消息开出新轮（`round` / `turn`）、有目标时 `turn/start` 推进 `turn`（无目标会话原样返回，不然每轮都会让宿主往浏览器推一次视图）、`turn/end` 写这一轮的 `ended`（没有 `reason.kind` 就不动）、`goal/change` 更新 `objective` 与 `roundsStarted` 并在 `edit`/`complete` 时把判决挂到等它的那一轮上。`wire.view` 只下发 `{ goalId, roundsStarted, rounds: [{round, turn, ended, landed, verdict}] }`——**没有 objective 正文**，`landed` 在折叠里就算死了。两条必须守住的规矩：无关事件返回**原对象**（宿主靠 `Object.is` 判断「没动」），`viewSchema.parse` 容错；损坏的持久状态则由 `stateSchema.parse` 拒收，rc.4 跳过坏检查点后从日志恢复。
 
 注意 `buildViewNode` 收到的 context 快照只有 `key / kind / id / matches / start / state / current`，**没有 `startSeq`**——seq 要从 `context.start.event.seq` 取。
 

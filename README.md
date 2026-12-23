@@ -6,6 +6,20 @@
 
 ## 最近更新
 
+**2.36.1**
+
+人工暂停或改变权限后，旧审计不能继续发新的模型请求。同一组焦点有一份证据暂时不可读，之后重复查看原来的结果不会被重新算作进展；同一版本同一工作表的分段核验可以拼合，但漏一格也不算完成。坏 JSON 和未经授权的读取分开处理，敏感字段不再作为读回凭证。异常合同会有限重试，不能因格式错误丢掉阻塞问题。见 [项目志中的问题与修复](project.md)。
+
+**2.36.0**
+
+一个要求分几轮完成时，插件现在能区分“有新结果”和“又做了一遍”。例如，用户明确要求交付 `items.json` 并指定四个字段的值：第二轮有两个字段符合、第三轮有三个，即使整项还没过，也不会仅因条款仍是“未满足”而误停。改缩进、换说法，或补好一项却弄坏另一项，都不算净进展。最后仍要按合同验收、凭据销账；明确的字段反证也不能被一句“都好了”盖过去。
+
+这不是通用进度百分比。对于指定文档页或工作表范围，只能证明“已查看这些位置”，不能证明内容合格。本地 JSON 也不能证明库存、支付等外部操作成功。没有合适量尺的任务沿用原判断，不要求用户为了插件重写目标或制造文件。
+
+**2.35.0 · 验收内核**
+
+这版改的是目标验收，不改界面设计。问答里的拒绝或“还不能确认”不表示同意；两个问题不会因为选项相同就共用一个答案。产物证据、验证器结论与人的确认分开处理：检查过指定版本，只证明“看过”，不自动说明“满足要求”。见 [使用说明](docs/PLUGIN.md) 和 [实现细节](docs/DETAIL.md)。
+
 **2.34.6**
 
 - **上一轮结束、下一轮开始后，头顶那一行不会再消失。** 修复了两个漏画点：`create_goal` 人类首轮在「目标还在迭代 / 合同问答」期间被阶段条件挡住不显示；以及开了正式迭代轮后首轮那一行被查表条件抹掉，导致新一轮「继续执行目标」上方空白。首轮用户目标执行中仍不渲染；轮一结束立刻显示「目标自迭代」并扫光，问答期间保留，落地切「目标已迭代」，下一轮从它下面开始。
@@ -81,7 +95,7 @@
 
 ## 宣传图
 
-四张 2.34.6 竖版宣传图同时收进 npm 包（`promo/douyin-234/*.png`）和 GitHub 仓库；下面用 GitHub 固定版本图床引用，避免插件市场把 jsDelivr 图当成站外图过滤。图源说明见 `promo/README.md`。
+以下是已发布 2.34.6 的四张历史竖版宣传图，同时收进 npm 包（`promo/douyin-234/*.png`）和 GitHub 仓库；下面用 GitHub 固定版本图床引用，避免插件市场把 jsDelivr 图当成站外图过滤。图源说明见 `promo/README.md`。
 
 | 迭代不失忆 | 上一轮，这一轮算数 |
 | --- | --- |
@@ -235,7 +249,7 @@
 - 判决没落地时不写「已迭代」；暂停时绝不显示「已迭代」；被人停下的轮永远不认下一轮的落地。
 - **整行可点开**：有判决的行是可聚焦的按钮（`Enter` / 空格 / 点击），展开出「判决 / 对应锚点 / 理由 / 路由」——这就是目标判决段那份记录，不用去翻诊断文件。「对应锚点」是验证器本轮对照过的用户原话（没有就不显示这一行）。没有判决的行仍是不可展开的分隔符，键盘 Tab 也跳不过去（它本来就不是控件）。
 - 左右线到字的间距对称：字距挂在文字层并用负 margin 抵消尾隙，盒子宽度等于视觉宽度；展开时盒子只往下长，折叠态几何不变。
-- 数据全部来自宿主投影：原生 `goal` 投影给 phase 与 id，本插件注册的 `goal-iteration` 投影（`stateVersion: 1`，`summary: false` 所以会话列表不付这份钱）给每一轮的轮号、所属 turn、结束原因、是否落地与判决。折叠在 Host 侧跑一遍，浏览器只按 `turn` 查表——不再从宿主动态生成的目标文本里用正则抠轮号（那条路 2.21 已整段删掉）。
+- 数据全部来自宿主投影：原生 `goal` 投影给 phase 与 id，本插件注册的 `goal-iteration` 投影（`stateVersion: 2`，`summary: false` 所以会话列表不付这份钱）给每一轮的轮号、所属 turn、结束原因、是否落地与判决。折叠在 Host 侧跑一遍，浏览器只按 `turn` 查表——不再从宿主动态生成的目标文本里用正则抠轮号（那条路 2.21 已整段删掉）。
 - 颜色全部走宿主主题别名（`--dsw-alias-state-success-primary` 等，深色值只作 fallback），浅色主题下跟随宿主。离线回放：`node tools/replay.mjs <stream.jsonl>`，按真实日志逐事件打印每行说什么（`tests/fixtures/stream-park-resume.jsonl` 是脱敏样例）。
 
 ## 配置
@@ -247,7 +261,7 @@
 
 保存走宿主自己的配置编辑器。`provider` / `model` / `maxRounds` 是 volatile 字段，**保存即生效**，验证器下一轮直接按新配置跑。
 
-其余字段在 profile 的 `cordis.patch.yml` 里微调：`enabled`、`system`（验证器系统提示——**自定义时必须要求输出 `anchorHits`**，逐字引用锚点片段至少一条，否则 2.24 起每次判决都会被当成不可读判决而停机）、`stallRounds`（停滞阈值，默认 3）、`maxEvidenceChars`（默认 14000）、`maxObjectiveChars`（默认 4000）、`verifierMaxTokens`（默认 2400）、`verifierTimeoutMs`（默认 60000，基础值）、`artifactCheck`（默认开）、`artifactTools`（只读产物工具，默认开）、`maxArtifacts`（清单上限，默认 24）、`maxArtifactTotalChars`（「产物现状」总字符上限，默认 8000）、`maxArtifactToolCalls`（验证器工具调用上限，默认 12）、`askUser`（能用问答框，默认开；Host 的先问与验证器工具都看它）、`askUserMax`（每轮最多提问次数，默认 3，Host 的强制提问与验证器工具调用共用这一预算，`0` 关闭）、`askUserTimeoutMs`（单次等待上限，默认 180000 毫秒）、`writeTools` / `readTools` / `shellTools`（逗号分隔的工具名；`shellTools` 默认含 `pwsh` / `powershell` / `cmd`，换 profile 工具名时改这里，不在代码里硬编码）、`diagMaxBytes`（诊断文件上限，默认 5 MB）。配置页只放三个 volatile 字段，schema 与页面的对应关系由 `host.test.mjs` 钉死。
+其余字段在 profile 的 `cordis.patch.yml` 里微调：`enabled`、`system`（验证器系统提示——**自定义时保留锚点逐字引用 `anchorHits`、条目证据 `criteria[].evidenceRefs`、对应文件版本与欠项结算**，见使用说明）、`stallRounds`（停滞阈值，默认 3）、`maxEvidenceChars`（默认 14000）、`maxObjectiveChars`（默认 4000）、`verifierMaxTokens`（默认 2400）、`verifierTimeoutMs`（默认 60000，基础值）、`artifactCheck`（默认开）、`artifactTools`（只读产物工具，默认开）、`maxArtifacts`（清单上限，默认 24）、`maxArtifactTotalChars`（「产物现状」总字符上限，默认 8000）、`maxArtifactToolCalls`（验证器工具调用上限，默认 12）、`askUser`（能用问答框，默认开；Host 的先问与验证器工具都看它）、`askUserMax`（每轮最多提问次数，默认 3，Host 的强制提问与验证器工具调用共用这一预算，`0` 关闭）、`askUserTimeoutMs`（单次等待上限，默认 180000 毫秒）、`writeTools` / `readTools` / `shellTools`（逗号分隔的工具名；`shellTools` 默认含 `pwsh` / `powershell` / `cmd`，换 profile 工具名时改这里，不在代码里硬编码）、`diagMaxBytes`（诊断文件上限，默认 5 MB）。配置页只放三个 volatile 字段，schema 与页面的对应关系由 `host.test.mjs` 钉死。
 
 ## 诊断
 
@@ -256,15 +270,23 @@
 ## 测试
 
 ```sh
-npm test      # node --test tests/{logic,artifacts,host,verdict,projection,client,questions}.test.mjs
+npm test        # Node 自动发现测试
 npm run replay  # node tools/replay.mjs tests/fixtures/stream-park-resume.jsonl，按真实日志逐事件打印每行说什么
 ```
 
-349 条（2.34.0 在 2.33.0 的 300 条上新增 31 条，其中本轮 7 条；2.34.1 新增 2 条；2.34.2 新增 3 条；2.34.3 新增 3 条；2.34.4 新增 5 条；2.34.5 新增 2 条；2.34.6 新增 3 条；逐文件 `node` 实测：`logic` 94 / `artifacts` 53 / `host` 11 / `verdict` 114 / `projection` 25 / `client` 39 / `questions` 13，全部通过 / 0 失败）：前一轮 24 条覆盖真实宿主事件形状的 shell 退出标记、callId 证据关联与密钥过滤、PTC `tool/ptc-dispatch` 结果、CAS 跳过交回轮次、`enabled:false` 完整停用、提问优先的四个出口（合同歧义先问、判据异议先问、理由里的疑问先问、未回答则停车并写明）、证据缺口被明确接受后完成、拒绝或含糊回答则停车、旧宿主忽略 `timeoutMs` 时超时仍按「问过没答」处理、`questions.js` / `sidecar.js` 的单元测试、停车出口结构断言（`ctx.goals.pause` 只出现一处且位于 `parkGoal` 内）；本轮 7 条覆盖判决 `question` 字段的提示词与归一化、显式 `question` 优先与收紧的启发式回退、合同歧义 `options` 的提示词／保留／拒绝坏形状／映射进问题卡、`askUserMax` 默认 3（loader schema 与 `resolveConfig` 两处）、合同歧义与判据异议共用 `questionParkVerdict` 的结构断言，以及 blocking 歧义按独立问题卡提问的端到端用例：`logic` 纯函数（含 2.31 新增：非首轮 `/goal` 不劫持旧聊天、多轮回指续写与 `findHumanMessagesAfter`、证据尾优先截断与 PTC 采集、`citedPaths` 排除中文引号/方括号、`nextFocus.criterionIds` 多条款合并、`contractAcceptance` 实时状态标记、大条款产物改动且账本缩减时的停滞豁免，以及原有全套六段式/锚点/合同/门禁/回归/停滞测试）、`artifacts` 产物审计（含 2.31 新增：`str_replace_editor(view)` 归读、写入后执行校验脚本回读与非零退出拒绝、裸中文文件名识别、`.pptx`/`.xlsx` OOXML 解析与自闭合 XML 标签容错、显式删除临时脚本解绑 `relevant`、`workspaceChangedFiles` 静默脚本追踪、`readArtifactSlice` 行号与关键词定位、`visionCapable` / `officeRenderCapable` 视觉读取通过门，以及原有全套写入/回读/stale/missing/DOCX/sidecar 测试）、`host` 装配与守卫、`verdict` 判决全分支（含 2.31 新增：合同阻塞歧义澄清解死锁、人工 `/goal edit` 锚点同步、closure 合同与引文防穿透、`runMaintenance` 中止信号联动、主验证器 `max-tokens` 8192 扩容重试、未通过理由缺失路径不误报、多模态图片与 `officeKit` PDF/PPTX 视觉渲染端到端链路、大文档与单页超大 PDF 自动降级、不支持图片格式防空转收口、路由回退重建 `toolkit`，以及原有全套回退/收口/合同/回归/停滞测试）、`projection` 投影（含 480 字判决上限、显式 200 上限及合同/证据停车归一化验证）、`client` 浏览器半契约（含 2.32.1 新增：历史静态行 `data-settled` 防重播、实时多状态双层节点与手风琴抽屉开关卸载、纯 GPU 样式校验，及两轮 `create_goal` 完成行 `共 2 轮` 副标题、暂停/故障行 `目标已暂停` 与 `create_goal` 首轮暂停展示验证）。2.33.0 新增覆盖：`active+disarmed` 守卫与破轮末停车、`parseObjective` 严格模式与锚点内标记、清单上限只裁摘录 / 忽略目录收窄 / 跨轮删除、密钥正则与 diff/证据/摘录统一过滤、截断判决 8192 扩容、工具循环超时不计入路由熔断、`size+mtime` 哈希复用、OOXML 线性预剪、100 条上限与 `CONTRACT_TOO_MANY`、账本溢出保留、锚点超预算停车、不可信数据围栏、显式人工确认与仅 image、`previous` 历史行、目录载荷形状校验、`quoteAnchor` 同页与最小长度、manifest `.bak` 与行寻址。2.34.2 新增覆盖：合同校验失败回喂问题后同路由重试一次并成功、连续两次不合格按 `contract` 判决停车并给出可读理由、`buildContractInput` 的问题反馈块，以及 `contract` 判决词的往返与投影。2.34.3 新增覆盖：问题卡回答作为显式「用户已确认」块传入重立合同、重立合同重复已答 blocking 歧义会被识别并回喂纠正、模型两次都重复时删掉该已解决歧义继续验证，以及真正的新阻塞歧义不被误删。2.34.4 新增覆盖：确认随合同版本保存并在验收输入中展示、阻塞歧义上限 3 条校验、回答后出现的新阻塞歧义在同一轮追问、部分作答（留空）不重复追问并正确提示「你未回答的歧义仍待确认」、补合同（contractGap）补出的阻塞歧义先走问答卡；同时已答问题被模型降级为非阻塞歧义也会在兜底时清掉。2.34.5 新增覆盖：回答合同歧义不消耗唯一一次补合同机会（合同显式 `gapRepairs` 计数）、合同问答中途第二次生成失败时停车目标与磁盘合同仍保留第一条已答确认；并扩展问答卡空批次/全空白答案按跳过处理、`normalizeAskAnswers` 裁剪空白答案的断言。2.34.6 新增覆盖：`create_goal` 审计期显示「目标自迭代」并落地保留、目标轮运行时不出行且轮末审计开始后出行、以及按真实会话事件回放的 round 0 在 goal round 1 打开后仍命中并显示「目标已迭代」。
+**2.34.6 的历史基线：**349 条（2.34.0 在 2.33.0 的 300 条上新增 31 条，其中本轮 7 条；2.34.1 新增 2 条；2.34.2 新增 3 条；2.34.3 新增 3 条；2.34.4 新增 5 条；2.34.5 新增 2 条；2.34.6 新增 3 条；逐文件 `node` 实测：`logic` 94 / `artifacts` 53 / `host` 11 / `verdict` 114 / `projection` 25 / `client` 39 / `questions` 13，全部通过 / 0 失败）：前一轮 24 条覆盖真实宿主事件形状的 shell 退出标记、callId 证据关联与密钥过滤、PTC `tool/ptc-dispatch` 结果、CAS 跳过交回轮次、`enabled:false` 完整停用、提问优先的四个出口（合同歧义先问、判据异议先问、理由里的疑问先问、未回答则停车并写明）、证据缺口被明确接受后完成、拒绝或含糊回答则停车、旧宿主忽略 `timeoutMs` 时超时仍按「问过没答」处理、`questions.js` / `sidecar.js` 的单元测试、停车出口结构断言（`ctx.goals.pause` 只出现一处且位于 `parkGoal` 内）；本轮 7 条覆盖判决 `question` 字段的提示词与归一化、显式 `question` 优先与收紧的启发式回退、合同歧义 `options` 的提示词／保留／拒绝坏形状／映射进问题卡、`askUserMax` 默认 3（loader schema 与 `resolveConfig` 两处）、合同歧义与判据异议共用 `questionParkVerdict` 的结构断言，以及 blocking 歧义按独立问题卡提问的端到端用例：`logic` 纯函数（含 2.31 新增：非首轮 `/goal` 不劫持旧聊天、多轮回指续写与 `findHumanMessagesAfter`、证据尾优先截断与 PTC 采集、`citedPaths` 排除中文引号/方括号、`nextFocus.criterionIds` 多条款合并、`contractAcceptance` 实时状态标记、大条款产物改动且账本缩减时的停滞豁免，以及原有全套六段式/锚点/合同/门禁/回归/停滞测试）、`artifacts` 产物审计（含 2.31 新增：`str_replace_editor(view)` 归读、写入后执行校验脚本回读与非零退出拒绝、裸中文文件名识别、`.pptx`/`.xlsx` OOXML 解析与自闭合 XML 标签容错、显式删除临时脚本解绑 `relevant`、`workspaceChangedFiles` 静默脚本追踪、`readArtifactSlice` 行号与关键词定位、`visionCapable` / `officeRenderCapable` 视觉读取通过门，以及原有全套写入/回读/stale/missing/DOCX/sidecar 测试）、`host` 装配与守卫、`verdict` 判决全分支（含 2.31 新增：合同阻塞歧义澄清解死锁、人工 `/goal edit` 锚点同步、closure 合同与引文防穿透、`runMaintenance` 中止信号联动、主验证器 `max-tokens` 8192 扩容重试、未通过理由缺失路径不误报、多模态图片与 `officeKit` PDF/PPTX 视觉渲染端到端链路、大文档与单页超大 PDF 自动降级、不支持图片格式防空转收口、路由回退重建 `toolkit`，以及原有全套回退/收口/合同/回归/停滞测试）、`projection` 投影（含 480 字判决上限、显式 200 上限及合同/证据停车归一化验证）、`client` 浏览器半契约（含 2.32.1 新增：历史静态行 `data-settled` 防重播、实时多状态双层节点与手风琴抽屉开关卸载、纯 GPU 样式校验，及两轮 `create_goal` 完成行 `共 2 轮` 副标题、暂停/故障行 `目标已暂停` 与 `create_goal` 首轮暂停展示验证）。2.33.0 新增覆盖：`active+disarmed` 守卫与破轮末停车、`parseObjective` 严格模式与锚点内标记、清单上限只裁摘录 / 忽略目录收窄 / 跨轮删除、密钥正则与 diff/证据/摘录统一过滤、截断判决 8192 扩容、工具循环超时不计入路由熔断、`size+mtime` 哈希复用、OOXML 线性预剪、100 条上限与 `CONTRACT_TOO_MANY`、账本溢出保留、锚点超预算停车、不可信数据围栏、显式人工确认与仅 image、`previous` 历史行、目录载荷形状校验、`quoteAnchor` 同页与最小长度、manifest `.bak` 与行寻址。2.34.2 新增覆盖：合同校验失败回喂问题后同路由重试一次并成功、连续两次不合格按 `contract` 判决停车并给出可读理由、`buildContractInput` 的问题反馈块，以及 `contract` 判决词的往返与投影。2.34.3 新增覆盖：问题卡回答作为显式「用户已确认」块传入重立合同、重立合同重复已答 blocking 歧义会被识别并回喂纠正、模型两次都重复时删掉该已解决歧义继续验证，以及真正的新阻塞歧义不被误删。2.34.4 新增覆盖：确认随合同版本保存并在验收输入中展示、阻塞歧义上限 3 条校验、回答后出现的新阻塞歧义在同一轮追问、部分作答（留空）不重复追问并正确提示「你未回答的歧义仍待确认」、补合同（contractGap）补出的阻塞歧义先走问答卡；同时已答问题被模型降级为非阻塞歧义也会在兜底时清掉。2.34.5 新增覆盖：回答合同歧义不消耗唯一一次补合同机会（合同显式 `gapRepairs` 计数）、合同问答中途第二次生成失败时停车目标与磁盘合同仍保留第一条已答确认；并扩展问答卡空批次/全空白答案按跳过处理、`normalizeAskAnswers` 裁剪空白答案的断言。2.34.6 新增覆盖：`create_goal` 审计期显示「目标自迭代」并落地保留、目标轮运行时不出行且轮末审计开始后出行、以及按真实会话事件回放的 round 0 在 goal round 1 打开后仍命中并显示「目标已迭代」。
+
+**2.36.1 实测：** 453/453 个具名测试通过，0 跳过；注册辅助模块不再单独计数。未调用在线模型或重启桌面宿主。
+
+**2.36.0 实测：** 443/443 通过，0 跳过：440 个具名测试，加 3 个注册模块加载检查。用同一合成任务验证了：四个明确字段只达三个时可继续，全部符合且当轮凭据销账后才完成；仅一项符合而模型持续误报全过时，第二轮复核仍不变就暂停。这里测试的是实际插件入口和隔离宿主，不是桌面实机或在线模型效果。
+
+**2.35.0 冻结基线：** Node 报告 401/401 通过、0 失败（399 个具名测试，另有 2 个注册模块的自动加载检查）。DSH rc.4 官方规则的离线回放中，13 个合法事件前缀均与插件一致；故意使用过期 revision 的对照被宿主拒绝。未调用在线模型。
+
+**如何复核：** `npm test` 自动发现当前测试，`npm run replay` 是对话流展示回放。`npm run replay:host` 要求可解析官方 `@deepseek-ai/dsh-goal@0.3.0-rc.4`，用合法事件序列逐步比较宿主与插件的目标身份、轮数和阶段；缺少宿主时明确不通过。它不启动桌面 DSH，也不会调用在线模型。
 
 ## 兼容
 
-`engines.dsh: ">=0.2.2-rc.5 <0.3.0-0 || >=0.3.0-rc.1 <0.4.0"`——0.3 收紧 prerelease 比较规则后，只写 `<0.3.0` 会把 `0.3.0-rc.2` 判成不兼容；现在两段区间分别覆盖 0.2 系列与 0.3 的 RC 系列。本插件依赖的宿主能力（按 agent 注册的提示段、`sessionProjections`、`goals.edit` 的 `maxGoalRounds`、`agent/created` 载荷、`userQuestions`）已在 `0.3.0-rc.2` 上核实，市场与插件管理器的新装 / 升级不会再被 `incompatible-version` 拦下。0.4 起尚未核实。
+`engines.dsh: ">=0.3.0-rc.2 <0.5.0"`——覆盖 0.3 的 RC 系列到 0.4 系列。本插件依赖的宿主能力（按 agent 注册的提示段、`sessionProjections`、`goals.edit` 的 `maxGoalRounds`、`agent/created` 载荷、`userQuestions`）已在 `0.3.0-rc.2` 上核实，市场与插件管理器的新装 / 升级不会再被 `incompatible-version` 拦下；0.4 系列尚未逐项核实。
 
 宿主包（`@deepseek-ai/dsh-llm`、`@deepseek-ai/cosmokit`、`@deepseek-ai/schemastery`）会从 CLI 入口、Electron `resourcesPath`、`process.execPath` 旁的安装目录和 profile 依次解析；**headless 不再需要手动设置 `DSH_INSTALL_DIR`**。只有宿主安装路径完全不在这些锚点里时，才用 `DSH_INSTALL_DIR` 显式兜底。
 

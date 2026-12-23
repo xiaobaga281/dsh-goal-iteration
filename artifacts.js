@@ -14,6 +14,7 @@
  */
 
 import { createHash } from 'node:crypto'
+import { redactModelText } from './evidence-privacy.js'
 import {
   closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, statSync, unlinkSync,
   writeFileSync,
@@ -252,6 +253,12 @@ export function isSecretPath(path) {
   if (parts.length === 0) return false
   if (parts.some(part => SECRET_SEGMENT.has(part.toLowerCase()))) return true
   return SECRET_NAME.test(parts[parts.length - 1])
+}
+
+/** Check both the selected spelling and its resolved existing target just before reading. */
+export function isProtectedArtifact(path) {
+  if (isSecretPath(path)) return true
+  try { return isSecretPath(realpathSync(path)) } catch { return false }
 }
 
 /** Whether a path lives in a directory the scanner never walks. */
@@ -549,8 +556,12 @@ function turnEnd(events, turn) {
 }
 
 /** File-ish tokens inside a shell command, including quoted paths. */
-function pathsInCommand(command) {
+function pathsInCommand(command, { output = false } = {}) {
   const raw = String(command ?? '')
+  // Curly braces delimit prose/structured output, but a complete {name} followed by
+  // a separator can be part of a real directory (e.g. Windows packaged-app temp).
+  // Mask just those braces for tokenization and take the original text by offset.
+  const tokens = output ? raw.replace(/\{[\p{L}\p{N}_.-]{1,128}\}(?=[\\/])/gu, s => s.replace(/[{}]/g,'_')) : raw
   const out = []
   const occupied = []
   const overlaps = (start, end) => occupied.some(([a, b]) => start < b && end > a)
@@ -572,12 +583,12 @@ function pathsInCommand(command) {
     /(?<![\p{L}\p{N}:/\\.-])[\p{L}\p{N}_.-]+\.(?:txt|md|markdown|json|jsonl|csv|tsv|html?|css|js|mjs|cjs|ts|tsx|jsx|py|ps1|sh|ya?ml|toml|ini|log|xml|sql|docx|xlsx|pptx|doc|xls|ppt|odt|ods|odp|pdf|png|jpe?g|webp|gif|svg)(?=$|[\s"'`;,)\]。，；：、）】」』”’])/giu,
   ]
   for (const pattern of patterns) {
-    for (const match of raw.matchAll(pattern)) {
+    for (const match of tokens.matchAll(pattern)) {
       const start = match.index
       const end = start + match[0].length
       if (overlaps(start, end)) continue
       occupied.push([start, end])
-      out.push(match[0].replace(/[.,;:]+$/, ''))
+      out.push(raw.slice(start,end).replace(/[.,;:]+$/, ''))
     }
   }
   return [...new Set(out)]
@@ -918,7 +929,7 @@ export function collectObserved(events, turn, root, opts = {}) {
   const record = (rawPath, seq, presented) => {
     const path = resolveArtifactPath(root, rawPath)
     if (path === '') return
-    if (isSecretPath(path) || isIgnoredPath(path, root) || !withinRoot(root, path)) return
+    if (!withinRoot(root,path) || isProtectedArtifact(path) || isIgnoredPath(path,root)) return
     try {
       if (!statSync(path).isFile()) return
     } catch { return }
@@ -938,7 +949,7 @@ export function collectObserved(events, turn, root, opts = {}) {
     if (presentTools.has(call.name)) raw.push(...pathsOfCall(call.name, call.arguments))
     if (shellTools.has(call.name)) {
       raw.push(...pathsOfCall(call.name, call.arguments))
-      raw.push(...pathsInCommand(textOfMessage(message)))
+      raw.push(...pathsInCommand(textOfMessage(message), {output:true}))
       // A writer that prints only "written" still named its target in the
       // command. Treat that path as observed, not as a write: the pass gate
       // must still see a read-back before it can certify the file.
@@ -1000,12 +1011,12 @@ export function collectChecks(events, turn, opts = {}) {
       ? ''
       : (trimmed.length > 320 ? `…${trimmed.slice(-320)}` : trimmed).replace(/\r\n/g, '\n')
     out.push({
-      command: command.slice(0, 500),
+      command: redactModelText(command).slice(0, 500),
       ok,
       exitCode,
       ...(status.marker === '' ? {} : { marker: status.marker }),
       outputHash: shortHash(rawOutput),
-      ...(outputTail !== '' ? { outputTail } : {}),
+      ...(outputTail !== '' ? { outputTail: redactModelText(outputTail) } : {}),
       round: opts.round ?? turn,
       seq: call.seq,
     })
@@ -1705,6 +1716,7 @@ export function readArtifactSlice(path, { offset = 0, limit = 4000, lineStart, l
           return {
             text: `（第 ${start} 行超出单次行扫描上限（8 MB），请改用 offset/limit 定位）`,
             truncated: true,
+            noContent: true,
             mode: 'lines',
             eof: false,
             totalLines: window.totalLines,
@@ -1745,6 +1757,7 @@ export function readArtifactSlice(path, { offset = 0, limit = 4000, lineStart, l
         return {
           text: `（未找到包含「${query.trim()}」的行；${full.truncated ? '已扫描部分共' : '文件共'} ${lines.length} 行）`,
           truncated: full.truncated,
+          noContent: true,
           mode: 'query',
           totalLines: lines.length,
           totalLinesExact: !full.truncated,
@@ -1865,7 +1878,7 @@ export function scanArtifacts({ events, turn, root, previous, anchor, carried, f
     // A path already in the manifest is never re-filtered by the ignore list:
     // entries recorded before a build directory became ignored would otherwise
     // vanish from the audit (and from their own history) silently.
-    if (isSecretPath(item.path) || !withinRoot(root, item.path)) continue
+    if (!item.relevant && (isProtectedArtifact(item.path) || !withinRoot(root,item.path))) continue
     if (typeof item?.id === 'string' && item.id !== '') {
       usedIds.add(item.id)
       const match = /^a(\d+)$/.exec(item.id)
@@ -1898,7 +1911,15 @@ export function scanArtifacts({ events, turn, root, previous, anchor, carried, f
       ?? writes.find(item => pathKey(item.path) === key)?.path
       ?? observedByPath.get(key)?.path
     if (typeof path !== 'string' || path === '') continue
-    if (isSecretPath(path)) continue
+    if (isProtectedArtifact(path)) {
+      if(old?.relevant) manifest.push({...old,id:allocateId(old.id),status:'protected',readback:false})
+      continue
+    }
+    if (!withinRoot(root,path)) {
+      // Keep the obligation without dereferencing the file outside today's workspace.
+      if (old?.relevant) manifest.push({...old,id:allocateId(old.id),status:'outside-workspace',readback:false})
+      continue
+    }
     // Ignored directories still never start tracking a new file (`node_modules`
     // stays invisible), but a manifest entry that already exists is kept.
     if (old === undefined && isIgnoredPath(path, root)) continue
@@ -2027,6 +2048,7 @@ export function artifactSection(manifest, {
   maxArtifacts = 24,
   visionCapable = false,
   officeRenderCapable = false,
+  includeExcerpts = true,
 } = {}) {
   // Relevant files lead: the section may have to drop rows, and a row the gate
   // will demand a reference to must not be the one that got dropped.
@@ -2084,17 +2106,17 @@ export function artifactSection(manifest, {
   let eligibleLeft = excerptEligible.length
   for (const { item, line } of rows) {
     lines.push(line)
-    if (item.relevant && item.status === 'fresh' && (item.kind === 'text' || item.kind === 'html' || item.kind === 'document') && remaining > 80) {
+    if (includeExcerpts && item.relevant && item.status === 'fresh' && (item.kind === 'text' || item.kind === 'html' || item.kind === 'document') && remaining > 80) {
       const share = Math.min(1200, Math.max(200, Math.floor(remaining / Math.max(1, eligibleLeft))))
       eligibleLeft -= 1
       // Second secret check right before the bytes are read: the manifest was
       // filtered when it was built, but a sidecar can be old, hand-edited, or
       // written by a version whose detector was narrower. A hit reports the row
       // and never reads the file.
-      if (isSecretPath(item.path)) continue
+      if (isProtectedArtifact(item.path)) continue
       const excerpt = readArtifactText(item.path, Math.min(share, remaining - 40))
       if (excerpt !== undefined && excerpt.text.trim() !== '') {
-        const body = excerpt.truncated ? `${excerpt.text}\n…[截断]` : excerpt.text
+        const body = redactModelText(excerpt.truncated ? `${excerpt.text}\n…[截断]` : excerpt.text)
         const block = `  ${body.split('\n').slice(0, 24).join('\n  ')}`
         if (block.length + 1 <= remaining) {
           lines.push(block)
@@ -2141,7 +2163,7 @@ export function gateVerdict(verdict, {
   const liveCache = new Map()
   const liveOf = (path) => {
     const key = String(path)
-    if (!liveCache.has(key)) liveCache.set(key, snapshotFile(path))
+    if (!liveCache.has(key)) liveCache.set(key, isProtectedArtifact(path) ? undefined : snapshotFile(path))
     return liveCache.get(key)
   }
   /**
@@ -2203,6 +2225,10 @@ export function gateVerdict(verdict, {
   for (const item of list.filter(entry => entry.relevant)) {
     // The scan happened before the model answered. Re-hash at the gate so a
     // file changed in that window cannot be signed off on the older bytes.
+    if (item.status === 'outside-workspace' || item.status === 'protected') {
+      add('EVIDENCE_SCOPE_UNAVAILABLE', '登记产物位于另一工作目录，未读取；返回原目录或明确调整范围', {artifactId:item.id,kind:item.kind,repair:'executor-evidence'})
+      continue
+    }
     const live = liveOf(item.path)
     if (live === undefined || item.status === 'missing') {
       add('ARTIFACT_MISSING', `${basename(item.path)} 已不存在（missing）`, { artifactId: item.id, artifactPath: item.path, kind: item.kind })
@@ -2255,6 +2281,8 @@ export function gateVerdict(verdict, {
       const item = list.find(entry => entry.id === ref.id)
       if (item === undefined) {
         add('REF_UNKNOWN', `artifactRefs 引用了不存在的产物 ${ref.id}`, { artifactId: ref.id })
+      } else if (item.status === 'outside-workspace' || item.status === 'protected') {
+        add('REF_OUTSIDE_SCOPE','所引用的版本不在当前可核验范围',{artifactId:item.id,repair:'executor-evidence'})
       } else {
         const live = liveOf(item.path)
         if (live === undefined) {
@@ -2345,6 +2373,40 @@ function hashMatches(reference, current) {
   const value = String(reference ?? '').trim().toLowerCase()
   const actual = String(current ?? '').toLowerCase()
   return value.length >= 8 && actual.startsWith(value)
+}
+
+/**
+ * Find named deliverables already on disk without a workspace crawl. A model-created contract
+ * cannot authorize a file by itself: its exact path must also be present in the user's anchor.
+ * Does not mark content as read. Unknown/ambiguous names use the executor's normal present step.
+ */
+export function registerContractArtifacts({contract,manifest=[],root,anchor=''}) {
+  const used=new Set(manifest.map(x=>x.id)); let next=1
+  const norm=s=>String(s??'').replace(/\\/g,'/')
+  const text=norm(anchor)
+  for (const r of (contract?.requirements ?? [])) {
+    const raw=r?.evidencePolicy?.artifact
+    if (typeof raw!=='string' || !raw.trim() || raw.length>1200 || /[?*\n\r\0]/.test(raw) || /^a\d+$/.test(raw)) continue
+    const name=norm(raw.trim())
+    let matched=false
+    for(let at=text.indexOf(name);at!==-1;at=text.indexOf(name,at+Math.max(1,name.length))) {
+      const before=text[at-1]||'', after=text[at+name.length]||''
+      if(!/[\w./\\:-]/.test(before) && !/[\w/\\-]/.test(after)) {matched=true;break}
+    }
+    if(!matched) continue
+    const path=resolve(root,raw.trim())
+    if(!withinRoot(root,path) || isProtectedArtifact(path) || isIgnoredPath(path,root)) continue
+    const old=manifest.find(i=>pathKey(i.path)===pathKey(path))
+    if(old){old.relevant=true;continue}
+    const s=snapshotFile(path)
+    if(!s?.hash) continue
+    while(used.has('a'+next)) next++
+    const id='a'+next++; used.add(id)
+    const kind=classifyArtifact(path)
+    manifest.push({id,path,kind,relevant:true,status:kind==='image'||kind==='binary'?'unreadable':'unchecked',
+      hash:s.hash,size:s.size,mtimeMs:s.mtimeMs,readback:false,checkKind:'contract-target'})
+  }
+  return manifest
 }
 
 /** Directory that owns per-session manifests. */

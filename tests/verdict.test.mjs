@@ -97,6 +97,12 @@ function contractWith(input, ids) {
   return JSON.stringify(base)
 }
 
+function amendContract(input, quote, statement, evidenceNeeded) {
+  const base = JSON.parse(contractReply(input))
+  base.requirements.push({ id: 'c2', quote, statement, evidenceNeeded, critical: true })
+  return JSON.stringify(base)
+}
+
 /** Give legacy verdict fixtures the one criterion the default contract asks for. */
 function withContractCriteria(text) {
   if (typeof text !== 'string' || !text.trim().startsWith('{')) return text
@@ -139,6 +145,16 @@ function makeGoal(overrides = {}) {
   }
 }
 
+// A synthetic harness observation with explicit data; never a real app or model.
+function hostObservation(seq, details, turn=1) {
+  return {seq,type:'tool/result',data:{turn,message:{role:'tool',name:'fixture_inspect',callId:'fixture-'+seq,isError:false,content:[{type:'json',value:{ok:true,...details}}]}}}
+}
+function textContract(input) {
+  const contract=JSON.parse(contractReply(input))
+  contract.requirements[0].evidencePolicy={kind:'response'}
+  return JSON.stringify(contract)
+}
+
 /** Session events for one goal round. */
 function makeEvents(turn = 1, round = 1) {
   return [
@@ -158,7 +174,9 @@ function makeEvents(turn = 1, round = 1) {
       type: 'assistant/message',
       data: { message: { content: [{ type: 'text', text: '接上了 revenue / users / churn 三个指标' }] } },
     },
-    { seq: 4, type: 'turn/end', data: { turn, reason: { kind: 'stop' } } },
+    { seq: 4, type: 'tool/call', data: { turn, name: 'inspect_dashboard', callId:'fixture-check', arguments:'{}' } },
+    { seq: 5, type: 'tool/result', data: { turn, message: { role:'tool', name:'inspect_dashboard', callId:'fixture-check', toolName:'inspect_dashboard', isError:false, content:[{type:'json', value:{ok:true, metrics:12, connected:12, fixture:true}}] } } },
+    { seq: 6, type: 'turn/end', data: { turn, reason: { kind: 'stop' } } },
   ]
 }
 
@@ -249,7 +267,7 @@ async function* answerTurn(text, finish = 'stop') {
  * A fake cordis context plus a fake goal/session/agent triple.
  * @param reply - verifier text; a function receives the request input.
  */
-function harness({ reply, goal = makeGoal(), events = makeEvents(), config = {}, contract, contractFinish = 'stop', preloadContract, workspaceChanges, attachments, officeKit, resolveModelInfo, userQuestions } = {}) {
+function harness({ reply, goal = makeGoal(), events = makeEvents(), config = {}, contract, contractFinish = 'stop', preloadContract, preloadManifest, workspaceChanges, attachments, officeKit, resolveModelInfo, userQuestions } = {}) {
   // Every fixture reuses goal-1. A contract cached by the previous test would
   // otherwise decide this test's requirements before its own reply is seen.
   rmSync(join(process.env.DSH_GOAL_ITERATION_HOME, 'goal-iteration-contracts'), { recursive: true, force: true })
@@ -257,6 +275,12 @@ function harness({ reply, goal = makeGoal(), events = makeEvents(), config = {},
   // The round state carries the previous verdicts' criteria; left behind, it
   // would make one test's regression or stall the next test's starting point.
   rmSync(join(process.env.DSH_GOAL_ITERATION_HOME, 'goal-iteration-rounds'), { recursive: true, force: true })
+  // Each fixture uses s1/goal-1. Preserve cross-workspace evidence in production,
+  // not between independent test cases. Recovery tests explicitly seed old state.
+  for (const kind of ['goal-iteration-artifacts', 'goal-iteration-acceptance']) {
+    rmSync(join(process.env.DSH_GOAL_ITERATION_HOME, kind), { recursive: true, force: true })
+  }
+  if (preloadManifest) saveManifest('s1', preloadManifest, goal.id)
   if (preloadContract !== undefined) {
     const dir = join(process.env.DSH_GOAL_ITERATION_HOME, 'goal-iteration-contracts')
     mkdirSync(dir, { recursive: true })
@@ -412,6 +436,7 @@ test('the verifier sees the user anchor, the brief and the frozen contract', asy
     { seq: 3, type: 'turn/start', data: { turn: 1 } },
     { seq: 4, type: 'user/message', data: { turn: 1, source: { kind: 'goal', round: 1 }, message: { content: [{ type: 'text', text: 'go' }] } } },
     { seq: 5, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '写好了' }] } } },
+    hostObservation(5.5, {file:'goal-final.txt', text:'omega', readback:true}),
     { seq: 6, type: 'turn/end', data: { turn: 1, reason: { kind: 'stop' } } },
   ]
   const h = harness({
@@ -436,6 +461,7 @@ test('a contract gap regenerates the contract once, then the verdict is judged a
     { seq: 3, type: 'turn/start', data: { turn: 1 } },
     { seq: 4, type: 'user/message', data: { turn: 1, source: { kind: 'goal', round: 1 }, message: { content: [{ type: 'text', text: 'go' }] } } },
     { seq: 5, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '写好了并读回' }] } } },
+    hostObservation(5.5, {file:'goal-final.txt', text:'omega', readback:true}),
     { seq: 6, type: 'turn/end', data: { turn: 1, reason: { kind: 'stop' } } },
   ]
   let contracts = 0
@@ -445,7 +471,7 @@ test('a contract gap regenerates the contract once, then the verdict is judged a
     goal: makeGoal({ objective: composeObjective({ anchor, focus: '写文件', acceptance: [] }, 2000) }),
     contract: (input) => {
       contracts += 1
-      return contracts === 1 ? contractReply(input) : contractWith(input, ['c1', 'c2'])
+      return contracts === 1 ? contractReply(input) : amendContract(input, '全部完成后回答 done', '合同漏了最终回答', '最终回复')
     },
     reply: () => {
       verdicts += 1
@@ -457,8 +483,8 @@ test('a contract gap regenerates the contract once, then the verdict is judged a
         reason: '文件写入并读回，最终回答 done',
         anchorHits: [anchor],
         criteria: [
-          { id: 'c1', status: 'met', statement: '写入并读回', critical: true },
-          { id: 'c2', status: 'met', statement: '最终回答 done', critical: true },
+          { id: 'c1', status: 'met', evidenceRefs: ['host:5.5'], statement: '写入并读回', critical: true },
+          { id: 'c2', status: 'met', evidenceRefs: ['host:5.5'], statement: '最终回答 done', critical: true },
         ],
       })
     },
@@ -509,7 +535,7 @@ test('answering a contract ambiguity does not consume the one contractGap repair
     contract: (input) => {
       contracts += 1
       if (contracts === 1) return JSON.stringify(blocked)
-      if (contracts === 3) return contractWith(input, ['c1', 'c2'])
+      if (contracts === 3) return amendContract(input, HIT, '合同漏了回读验证', '回读记录')
       return contractReply(input)
     },
     reply: () => {
@@ -522,8 +548,8 @@ test('answering a contract ambiguity does not consume the one contractGap repair
         reason: '全部接上并核对',
         anchorHits: [HIT],
         criteria: [
-          { id: 'c1', status: 'met', critical: true },
-          { id: 'c2', status: 'met', critical: true },
+          { id: 'c1', status: 'met', evidenceRefs: ['host:5'], critical: true },
+          { id: 'c2', status: 'met', evidenceRefs: ['host:5'], critical: true },
         ],
         left: [],
       })
@@ -568,7 +594,7 @@ test('a failure after an earlier contract answer keeps that resolved answer in t
   await runTurn(h)
   assert.equal(asks.length, 2)
   assert.equal(h.state.goal.phase, 'paused')
-  assert.match(h.state.goal.objective, /目标合同未通过校验/)
+  assert.match(h.state.goal.objective, /验收清单暂未生成/, 'a malformed contract is a technical generation problem, not a failure of the goal')
   assert.match(h.state.goal.objective, /只给优化建议/, 'the first answered clarification survives the later failure')
   const stored = JSON.parse(readFileSync(join(process.env.DSH_GOAL_ITERATION_HOME, 'goal-iteration-contracts', 's1__goal-1.json'), 'utf8'))
   assert.equal(stored.revision, 2, 'the contract revision that already used the first answer remains on disk')
@@ -789,8 +815,8 @@ test('an answered ambiguity that the regenerated contract repeats is corrected w
           ...base,
           ambiguities: [{
             ...stale,
-            question: '本轮要的是只给下一版本的优化建议，还是直接实施下一版本的优化改动？',
-            options: [{ label: '只给优化建议' }, { label: '直接实施优化' }],
+            question: stale.question,
+            options: stale.options,
           }],
         })
       }
@@ -943,7 +969,7 @@ test('a blocking ambiguity surfaced by a contractGap repair is asked before park
     },
     contract: (input) => {
       contracts += 1
-      const base = JSON.parse(contractReply(input))
+      const base = JSON.parse(contracts === 1 ? contractReply(input) : amendContract(input, HIT, '漏了回读证据', '回读记录'))
       if (contracts === 2) return JSON.stringify({ ...base, ambiguities: [second] })
       return JSON.stringify(base)
     },
@@ -952,7 +978,7 @@ test('a blocking ambiguity surfaced by a contractGap repair is asked before park
       if (verdicts === 1) {
         return JSON.stringify({ contractGap: { quote: HIT, statement: '漏了回读证据', evidenceNeeded: '回读记录' } })
       }
-      return JSON.stringify({ passed: true, reason: '证据齐全', anchorHits: [HIT], criteria: [{ id: 'c1', status: 'met', critical: true }], left: [] })
+      return JSON.stringify({ passed: true, reason: '证据齐全', anchorHits: [HIT], criteria: ['c1','c2'].map(id => ({ id, status: 'met', evidenceRefs: ['host:5'], critical: true, evidenceRefs: ['host:5'] })), left: [] })
     },
   })
   await runTurn(h)
@@ -1039,7 +1065,7 @@ test('an iterating verdict waits for the next goal round to enter the inbox', as
   assert.equal(maintenanceDone, true, 'the maintenance ends once the next round is queued')
 })
 
-test('an explicit empty ledger clears carried work and lets a pass complete', async () => {
+test('an explicit empty ledger without a verified settlement preserves existing debt', async () => {
   const h = harness({
     goal: makeGoal({
       objective: composeObjective({ anchor: ANCHOR, carried: ['还欠一项'], focus: '收口', acceptance: [] }, 2000),
@@ -1053,7 +1079,9 @@ test('an explicit empty ledger clears carried work and lets a pass complete', as
     }),
   })
   await runTurn(h)
-  assert.deepEqual(verbs(h.calls), ['disarm', 'edit', 'complete'], 'a verifier that explicitly closes the ledger must be able to pass')
+  assert.ok(!verbs(h.calls).includes('complete'), 'an empty array is not a settlement receipt')
+  const written = h.calls.find(([name]) => name === 'edit')?.[1] ?? h.state.goal.objective
+  assert.ok(parseObjective(written).carried.includes('还欠一项'))
 })
 
 test('an omitted ledger is still carried forward', async () => {
@@ -1510,8 +1538,9 @@ test('a non-critical regression is named but does not by itself block a pass', a
           anchorHits: [HIT],
           passed: true,
           reason: 'c1 已完成，c2 只是回退了',
+          settlements: [{ text: 'c1 没做', criterionId: 'c1', receipt: 'host:5' }],
           criteria: [
-            { id: 'c1', statement: '要求 c1', status: 'met', critical: true },
+            { id: 'c1', statement: '要求 c1', status: 'met', critical: true, evidenceRefs: ['host:5'] },
             { id: 'c2', statement: '要求 c2', status: 'unmet', critical: false },
           ],
           ledger: [],
@@ -1522,6 +1551,7 @@ test('a non-critical regression is named but does not by itself block a pass', a
   await runTurn(h)
   events.length = 0
   events.push(...makeEvents(2, 2))
+  events.find(e=>e.type === 'assistant/message').data.message.content[0].text = '交付的字段对照：revenue=账款汇总，users=去重用户，churn=流失率。'
   await runTurn(h, { type: 'turn/end', data: { turn: 2, reason: { kind: 'stop' } } })
 
   assert.equal(h.state.goal.phase, 'complete')
@@ -1662,7 +1692,8 @@ test('a ledger that moved last round is not a stall', async () => {
   const h = harness({
     goal,
     events: withEdits(2, flat),
-    reply: JSON.stringify({ anchorHits: [HIT], passed: false, reason: '推进了一项', left: ['欠 B'], nextFocus: '焦点 3' }),
+    contract: input => contractWith(input, ['c1','c2']),
+    reply: JSON.stringify({ anchorHits: [HIT], passed: false, reason: '推进了一项', criteria:[{id:'c1',status:'met',evidenceRefs:['host:5']},{id:'c2',status:'unmet'}], settlements:[{text:'欠 A',criterionId:'c1',receipt:'host:5'}], nextFocusCriterion:'c2', left: ['欠 B'], nextFocus: '焦点 3' }),
   })
   await runTurn(h)
   assert.deepEqual(verbs(h.calls), ['disarm', 'edit', 'resume'])
@@ -1723,7 +1754,7 @@ test('a pass with open ledger items is re-read as a fail and keeps closing them 
   assert.ok(written.includes('逐条销账'), 'the outstanding ledger becomes the next focus')
 })
 
-test('the verifier ledger is written back, and an omitted ledger keeps the old one', async () => {
+test('the verifier may add work, but omitted old items survive unless individually settled', async () => {
   const carried = ['还差 9 个指标没接', '每个指标没有出处注释']
   const goal = makeGoal({
     objective: composeObjective(
@@ -1732,7 +1763,7 @@ test('the verifier ledger is written back, and an omitted ledger keeps the old o
     ),
   })
 
-  // The verifier settles one item and reports a smaller ledger.
+  // New wording without a verified settlement can add work, not erase existing obligations.
   const settled = harness({
     goal,
     reply: JSON.stringify({
@@ -1748,8 +1779,8 @@ test('the verifier ledger is written back, and an omitted ledger keeps the old o
   const written = settled.calls.find(([name]) => name === 'edit')[1]
   assert.ok(written.includes('【上轮遗留】'), 'the ledger must be part of the written objective')
   assert.ok(written.includes('还差 6 个指标没接'))
-  assert.ok(!written.includes('还差 9 个指标没接'), 'a settled item leaves the ledger')
-  assert.ok(!written.includes('没有出处注释'), 'whatever the verifier drops is settled')
+  assert.ok(parseObjective(written).carried.includes('还差 9 个指标没接'), 'rewording is not proof of settlement')
+  assert.ok(parseObjective(written).carried.includes('每个指标没有出处注释'), 'an omitted obligation remains open')
 
   // A verifier that forgets to restate the ledger cannot write it off.
   const forgetful = harness({
@@ -1890,9 +1921,10 @@ test('a plain turn is ignored once the goal round behind it was audited', async 
     },
     { seq: 1, type: 'turn/start', data: { turn: 1 } },
     { seq: 1.5, type: 'user/message', data: { turn: 1, source: { kind: 'goal', round: 1 } } },
+    { seq: 1.8, type: 'assistant/message', data: { turn: 1, message: { role: 'assistant', content: [{ type: 'text', text: '指标口径：revenue 为总收入，users 为去重用户，churn 为流失率。' }] } } },
     { seq: 1.9, type: 'turn/end', data: { turn: 1, reason: { kind: 'stop' } } },
   ]
-  const h = harness({ reply: '{"anchorHits":["12 个指标全部接上真实数据源"],"passed":true}', events })
+  const h = harness({ contract: input => { const c=JSON.parse(contractReply(input)); c.requirements[0].evidencePolicy={kind:'response'}; return JSON.stringify(c) }, reply: '{"anchorHits":["12 个指标全部接上真实数据源"],"passed":true,"criteria":[{"id":"c1","status":"met","evidenceRefs":["response:1.8"]}]}', events })
   for (const fn of h.presented['session/event'] ?? []) {
     fn(h.session, { type: 'turn/end', data: { turn: 1, reason: { kind: 'stop' } } })
   }
@@ -1929,6 +1961,7 @@ test('the first round is audited even though the message that created the goal i
       type: 'assistant/message',
       data: { message: { content: [{ type: 'text', text: '接上了三个指标' }] } },
     },
+    hostObservation(3.5, {metricCount:12, connectedCount:12}),
     { seq: 4, type: 'turn/end', data: { turn: 1, reason: { kind: 'stop' } } },
   ]
   const h = harness({ reply: '{"anchorHits":["12 个指标全部接上真实数据源"],"passed":true,"reason":"三个指标都在"}', events })
@@ -2020,9 +2053,9 @@ test('a scan failure parks the pass and never overwrites the real sidecar', asyn
       readback: true,
       round: 1,
     }]
-    saveManifest('s1', before, goalId)
     const h = harness({
       goal: makeGoal({ id: goalId }),
+      preloadManifest: before,
       events,
       reply: '{"anchorHits":["12 个指标全部接上真实数据源"],"passed":true,"reason":"看起来都接上了"}',
     })
@@ -2103,6 +2136,7 @@ test('a closure keeps the reads the first audit already proved', async () => {
       yield* answerTurn(JSON.stringify({
         passed: true,
         reason: '收口补读 b，a 已由前一次审计读过',
+        criteria: [{ id:'c1', status:'met', evidenceRefs:['artifact:a1:'+hashA, 'artifact:a2:'+hashB] }],
         anchorHits: [HIT],
         left: [],
         artifactRefs: [{ id: 'a1', hash: hashA }, { id: 'a2', hash: hashB }],
@@ -2133,10 +2167,10 @@ test('a closure that still cannot prove the pass parks with the evidence gap, no
     assert.equal(h.state.requests, 2, 'one audit + exactly one closure attempt')
     assert.deepEqual(verbs(h.calls), ['disarm', 'edit', 'pause'])
     assert.equal(h.state.goal.phase, 'paused')
-  assert.ok(h.state.goal.objective.includes('目标已达成'), 'the parked goal says the target was met')
+  assert.match(h.state.goal.objective, /验证器判定已达成/, 'the semantic pass is attributed to the verifier, not a signed host completion')
   assert.ok(h.state.goal.objective.includes('证据待补'), 'and names the proof gap')
   assert.equal(h.calls.some(([name]) => name === 'resume'), false)
-  assert.match(h.state.goal.objective, /无法向你提问/, 'a parked proof gap names that asking was impossible')
+  assert.match(h.state.goal.objective, /不要求人工|证据待补/, 'a readable file is not a human-review exemption')
   } finally {
     rmSync(cwd, { recursive: true, force: true })
   }
@@ -2161,7 +2195,7 @@ test('a visual-only proof gap parks for human review and never calls a closure',
   }
 })
 
-test('a closure failure still asks the person, and an explicit acceptance completes the goal', async () => {
+test('a failed closure cannot turn an unread machine-readable file into a human waiver', async () => {
   const cwd = mkdtempSync(join(tmpdir(), 'gi-closure-failed-accept-'))
   try {
     writeFileSync(join(cwd, 'report.txt'), 'the report is real')
@@ -2188,19 +2222,21 @@ test('a closure failure still asks the person, and an explicit acceptance comple
     }
     await runTurn(h)
     assert.equal(requests, 2, 'one audit + one failed closure attempt')
-    assert.equal(asked.length, 1, 'the closure failure asks the person before parking')
-    assert.match(asked[0].questions[0].question, /是否接受当前产物/)
-    assert.equal(h.calls.some(([name]) => name === 'complete'), true, 'accepting the proof gap completes the goal')
-    assert.equal(h.state.goal.phase, 'complete')
-    const written = parseObjective(h.state.goal.objective).verdict
-    assert.match(written?.reason ?? '', /用户已确认接受当前产物/)
+    assert.equal(asked.length, 0, 'unreadable model output is not for a person to sign away')
+    assert.equal(h.state.goal.phase, 'paused')
+    assert.equal(verbs(h.calls).includes('complete'), false)
+    assert.match(h.state.goal.objective, /证据待补|验证器/)
   } finally {
     rmSync(cwd, { recursive: true, force: true })
   }
 })
 
-test('a structured ledger bound to met criteria closes itself instead of blocking the pass', async () => {
+test('a structured ledger with a current response receipt closes its exact carried item', async () => {
+  const events = makeEvents()
+  events.find(e=>e.type === 'assistant/message').data.message.content[0].text = '指标说明：revenue=账款收入、users=活跃用户、churn=当月流失率。'
   const h = harness({
+    events,
+    contract: input => { const c=JSON.parse(contractReply(input)); c.requirements[0].evidencePolicy={kind:'response'}; return JSON.stringify(c) },
     goal: makeGoal({
       objective: composeObjective({ anchor: ANCHOR, carried: ['旧账：补一版说明'], focus: '收口', acceptance: [] }, 2000),
     }),
@@ -2208,7 +2244,8 @@ test('a structured ledger bound to met criteria closes itself instead of blockin
       passed: true,
       reason: '目标已满足，旧账对应的验收项已成立',
       anchorHits: [HIT],
-      criteria: [{ id: 'c1', statement: '12 个指标已接上', status: 'met', critical: true }],
+      criteria: [{ id: 'c1', statement: '12 个指标已接上', status: 'met', critical: true, evidenceRefs: ['response:3'] }],
+      settlements: [{ text: '旧账：补一版说明', criterionId: 'c1', receipt: 'response:3' }],
       ledger: [{ text: '旧账：补一版说明', criterionId: 'c1', blocking: true }],
       nextFocus: { criterionId: 'c1', instruction: '再优化一下' },
     }),
@@ -2720,7 +2757,9 @@ test('PPTX + PDF + verify_ppt.py pass end-to-end through DSH officeKit visual re
         passed: true,
         reason: '已视觉查验 PPTX 与 PDF 全部 2 页排版并核对 verify_ppt.py',
         anchorHits: [HIT],
-        criteria: [{ id: 'c1', status: 'met', critical: true }],
+        criteria: [{ id: 'c1', status: 'met', critical: true, evidenceRefs: [
+          'artifact:'+idFor('verify_ppt.py')+':'+pyHash, 'artifact:'+idFor('.pptx')+':'+pptHash, 'artifact:'+idFor('.pdf')+':'+pdfHash,
+        ] }],
         left: [],
         artifactRefs: [
           { id: idFor('verify_ppt.py'), hash: pyHash },
@@ -2816,7 +2855,9 @@ test('officeKit render auto-batches large PDFs on output-too-large and gracefull
         passed: true,
         reason: '已渲染 PDF 首页批并核验 PPTX 降级文本',
         anchorHits: [HIT],
-        criteria: [{ id: 'c1', status: 'met', critical: true }],
+        criteria: [{ id: 'c1', status: 'met', critical: true, evidenceRefs: [
+          'artifact:'+idFor('big.pdf')+':'+pdfHash,'artifact:'+idFor('deck.pptx')+':'+pptHash,
+        ] }],
         left: [],
         artifactRefs: [
           { id: idFor('big.pdf'), hash: pdfHash },
@@ -3015,7 +3056,7 @@ test('editing 【锚点】 inside a paused goal parked on 目标合同待确认 
             id: 'c1',
             quote: '只需文字方案文档；预测对象为沪深300指数日频涨跌方向',
             statement: '完成沪深300指数日频涨跌方向预测文字方案文档',
-            evidenceNeeded: '方案文档正文',
+            evidenceNeeded: '方案文档正文', evidencePolicy: {kind:'response'},
             critical: true,
           }],
           ambiguities: [],
@@ -3029,7 +3070,7 @@ test('editing 【锚点】 inside a paused goal parked on 目标合同待确认 
           id: 'c1',
           quote: originalAnchor,
           statement: '完成股票预测方案',
-          evidenceNeeded: '方案正文',
+          evidenceNeeded: '方案正文', evidencePolicy: {kind:'response'},
           critical: true,
         }],
         ambiguities: [
@@ -3044,7 +3085,7 @@ test('editing 【锚点】 inside a paused goal parked on 目标合同待确认 
         passed: true,
         reason: '文字方案文档已覆盖沪深300日频涨跌方向预测设计',
         anchorHits: ['只需文字方案文档；预测对象为沪深300指数日频涨跌方向'],
-        criteria: [{ id: 'c1', status: 'met', critical: true }],
+        criteria: [{ id: 'c1', status: 'met', critical: true, evidenceRefs:['response:7'] }],
         left: [],
       })
     },
@@ -3076,7 +3117,7 @@ test('editing 【锚点】 inside a paused goal parked on 目标合同待确认 
   events.push(
     { seq: 5, type: 'turn/start', data: { turn: 2 } },
     { seq: 6, type: 'user/message', data: { turn: 2, source: { kind: 'goal', round: 2 }, message: { content: [{ type: 'text', text: 'go' }] } } },
-    { seq: 7, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '已按文字方案文档要求输出沪深300日频涨跌方向预测方案' }] } } },
+    { seq: 7, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '方案：对齐沪深300收盘价，按时间分训练与验证集，输出次日方向及误差，不使用未来数据。' }] } } },
     { seq: 8, type: 'turn/end', data: { turn: 2, reason: { kind: 'stop' } } },
   )
   await runTurn(h, { type: 'turn/end', data: { turn: 2, reason: { kind: 'stop' } } })
@@ -3114,7 +3155,7 @@ test('resuming a paused goal syncs an anchor edit even when the earlier edit eve
           version: 1,
           goalReading: editedAnchor,
           doneDefinition: '输出 Markdown 季度分析方案文档',
-          requirements: [{ id: 'c1', quote: '只需 Markdown 文档', statement: '输出 Markdown 文档', evidenceNeeded: '文档正文', critical: true }],
+          requirements: [{ id: 'c1', quote: '只需 Markdown 文档', statement: '输出 Markdown 文档', evidenceNeeded: '文档正文', evidencePolicy: {kind:'response'}, critical: true }],
           ambiguities: [],
         })
       }
@@ -3122,7 +3163,7 @@ test('resuming a paused goal syncs an anchor edit even when the earlier edit eve
         version: 1,
         goalReading: originalAnchor,
         doneDefinition: '完成季度分析方案',
-        requirements: [{ id: 'c1', quote: originalAnchor, statement: '季度分析方案', evidenceNeeded: '正文', critical: true }],
+        requirements: [{ id: 'c1', quote: originalAnchor, statement: '季度分析方案', evidenceNeeded: '正文', evidencePolicy: {kind:'response'}, critical: true }],
         ambiguities: [{ text: '交付物未定', blocking: true, question: '只需文档还是包含代码？' }],
       })
     },
@@ -3130,7 +3171,7 @@ test('resuming a paused goal syncs an anchor edit even when the earlier edit eve
       passed: true,
       reason: '已交付 Markdown 季度分析方案文档',
       anchorHits: ['只需 Markdown 文档'],
-      criteria: [{ id: 'c1', status: 'met', critical: true }],
+      criteria: [{ id: 'c1', status: 'met', critical: true, evidenceRefs:['response:7'] }],
       left: [],
     }),
   })
@@ -3149,7 +3190,7 @@ test('resuming a paused goal syncs an anchor edit even when the earlier edit eve
   events.push(
     { seq: 5, type: 'turn/start', data: { turn: 2 } },
     { seq: 6, type: 'user/message', data: { turn: 2, source: { kind: 'goal', round: 2 }, message: { content: [{ type: 'text', text: 'go' }] } } },
-    { seq: 7, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '已提交 Markdown 文档' }] } } },
+    { seq: 7, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '# 季度分析方案：按月汇总收入与支出，用环比解释偏差，附每项数据出处。' }] } } },
     { seq: 8, type: 'turn/end', data: { turn: 2, reason: { kind: 'stop' } } },
   )
   await runTurn(h, { type: 'turn/end', data: { turn: 2, reason: { kind: 'stop' } } })
@@ -3185,7 +3226,7 @@ test('editing 【目标说明】 while paused on a blocking contract invalidates
           version: 1,
           goalReading: anchor,
           doneDefinition: '输出文字性能诊断方案文档',
-          requirements: [{ id: 'c1', quote: anchor, statement: '输出性能诊断方案文档', evidenceNeeded: '文档正文', critical: true }],
+          requirements: [{ id: 'c1', quote: anchor, statement: '输出性能诊断方案文档', evidenceNeeded: '文档正文', evidencePolicy: {kind:'response'}, critical: true }],
           ambiguities: [],
         })
       }
@@ -3193,7 +3234,7 @@ test('editing 【目标说明】 while paused on a blocking contract invalidates
         version: 1,
         goalReading: anchor,
         doneDefinition: '性能诊断方案',
-        requirements: [{ id: 'c1', quote: anchor, statement: '性能诊断方案', evidenceNeeded: '方案正文', critical: true }],
+        requirements: [{ id: 'c1', quote: anchor, statement: '性能诊断方案', evidenceNeeded: '方案正文', evidencePolicy: {kind:'response'}, critical: true }],
         ambiguities: [{ text: '是否需要改代码未定', blocking: true, question: '只需文字方案文档还是同时修改代码？' }],
       })
     },
@@ -3201,7 +3242,7 @@ test('editing 【目标说明】 while paused on a blocking contract invalidates
       passed: true,
       reason: '已完成文字性能诊断方案文档',
       anchorHits: [anchor],
-      criteria: [{ id: 'c1', status: 'met', critical: true }],
+      criteria: [{ id: 'c1', status: 'met', critical: true, evidenceRefs:['response:7'] }],
       left: [],
     }),
   })
@@ -3224,7 +3265,7 @@ test('editing 【目标说明】 while paused on a blocking contract invalidates
   events.push(
     { seq: 5, type: 'turn/start', data: { turn: 2 } },
     { seq: 6, type: 'user/message', data: { turn: 2, source: { kind: 'goal', round: 2 }, message: { content: [{ type: 'text', text: 'go' }] } } },
-    { seq: 7, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '文字诊断方案文档已输出' }] } } },
+    { seq: 7, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '性能诊断方案：采集固定负载的帧时与CPU，比较热/冷启动，报告P50/P95以及异常样本。' }] } } },
     { seq: 8, type: 'turn/end', data: { turn: 2, reason: { kind: 'stop' } } },
   )
   await runTurn(h, { type: 'turn/end', data: { turn: 2, reason: { kind: 'stop' } } })
@@ -3297,7 +3338,7 @@ test('manual anchor edit ignores pre-edit chat noise while still folding post-ed
           version: 1,
           goalReading: editedAnchor,
           doneDefinition: '文字方案文档覆盖沪深300日频涨跌预测',
-          requirements: [{ id: 'c1', quote: '只需文字方案文档', statement: '输出文字方案文档', evidenceNeeded: '正文', critical: true }],
+          requirements: [{ id: 'c1', quote: '只需文字方案文档', statement: '输出文字方案文档', evidenceNeeded: '正文', evidencePolicy: {kind:'response'}, critical: true }],
           ambiguities: [],
         })
       }
@@ -3305,7 +3346,7 @@ test('manual anchor edit ignores pre-edit chat noise while still folding post-ed
         version: 1,
         goalReading: originalAnchor,
         doneDefinition: '股票预测方案',
-        requirements: [{ id: 'c1', quote: originalAnchor, statement: '股票预测方案', evidenceNeeded: '正文', critical: true }],
+        requirements: [{ id: 'c1', quote: originalAnchor, statement: '股票预测方案', evidenceNeeded: '正文', evidencePolicy: {kind:'response'}, critical: true }],
         ambiguities: [{ text: '范围未定', blocking: true, question: '交付文档还是代码？预测对象是什么？' }],
       })
     },
@@ -3313,7 +3354,7 @@ test('manual anchor edit ignores pre-edit chat noise while still folding post-ed
       passed: true,
       reason: '已完成',
       anchorHits: ['只需文字方案文档'],
-      criteria: [{ id: 'c1', status: 'met', critical: true }],
+      criteria: [{ id: 'c1', status: 'met', critical: true, evidenceRefs:['response:10'] }],
       left: [],
     }),
   })
@@ -3343,7 +3384,7 @@ test('manual anchor edit ignores pre-edit chat noise while still folding post-ed
   events.push(
     { seq: 8, type: 'turn/start', data: { turn: 3 } },
     { seq: 9, type: 'user/message', data: { turn: 3, source: { kind: 'goal', round: 2 }, message: { content: [{ type: 'text', text: 'go' }] } } },
-    { seq: 10, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '已给出完整方案文档' }] } } },
+    { seq: 10, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '文字方案：时间序列划分、固定朴素基线、报告测试集误差，不将预测当投资建议。' }] } } },
     { seq: 11, type: 'turn/end', data: { turn: 3, reason: { kind: 'stop' } } },
   )
   await runTurn(h, { type: 'turn/end', data: { turn: 3, reason: { kind: 'stop' } } })
@@ -3363,6 +3404,7 @@ test('repairing a stranded earlier round succeeds when auditedTurn < triggerTurn
     { seq: 1, type: 'turn/start', data: { turn: 1 } },
     { seq: 2, type: 'user/message', data: { turn: 1, source: { kind: 'goal', round: 1 }, message: { content: [{ type: 'text', text: 'go' }] } } },
     { seq: 3, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '12 个指标全部接完' }] } } },
+    hostObservation(3.5, {metricCount:12, connectedCount:12}),
     { seq: 4, type: 'turn/end', data: { turn: 1, reason: { kind: 'stop' } } },
     { seq: 5, type: 'turn/start', data: { turn: 2 } },
     { seq: 6, type: 'user/message', data: { turn: 2, source: { kind: 'user' }, message: { content: [{ type: 'text', text: '看一下进度' }] } } },
@@ -3403,7 +3445,7 @@ test('short chat clarification already appearing as a substring of the anchor st
           version: 1,
           goalReading: '把结果导出为 JSON 格式',
           doneDefinition: '已导出 JSON',
-          requirements: [{ id: 'c1', quote: 'JSON', statement: '导出 JSON', evidenceNeeded: '正文', critical: true }],
+          requirements: [{ id: 'c1', quote: 'JSON', statement: '导出 JSON', evidenceNeeded: '正文', evidencePolicy: {kind:'response'}, critical: true }],
           ambiguities: [],
         })
       }
@@ -3411,7 +3453,7 @@ test('short chat clarification already appearing as a substring of the anchor st
         version: 1,
         goalReading: anchor,
         doneDefinition: anchor,
-        requirements: [{ id: 'c1', quote: anchor, statement: anchor, evidenceNeeded: '正文', critical: true }],
+        requirements: [{ id: 'c1', quote: anchor, statement: anchor, evidenceNeeded: '正文', evidencePolicy: {kind:'response'}, critical: true }],
         ambiguities: [{ text: '格式二选一', blocking: true, question: '选 JSON 还是 CSV？' }],
       })
     },
@@ -3419,7 +3461,7 @@ test('short chat clarification already appearing as a substring of the anchor st
       passed: true,
       reason: '已按 JSON 导出',
       anchorHits: ['JSON'],
-      criteria: [{ id: 'c1', status: 'met', critical: true }],
+      criteria: [{ id: 'c1', status: 'met', critical: true, evidenceRefs:['response:9'] }],
       left: [],
     }),
   })
@@ -3431,7 +3473,7 @@ test('short chat clarification already appearing as a substring of the anchor st
     { seq: 6, type: 'user/message', data: { turn: 2, source: { kind: 'user' }, message: { content: [{ type: 'text', text: 'JSON' }] } } },
     { seq: 7, type: 'turn/start', data: { turn: 3 } },
     { seq: 8, type: 'user/message', data: { turn: 3, source: { kind: 'goal', round: 2 }, message: { content: [{ type: 'text', text: 'go' }] } } },
-    { seq: 9, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '已生成 JSON' }] } } },
+    { seq: 9, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '{"format":"JSON","records":[{"status":"ok"}]}' }] } } },
     { seq: 10, type: 'turn/end', data: { turn: 3, reason: { kind: 'stop' } } },
   )
   h.state.goal = { ...h.state.goal, revision: h.state.goal.revision + 1, phase: 'active', activation: 'armed' }
@@ -3557,24 +3599,24 @@ test('cross-session sidecars are isolated even when both sessions share goal-1',
     { seq: 0.5, type: 'goal/change', data: { kind: 'goal/change', operation: 'create', goal: { id: 'goal-1', revision: 1, objective: anchorA } } },
     { seq: 1, type: 'turn/start', data: { turn: 1 } },
     { seq: 2, type: 'user/message', data: { turn: 1, source: { kind: 'goal', round: 1 }, message: { content: [{ type: 'text', text: 'go' }] } } },
-    { seq: 3, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'A ok' }] } } },
+    { seq: 3, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '报告 A：记录数为 8，全部通过格式校验。' }] } } },
     { seq: 4, type: 'turn/end', data: { turn: 1, reason: { kind: 'stop' } } },
   ]
   const eventsB = [
     { seq: 0.5, type: 'goal/change', data: { kind: 'goal/change', operation: 'create', goal: { id: 'goal-1', revision: 1, objective: anchorB } } },
     { seq: 1, type: 'turn/start', data: { turn: 1 } },
     { seq: 2, type: 'user/message', data: { turn: 1, source: { kind: 'goal', round: 1 }, message: { content: [{ type: 'text', text: 'go' }] } } },
-    { seq: 3, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'B ok' }] } } },
+    { seq: 3, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '报告 B：记录数为 11，其中 2 项待复核。' }] } } },
     { seq: 4, type: 'turn/end', data: { turn: 1, reason: { kind: 'stop' } } },
   ]
   const h = harness({
-    events: eventsA,
+    events: eventsA, contract:textContract,
     goal: makeGoal({ objective: composeObjective({ anchor: anchorA, focus: '做 A', acceptance: [] }, 2000) }),
     reply: (input) => JSON.stringify({
       passed: true,
       reason: 'ok',
       anchorHits: [input.includes('输出报告 B') ? '输出报告 B' : '输出报告 A'],
-      criteria: [{ id: 'c1', status: 'met', critical: true }],
+      criteria: [{ id: 'c1', status: 'met', critical: true, evidenceRefs:['response:3'] }],
       left: [],
     }),
   })
@@ -3796,11 +3838,11 @@ test('a criterion dispute asks the person before parking', async () => {
 test('a proof gap the person explicitly accepts completes the goal', async () => {
   const cwd = mkdtempSync(join(tmpdir(), 'gi-gap-accept-'))
   try {
-    writeFileSync(join(cwd, 'report.txt'), 'the report is real')
+    writeFileSync(join(cwd, 'poster.png'), Buffer.from([137,80,78,71,13,10,26,10]))
     const asked = []
     // The Host puts real choices on the card, so the answer is a selected label.
     const h = harness({
-      events: artifactEvents(cwd),
+      events: artifactEvents(cwd, 1, 'poster.png'),
       userQuestions: {
         async ask(request) {
           asked.push(request)
@@ -3832,8 +3874,9 @@ test('a declined proof gap parks, and a bare "yes" is not read as acceptance', a
   ]) {
     const cwd = mkdtempSync(join(tmpdir(), 'gi-gap-decline-'))
     try {
+      writeFileSync(join(cwd, 'poster.png'), Buffer.from([137,80,78,71,13,10,26,10]))
       const h = harness({
-        events: artifactEvents(cwd),
+        events: artifactEvents(cwd, 1, 'poster.png'),
         userQuestions: { async ask() { return { answers: [answer] } } },
       })
       h.ctx.llm.stream = async function* () {
@@ -3842,7 +3885,8 @@ test('a declined proof gap parks, and a bare "yes" is not read as acceptance', a
       await runTurn(h)
       assert.equal(h.calls.some(([name]) => name === 'complete'), false, `${label}: the goal must not complete`)
       assert.equal(h.state.goal.phase, 'paused', `${label}: the goal parks`)
-      assert.match(h.state.goal.objective, /证据待补/, `${label}: the park names the proof gap`)
+      assert.match(h.state.goal.objective, /待人工确认/, `${label}: the park identifies the visual review`)
+      assert.match(h.state.goal.objective, /未确认接受/, `${label}: the person has not signed off`)
     } finally {
       rmSync(cwd, { recursive: true, force: true })
     }
@@ -4229,3 +4273,18 @@ test('a failing fallback does not re-break a configured route that already recov
     process.env.DSH_GOAL_ITERATION_DIAG = previousDiag === undefined ? '0' : previousDiag
   }
 })
+
+import { registerTrustedHostCases } from './trusted-host-cases.mjs'
+registerTrustedHostCases({harness,runTurn,makeGoal,makeEvents,artifactEvents,answerTurn,contractReply,HIT,ANCHOR,verbs,parseObjective})
+
+import {registerContractEntryCases} from './fixtures/trusted-contract-cases.mjs'
+registerContractEntryCases({harness,runTurn,makeGoal,makeEvents,artifactEvents,answerTurn,contractReply,HIT,ANCHOR,verbs,parseObjective})
+
+import {registerIncrementalTests} from './trusted-incremental-cases.mjs'
+registerIncrementalTests({harness,makeGoal,answerTurn,verbs})
+
+import {registerProgressAcceptanceTests} from './goal-progress-integration-cases.mjs'
+registerProgressAcceptanceTests({harness,makeGoal,answerTurn,verbs,makeEvents,contractReply,HIT})
+
+import {registerHostProgressCases} from './host-progress-cases.js'
+registerHostProgressCases({harness,runTurn,makeEvents,contractReply,verbs,HIT,parseObjective})

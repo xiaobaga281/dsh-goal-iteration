@@ -76,14 +76,19 @@ test('answers are trimmed to the model-facing fields and skips are recognisable'
 })
 
 test('only an explicit acceptance waives a proof gap', () => {
-  assert.equal(answersAccept([{ id: 'q', selected: ['接受当前产物'] }]), true)
-  assert.equal(answersAccept([{ id: 'q', selected: [], custom: '确认没问题' }]), true)
-  assert.equal(answersAccept([{ id: 'q', selected: [] }]), false, 'a skip is not an acceptance')
-  assert.equal(answersAccept([{ id: 'q', selected: [], custom: '不接受，重做' }]), false)
-  assert.equal(answersAccept([{ id: 'q', selected: [], custom: '可以，但图片还要改' }]), false, 'an approval with a change request is not an acceptance')
-  assert.equal(answersAccept([{ id: 'q', selected: [], custom: '请补充第三页' }]), false)
-  assert.equal(answersAccept([{ id: 'q', selected: [], custom: 'ok but fix the chart' }]), false)
-  assert.equal(answersAccept([{ id: 'q', selected: [], custom: 'Yes, however the second page is missing' }]), false)
+  assert.equal(answersAccept([{ id: 'evidence-gap', selected: ['接受当前产物'] }]), true)
+  assert.equal(answersAccept([{ id: 'evidence-gap', selected: [], custom: '确认没问题' }]), true)
+  assert.equal(answersAccept([{ id: 'evidence-gap', selected: [] }]), false, 'a skip is not an acceptance')
+  assert.equal(answersAccept([{ id: 'evidence-gap', selected: [], custom: '不接受，重做' }]), false)
+  assert.equal(answersAccept([{ id: 'evidence-gap', selected: [], custom: '可以，但图片还要改' }]), false, 'an approval with a change request is not an acceptance')
+  assert.equal(answersAccept([{ id: 'evidence-gap', selected: [], custom: '请补充第三页' }]), false)
+  assert.equal(answersAccept([{ id: 'evidence-gap', selected: [], custom: 'ok but fix the chart' }]), false)
+  assert.equal(answersAccept([{ id: 'evidence-gap', selected: [], custom: 'Yes, however the second page is missing' }]), false)
+  for (const custom of ['不能接受','Not OK','I do not accept the result','等我确认后再说','请确认一下','可以让我先看看吗？','我只接受第一张','OK to proceed?']) {
+    assert.equal(answersAccept([{id:'evidence-gap', custom}]), false, custom)
+  }
+  assert.equal(answersAccept([{id:'other-gap', custom:'确认没问题'}]), false, 'a different card cannot waive this gap')
+  assert.equal(answersAccept([{id:'evidence-gap', selected:['接受当前产物，完成目标'], custom:'等我再看一眼'}]), false)
 })
 
 test('ask outcomes become one readable phrase', () => {

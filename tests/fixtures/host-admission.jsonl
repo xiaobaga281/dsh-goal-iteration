@@ -1,0 +1,13 @@
+{"seq":1,"time":1,"type":"goal/change","data":{"kind":"goal/change","version":1,"operation":"create","goal":{"id":"qa-goal","revision":1,"objective":"写出一句可核对的摘要。","phase":"active","maxGoalRounds":4},"roundsStarted":0,"createdAt":1,"updatedAt":1}}
+{"seq":2,"time":2,"type":"turn/start","data":{"turn":1}}
+{"seq":3,"time":3,"type":"user/message","data":{"turn":1,"role":"user","id":"u1","source":{"kind":"goal","goalId":"qa-goal","round":1,"revision":1},"content":[{"type":"text","text":"第1轮继续核对。"}]}}
+{"seq":4,"time":4,"type":"assistant/message","data":{"turn":1,"step":1,"message":{"id":"a1","role":"assistant","content":[{"type":"text","text":"还缺摘要。"}]}}}
+{"seq":5,"time":5,"type":"turn/end","data":{"turn":1,"reason":{"kind":"completed"}}}
+{"seq":6,"time":6,"type":"goal/change","data":{"kind":"goal/change","version":1,"operation":"edit","goal":{"id":"qa-goal","revision":2,"objective":"【锚点】\n写出一句可核对的摘要。\n\n【上轮遗留】\n1. 缺摘要\n\n【本轮焦点】\n写出摘要。","phase":"active","maxGoalRounds":4},"roundsStarted":1,"createdAt":1,"updatedAt":6}}
+{"seq":7,"time":7,"type":"goal/change","data":{"kind":"goal/change","version":1,"operation":"pause","goal":{"id":"qa-goal","revision":3,"objective":"【锚点】\n写出一句可核对的摘要。\n\n【上轮遗留】\n1. 缺摘要\n\n【本轮焦点】\n写出摘要。","phase":"paused","maxGoalRounds":4},"roundsStarted":1,"createdAt":1,"updatedAt":7}}
+{"seq":8,"time":8,"type":"goal/change","data":{"kind":"goal/change","version":1,"operation":"resume","goal":{"id":"qa-goal","revision":4,"objective":"【锚点】\n写出一句可核对的摘要。\n\n【上轮遗留】\n1. 缺摘要\n\n【本轮焦点】\n写出摘要。","phase":"active","maxGoalRounds":4},"roundsStarted":1,"createdAt":1,"updatedAt":8}}
+{"seq":9,"time":9,"type":"turn/start","data":{"turn":2}}
+{"seq":10,"time":10,"type":"user/message","data":{"turn":2,"role":"user","id":"u2","source":{"kind":"goal","goalId":"qa-goal","round":2,"revision":4},"content":[{"type":"text","text":"第2轮继续核对。"}]}}
+{"seq":11,"time":11,"type":"assistant/message","data":{"turn":2,"step":1,"message":{"id":"a2","role":"assistant","content":[{"type":"text","text":"摘要：本回放核对暂停、恢复和收工。"}]}}}
+{"seq":12,"time":12,"type":"turn/end","data":{"turn":2,"reason":{"kind":"completed"}}}
+{"seq":13,"time":13,"type":"goal/change","data":{"kind":"goal/change","version":1,"operation":"complete","goal":{"id":"qa-goal","revision":5,"objective":"【锚点】\n写出一句可核对的摘要。\n\n【上轮遗留】\n1. 缺摘要\n\n【本轮焦点】\n写出摘要。","phase":"complete","maxGoalRounds":4},"roundsStarted":2,"createdAt":1,"updatedAt":13}}

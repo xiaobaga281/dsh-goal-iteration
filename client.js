@@ -634,13 +634,13 @@ window.__ModuleLoader__.load({
      */
     const resolveRow = (phase, landed, newest, roundsStarted, iterated = roundsStarted >= 2, verdictKind = '') => {
       if (!newest) {
-        if (verdictKind === 'stopped' || verdictKind === 'contract' || verdictKind === 'broken') return 'paused'
+        if (isParkedVerdict(verdictKind)) return 'paused'
         return landed ? 'done' : 'none'
       }
       if (phase === 'complete') {
         return iterated ? 'complete' : 'noop'
       }
-      if (verdictKind === 'stopped' || verdictKind === 'contract' || verdictKind === 'broken') {
+      if (isParkedVerdict(verdictKind)) {
         return phase === 'blocked' ? 'blocked' : 'paused'
       }
       if (landed) return 'done'
@@ -648,6 +648,8 @@ window.__ModuleLoader__.load({
       if (phase === 'blocked') return 'blocked'
       return 'iterating'
     }
+
+    const isParkedVerdict = (kind) => kind === 'stopped' || kind === 'contract' || kind === 'broken'
 
     /**
      * The round a turn ran in a goal this session has already moved past. The
@@ -686,11 +688,12 @@ window.__ModuleLoader__.load({
      * How an archived round is spoken for. Its own goal's phase is gone — the
      * phase on screen belongs to a goal the person has since left — so the words
      * come from the round's own facts: a passing verdict covered this round, a
-     * landed rewrite was an iteration, and anything else is just a goal this
-     * session has left behind.
+     * parking verdict still records a stop, and only an ordinary landed
+     * rewrite was an iteration. Other rows are neutral archive markers.
      */
     const archivedKind = (round, verdict) => {
       if (verdict !== null && verdict !== undefined && verdict.kind === 'passed') return 'complete'
+      if (isParkedVerdict(verdict?.kind)) return 'paused'
       if (round.landed === true && verdict !== null && verdict !== undefined) return 'done'
       return 'archived'
     }
@@ -962,9 +965,9 @@ window.__ModuleLoader__.load({
       // person — is what stopped it. It is computed before the row's name because
       // a `role=button` row's children are presentational: a sentence that is not
       // part of `aria-label` is never spoken at all.
-      const why = !archived && kind === 'paused' && verdict?.kind === 'broken'
+      const why = kind === 'paused' && verdict?.kind === 'broken'
         ? t('label.error')
-        : (!archived && kind === 'paused' && verdict?.kind === 'contract' ? t('label.contractInvalid') : '')
+        : (kind === 'paused' && verdict?.kind === 'contract' ? t('label.contractInvalid') : '')
       const displayRounds = hasInitial ? rowStarted + 1 : rowStarted
       const sub = kind === 'complete' && Number.isFinite(displayRounds) && displayRounds >= 2
         ? t('label.finishedRounds').replace('{rounds}', String(displayRounds))

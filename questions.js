@@ -110,6 +110,7 @@ export function normalizeAskAnswers(value) {
     const custom = typeof item.custom === 'string' ? item.custom.trim() : ''
     if (custom !== '') {
       answer.custom = custom.slice(0, 2000)
+      if (custom.length > 2000) answer.customTruncated = true
     }
     answers.push(answer)
   }
@@ -251,21 +252,32 @@ export function questionFromEvidenceGap(gate, label = '') {
   return `${label === '' ? '目标已达成' : label}，但 Host 无法自动核验以下证据：${detail === '' ? '产物证据不足' : detail}。请确认是否接受当前产物，或说明还需要补充什么？`.slice(0, 1000)
 }
 
-/** Whether an answer batch explicitly accepts/confirms the visual evidence. */
-export function answersAccept(answers) {
-  const texts = []
-  for (const item of Array.isArray(answers) ? answers : []) {
-    for (const choice of item.selected ?? []) texts.push(String(choice))
-    if (typeof item.custom === 'string') texts.push(item.custom)
-  }
-  const joined = texts.join(' ').trim()
-  if (joined === '') return false
-  // Any objection or change request outweighs an approval elsewhere in the
-  // answer: “可以，但图片还要改” agrees to the look and still wants work.
-  if (/不(?:接受|确认|同意|行|满意)|拒绝|不行|重做|再改|还要改|需要改|要改|改成|修复|有误|补充|先停|等等|暂不|但是|但|不过|然而|可是|只是|\bbut\b|\bhowever\b|\bfix\b|\bchange\b|\brework\b/i.test(joined)) {
-    return false
-  }
-  return /(?:确认|接受|认可|同意|没问题|可以|通过|approve|confirm|accept|lgtm|ok)/i.test(joined)
+/**
+ * This decision waives proof and completes a goal. Recognize a short list of
+ * entire affirmative statements, never the presence/absence of a substring.
+ * Chat needs an explicit object; the question card itself supplies that scope.
+ */
+export function isExplicitArtifactAcceptance(value, { context = 'card' } = {}) {
+  if (typeof value !== 'string' || value.length > 200) return false
+  const t = value.normalize('NFKC').trim().replace(/[.!。！]+$/u, '').trim()
+  if (!t || /[?？\r\n]/u.test(t)) return false
+  if (/^(?:我(?:已|已经)?|本人)?(?:确认接受|同意接受|接受|认可)(?:当前|本次|这份|这些|该)(?:全部|所有)?(?:产物|交付物|成品|结果)(?:[,，、 ]*(?:可以|同意)?(?:完成目标|收工|结束目标))?$/u.test(t)) return true
+  if (/^(?:海报|图像|图片|图表|画面|成品)(?:我)?(?:已|已经)?(?:看过|看了|核验过)[,， ]*(?:视觉效果|效果|排版)?(?:确认通过|确认无误|没有问题|没问题)$/u.test(t)) return true
+  if (/^(?:i (?:explicitly )?accept (?:the|these|this) (?:current )?(?:deliverables?|artifacts?|results?)|i approve (?:the|this) (?:current )?(?:deliverable|artifact|result))$/i.test(t)) return true
+  return context === 'card' && /^(?:确认没问题|确认无误|确认接受|接受|同意接受|验收通过|我同意|我接受|i accept|i approve|approved)$/i.test(t)
+}
+
+/** A malformed reply, mixed decision or freeform condition is not consent. */
+export function answersAccept(answers, { questionId = 'evidence-gap' } = {}) {
+  if (!Array.isArray(answers) || answers.length !== 1) return false
+  const answer = answers[0]
+  if (answer?.id !== questionId || answer.customTruncated === true) return false
+  const choices = answer.selected ?? []
+  if (!Array.isArray(choices) || choices.length > 1) return false
+  const custom = typeof answer.custom === 'string' ? answer.custom.trim() : ''
+  if (choices.length === 1 && !isExplicitArtifactAcceptance(choices[0], { context: 'chat' })) return false
+  if (custom !== '' && !isExplicitArtifactAcceptance(custom)) return false
+  return choices.length === 1 || custom !== ''
 }
 
 /**
