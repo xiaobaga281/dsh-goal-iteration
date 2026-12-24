@@ -430,8 +430,12 @@ window.__ModuleLoader__.load({
      * `remote.session.modelCatalog()`. Read it defensively: a bundle that
      * cannot reach it degrades to typed ids rather than hiding the page, and
      * the row in the conversation flow never depends on it.
+     *
+     * Associated service names use `remote:<name>` since DSH 0.4.0-alpha.1
+     * and `remote.<name>` before that. Both spellings are read through
+     * `ctx.get` — without the inject requirement — so neither is a hard
+     * dependency and the old hosts stay reachable.
      */
-    let remoteApi = null
     let pluginCtx = null
 
     /**
@@ -459,23 +463,32 @@ window.__ModuleLoader__.load({
       broken: { label: 'label.verdict.broken', tone: 'bad' },
     }
 
+    /** Read one optional Remote namespace through both Cordis key spellings. */
+    const remoteNamespace = (name) => {
+      if (pluginCtx === null || typeof pluginCtx.get !== 'function') return undefined
+      for (const key of [`remote:${name}`, `remote.${name}`]) {
+        try {
+          const service = pluginCtx.get(key)
+          if (service !== undefined && service !== null) return service
+        } catch { /* the host does not register this namespace */ }
+      }
+      return undefined
+    }
+
     /**
      * A loader for the Host model catalog, or undefined when this bundle
-     * cannot reach one. `remote.models` is deliberately not named in `inject`:
-     * a 0.2.x Host has no such service, and a required dependency would keep
-     * this whole client from loading there. `ctx.get` reads a service without
-     * the inject requirement; the old session method stays as the fallback.
+     * cannot reach one. The namespaces are optional: a host without them
+     * simply stays on typed ids, and `ctx.get` reads a service without the
+     * inject requirement.
      */
     const catalogApi = () => {
       try {
-        const models = pluginCtx !== null && typeof pluginCtx.get === 'function'
-          ? pluginCtx.get('remote.models')
-          : undefined
-        if (models !== undefined && models !== null && typeof models.catalog === 'function') {
+        const models = remoteNamespace('models')
+        if (models !== undefined && typeof models.catalog === 'function') {
           return () => models.catalog()
         }
-        const session = remoteApi?.session
-        if (session !== undefined && session !== null && typeof session.modelCatalog === 'function') {
+        const session = remoteNamespace('session')
+        if (session !== undefined && typeof session.modelCatalog === 'function') {
           return () => session.modelCatalog()
         }
         return undefined
@@ -1363,17 +1376,16 @@ window.__ModuleLoader__.load({
     })
 
     return {
-      // `remote.session` is the legacy path to the Host model catalog (it is a
-      // real cordis service, so it must be named here for the fallback).
-      // `remote.models` is read via `ctx.get` instead of `inject` because the
-      // namespace does not exist on 0.2.x Hosts and a required dependency would
-      // stop this client from loading there.
-      inject: ['uiConversation', 'slots', 'locale', 'remote', 'remote.session'],
+      // Only stable base services are required. The model catalog's
+      // `remote:<namespace>` (DSH 0.4.0-alpha.1+) and `remote.<namespace>`
+      // (older) service names are read lazily through `ctx.get` by
+      // catalogApi, so a missing namespace or a host on either side of the
+      // separator rename cannot stop this client from loading.
+      inject: ['uiConversation', 'slots', 'locale', 'remote'],
       apply(ctx) {
         // Read defensively: the row in the conversation flow must survive a
-        // browser bundle where the session remote is not mounted.
+        // browser bundle where the model catalog namespace is not mounted.
         pluginCtx = ctx
-        try { remoteApi = ctx.remote ?? null } catch { remoteApi = null }
         ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'goal-iteration: dictionaries')
         ctx.effect(installStyle, 'goal-iteration: stylesheet')
 

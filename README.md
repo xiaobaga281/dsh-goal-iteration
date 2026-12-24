@@ -6,6 +6,10 @@
 
 ## 最近更新
 
+**2.37.0**
+
+适配 DSH 0.4.0-alpha.1：模型目录读取同时兼容新服务名与旧写法，设置页不会因宿主升级而丢掉模型选择；轮次记录的注销同时支持新旧宿主，重载后不会留下重复注册。已用真实 0.4 宿主规则核对目标折叠结果，界面样式与动画不变。见 [CHANGELOG.md](CHANGELOG.md) 与 [project.md](project.md)。
+
 **2.36.1**
 
 人工暂停或改变权限后，旧审计不能继续发新的模型请求。同一组焦点有一份证据暂时不可读，之后重复查看原来的结果不会被重新算作进展；同一版本同一工作表的分段核验可以拼合，但漏一格也不算完成。坏 JSON 和未经授权的读取分开处理，敏感字段不再作为读回凭证。异常合同会有限重试，不能因格式错误丢掉阻塞问题。见 [项目志中的问题与修复](project.md)。
@@ -276,17 +280,19 @@ npm run replay  # node tools/replay.mjs tests/fixtures/stream-park-resume.jsonl�
 
 **2.34.6 的历史基线：**349 条（2.34.0 在 2.33.0 的 300 条上新增 31 条，其中本轮 7 条；2.34.1 新增 2 条；2.34.2 新增 3 条；2.34.3 新增 3 条；2.34.4 新增 5 条；2.34.5 新增 2 条；2.34.6 新增 3 条；逐文件 `node` 实测：`logic` 94 / `artifacts` 53 / `host` 11 / `verdict` 114 / `projection` 25 / `client` 39 / `questions` 13，全部通过 / 0 失败）：前一轮 24 条覆盖真实宿主事件形状的 shell 退出标记、callId 证据关联与密钥过滤、PTC `tool/ptc-dispatch` 结果、CAS 跳过交回轮次、`enabled:false` 完整停用、提问优先的四个出口（合同歧义先问、判据异议先问、理由里的疑问先问、未回答则停车并写明）、证据缺口被明确接受后完成、拒绝或含糊回答则停车、旧宿主忽略 `timeoutMs` 时超时仍按「问过没答」处理、`questions.js` / `sidecar.js` 的单元测试、停车出口结构断言（`ctx.goals.pause` 只出现一处且位于 `parkGoal` 内）；本轮 7 条覆盖判决 `question` 字段的提示词与归一化、显式 `question` 优先与收紧的启发式回退、合同歧义 `options` 的提示词／保留／拒绝坏形状／映射进问题卡、`askUserMax` 默认 3（loader schema 与 `resolveConfig` 两处）、合同歧义与判据异议共用 `questionParkVerdict` 的结构断言，以及 blocking 歧义按独立问题卡提问的端到端用例：`logic` 纯函数（含 2.31 新增：非首轮 `/goal` 不劫持旧聊天、多轮回指续写与 `findHumanMessagesAfter`、证据尾优先截断与 PTC 采集、`citedPaths` 排除中文引号/方括号、`nextFocus.criterionIds` 多条款合并、`contractAcceptance` 实时状态标记、大条款产物改动且账本缩减时的停滞豁免，以及原有全套六段式/锚点/合同/门禁/回归/停滞测试）、`artifacts` 产物审计（含 2.31 新增：`str_replace_editor(view)` 归读、写入后执行校验脚本回读与非零退出拒绝、裸中文文件名识别、`.pptx`/`.xlsx` OOXML 解析与自闭合 XML 标签容错、显式删除临时脚本解绑 `relevant`、`workspaceChangedFiles` 静默脚本追踪、`readArtifactSlice` 行号与关键词定位、`visionCapable` / `officeRenderCapable` 视觉读取通过门，以及原有全套写入/回读/stale/missing/DOCX/sidecar 测试）、`host` 装配与守卫、`verdict` 判决全分支（含 2.31 新增：合同阻塞歧义澄清解死锁、人工 `/goal edit` 锚点同步、closure 合同与引文防穿透、`runMaintenance` 中止信号联动、主验证器 `max-tokens` 8192 扩容重试、未通过理由缺失路径不误报、多模态图片与 `officeKit` PDF/PPTX 视觉渲染端到端链路、大文档与单页超大 PDF 自动降级、不支持图片格式防空转收口、路由回退重建 `toolkit`，以及原有全套回退/收口/合同/回归/停滞测试）、`projection` 投影（含 480 字判决上限、显式 200 上限及合同/证据停车归一化验证）、`client` 浏览器半契约（含 2.32.1 新增：历史静态行 `data-settled` 防重播、实时多状态双层节点与手风琴抽屉开关卸载、纯 GPU 样式校验，及两轮 `create_goal` 完成行 `共 2 轮` 副标题、暂停/故障行 `目标已暂停` 与 `create_goal` 首轮暂停展示验证）。2.33.0 新增覆盖：`active+disarmed` 守卫与破轮末停车、`parseObjective` 严格模式与锚点内标记、清单上限只裁摘录 / 忽略目录收窄 / 跨轮删除、密钥正则与 diff/证据/摘录统一过滤、截断判决 8192 扩容、工具循环超时不计入路由熔断、`size+mtime` 哈希复用、OOXML 线性预剪、100 条上限与 `CONTRACT_TOO_MANY`、账本溢出保留、锚点超预算停车、不可信数据围栏、显式人工确认与仅 image、`previous` 历史行、目录载荷形状校验、`quoteAnchor` 同页与最小长度、manifest `.bak` 与行寻址。2.34.2 新增覆盖：合同校验失败回喂问题后同路由重试一次并成功、连续两次不合格按 `contract` 判决停车并给出可读理由、`buildContractInput` 的问题反馈块，以及 `contract` 判决词的往返与投影。2.34.3 新增覆盖：问题卡回答作为显式「用户已确认」块传入重立合同、重立合同重复已答 blocking 歧义会被识别并回喂纠正、模型两次都重复时删掉该已解决歧义继续验证，以及真正的新阻塞歧义不被误删。2.34.4 新增覆盖：确认随合同版本保存并在验收输入中展示、阻塞歧义上限 3 条校验、回答后出现的新阻塞歧义在同一轮追问、部分作答（留空）不重复追问并正确提示「你未回答的歧义仍待确认」、补合同（contractGap）补出的阻塞歧义先走问答卡；同时已答问题被模型降级为非阻塞歧义也会在兜底时清掉。2.34.5 新增覆盖：回答合同歧义不消耗唯一一次补合同机会（合同显式 `gapRepairs` 计数）、合同问答中途第二次生成失败时停车目标与磁盘合同仍保留第一条已答确认；并扩展问答卡空批次/全空白答案按跳过处理、`normalizeAskAnswers` 裁剪空白答案的断言。2.34.6 新增覆盖：`create_goal` 审计期显示「目标自迭代」并落地保留、目标轮运行时不出行且轮末审计开始后出行、以及按真实会话事件回放的 round 0 在 goal round 1 打开后仍命中并显示「目标已迭代」。
 
+**2.37.0 实测：** 456/456 个具名测试通过，0 跳过；新增客户端服务名双拼写与新旧宿主轮次记录注销覆盖，且在真实 `0.4.0-alpha.1` 宿主上通过目标规则交叉校验。未调用在线模型或重启桌面宿主。
+
 **2.36.1 实测：** 453/453 个具名测试通过，0 跳过；注册辅助模块不再单独计数。未调用在线模型或重启桌面宿主。
 
 **2.36.0 实测：** 443/443 通过，0 跳过：440 个具名测试，加 3 个注册模块加载检查。用同一合成任务验证了：四个明确字段只达三个时可继续，全部符合且当轮凭据销账后才完成；仅一项符合而模型持续误报全过时，第二轮复核仍不变就暂停。这里测试的是实际插件入口和隔离宿主，不是桌面实机或在线模型效果。
 
 **2.35.0 冻结基线：** Node 报告 401/401 通过、0 失败（399 个具名测试，另有 2 个注册模块的自动加载检查）。DSH rc.4 官方规则的离线回放中，13 个合法事件前缀均与插件一致；故意使用过期 revision 的对照被宿主拒绝。未调用在线模型。
 
-**如何复核：** `npm test` 自动发现当前测试，`npm run replay` 是对话流展示回放。`npm run replay:host` 要求可解析官方 `@deepseek-ai/dsh-goal@0.3.0-rc.4`，用合法事件序列逐步比较宿主与插件的目标身份、轮数和阶段；缺少宿主时明确不通过。它不启动桌面 DSH，也不会调用在线模型。
+**如何复核：** `npm test` 自动发现当前测试，`npm run replay` 是对话流展示回放。`npm run replay:host` 要求可解析已核实的官方 `@deepseek-ai/dsh-goal`（0.3.0-rc.4 或 0.4.0-alpha.1），用合法事件序列逐步比较宿主与插件的目标身份、轮数和阶段；缺少宿主时明确不通过。它不启动桌面 DSH，也不会调用在线模型。
 
 ## 兼容
 
-`engines.dsh: ">=0.3.0-rc.2 <0.5.0"`——覆盖 0.3 的 RC 系列到 0.4 系列。本插件依赖的宿主能力（按 agent 注册的提示段、`sessionProjections`、`goals.edit` 的 `maxGoalRounds`、`agent/created` 载荷、`userQuestions`）已在 `0.3.0-rc.2` 上核实，市场与插件管理器的新装 / 升级不会再被 `incompatible-version` 拦下；0.4 系列尚未逐项核实。
+`engines.dsh: ">=0.3.0-rc.2 <0.5.0"`——覆盖 0.3 的 RC 系列到 0.4 系列。本插件依赖的宿主能力（按 agent 注册的提示段、`sessionProjections`、`goals.edit` 的 `maxGoalRounds`、`agent/created` 载荷、`userQuestions`）已在 `0.3.0-rc.2` 上核实，市场与插件管理器的新装 / 升级不会再被 `incompatible-version` 拦下；0.4.0-alpha.1 已核实。
 
 宿主包（`@deepseek-ai/dsh-llm`、`@deepseek-ai/cosmokit`、`@deepseek-ai/schemastery`）会从 CLI 入口、Electron `resourcesPath`、`process.execPath` 旁的安装目录和 profile 依次解析；**headless 不再需要手动设置 `DSH_INSTALL_DIR`**。只有宿主安装路径完全不在这些锚点里时，才用 `DSH_INSTALL_DIR` 显式兜底。
 

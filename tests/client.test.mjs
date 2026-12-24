@@ -127,10 +127,10 @@ function context(remote = null) {
   }
   if (remote !== null) ctx.remote = remote
   // Cordis `ctx.get` reads a service without the `inject` requirement; the
-  // client uses it for the optional `remote.models` namespace.
+  // client probes both spellings of the optional Remote namespace.
   ctx.get = (name) => {
-    if (name === 'remote.models') return remote?.models
-    if (name === 'remote.session') return remote?.session
+    if (name === 'remote:models' || name === 'remote.models') return remote?.models
+    if (name === 'remote:session' || name === 'remote.session') return remote?.session
     return undefined
   }
   return { captured, ctx }
@@ -173,7 +173,8 @@ const rowComponent = (captured) => captured.slots
 
 test('bundle exports inject/apply and installs one stylesheet', () => {
   const { exported, elements } = load()
-  assert.deepEqual(json(exported.inject), ['uiConversation', 'slots', 'locale', 'remote', 'remote.session'])
+  assert.deepEqual(json(exported.inject), ['uiConversation', 'slots', 'locale', 'remote'])
+  assert.equal(json(exported.inject).some((name) => name.includes(':') || name.includes('remote.')), false, 'no associated Remote key is a required inject dependency')
   assert.equal(typeof exported.apply, 'function')
 
   const { ctx, captured } = context()
@@ -732,6 +733,31 @@ test('the models namespace is preferred over the legacy session catalog', async 
   assert.equal(selects.length, 3, 'the current models namespace drives the pickers')
   assert.equal(modelsCalls, 1)
   assert.equal(sessionCalls, 0, 'the legacy method is not called when models exists')
+})
+
+test('the colon Remote namespace key is tried before the legacy dot key', async () => {
+  const groups = [{ id: 'workbuddy', name: 'WorkBuddy', models: [{ id: 'deepseek-v4', name: 'DeepSeek-V4.1-Flash' }] }]
+  const seen = []
+  const loaded = load()
+  const { ctx, captured } = context(null)
+  // Simulate a host where only the legacy dot spelling exists: the client
+  // must first try the canonical 0.4 name, then fall back to the dot name.
+  ctx.get = (name) => {
+    seen.push(name)
+    if (name === 'remote.models') return { catalog: async () => ({ ok: true, value: { groups, failures: [] } }) }
+    return undefined
+  }
+  loaded.exported.apply(ctx)
+  const [, view] = captured.slots.find(([name]) => name === 'plugins.row.config')
+  const form = formFace({ provider: '', model: '', maxRounds: 8 }, [])
+  const page = { view: 'page', form, t: translator(captured.locales[0][1].zh) }
+  loaded.render(view.component, page)
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  let node = loaded.render(view.component, page)
+  pick(node, (element) => element.type === 'select')[0].props.onChange({ target: { value: 'custom' } })
+  node = loaded.render(view.component, page)
+  assert.equal(pick(node, (element) => element.type === 'select').length, 3)
+  assert.deepEqual(seen.slice(0, 2), ['remote:models', 'remote.models'], 'colon key first, legacy dot key second')
 })
 
 test('an older Host with only session.modelCatalog still gets pickers', async () => {

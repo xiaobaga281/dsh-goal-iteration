@@ -469,7 +469,7 @@ function withContractCriteria(text) {
 }
 
 /** A fake Host: one agent, one goal, one verifier answer. */
-function harness({ goal = goalOf(), events = [], projection, reply, config = {} } = {}) {
+function harness({ goal = goalOf(), events = [], projection, reply, config = {}, legacyProjection = false } = {}) {
   // Every fixture reuses goal-1 and one temp home, so a contract or a round
   // state left behind by an earlier test would decide this one's verdict.
   for (const kind of ['goal-iteration-contracts', 'goal-iteration-anchors', 'goal-iteration-rounds']) {
@@ -494,10 +494,13 @@ function harness({ goal = goalOf(), events = [], projection, reply, config = {} 
   const session = { id: 's1', snapshotEvents: () => state.events ?? events }
   const agent = { session, status: 'idle' }
   let definition
+  let disposedHandles = 0
+  let calledRegistration = 0
+  const effectDisposers = []
   const ctx = {
     logger: { warn: () => {} },
     inject(_names, cb) { cb({ agentDefaultModel: undefined, effect() {} }) },
-    effect(fn) { const dispose = fn(); return () => { if (typeof dispose === 'function') dispose() } },
+    effect(fn) { const dispose = fn(); if (typeof dispose === 'function') effectDisposers.push(dispose); return () => { if (typeof dispose === 'function') dispose() } },
     on(type, fn) { (listeners[type] ??= []).push(fn); return () => {} },
     systemPrompt: { section() { return () => {} } },
     tools: { guard() { return () => {} } },
@@ -526,13 +529,16 @@ function harness({ goal = goalOf(), events = [], projection, reply, config = {} 
     ctx.sessionProjections = {
       register(def) {
         definition = def
-        const handle = { stateOf: () => projection }
-        return Object.assign(() => {}, { then: (ok) => { ok(handle); return Promise.resolve() } })
+        const handle = legacyProjection
+          ? { stateOf: () => projection }
+          : { stateOf: () => projection, dispose: () => { disposedHandles += 1 } }
+        const callable = () => { calledRegistration += 1 }
+        return Object.assign(callable, { then: (ok) => { ok(handle); return Promise.resolve() } })
       },
     }
   }
   mod.apply(ctx, { provider: 'fake', model: 'fake', ...config })
-  return { calls, listeners, state, session, definition: () => definition }
+  return { calls, listeners, state, session, definition: () => definition, disposeEffects: () => { for (const dispose of effectDisposers) dispose() }, disposedHandles: () => disposedHandles, calledRegistration: () => calledRegistration }
 }
 
 /** Emit one event at the plugin, then let the async tail run. */
@@ -908,4 +914,24 @@ test('real timeline: create_goal round 0 lands and stays in the view after goal 
   // An event with nothing for the fold keeps the very same state object.
   const unchanged = foldRounds(state, { type: 'turn/end', data: { turn: 82, reason: { kind: 'completed' } } })
   assert.equal(unchanged, state)
+})
+
+test('the session projection registration is released through handle.dispose()', async () => {
+  const objective = composeObjective({ anchor: ANCHOR, focus: '先接上 3 个核心指标' }, 2000)
+  const projection = { goalId: GOAL, objective, roundsStarted: 1, turn: 9, rounds: [] }
+  const h = harness({ goal: goalOf({ objective, revision: 2 }), events: [], projection })
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  h.disposeEffects()
+  assert.equal(h.disposedHandles(), 1, 'handle.dispose() is the release path')
+  assert.equal(h.calledRegistration(), 0, 'the deprecated callable registration must not be called')
+})
+
+test('a legacy callable-only projection registration is still released on unload', async () => {
+  const objective = composeObjective({ anchor: ANCHOR, focus: '先接上 3 个核心指标' }, 2000)
+  const projection = { goalId: GOAL, objective, roundsStarted: 1, turn: 9, rounds: [] }
+  const h = harness({ goal: goalOf({ objective, revision: 2 }), events: [], projection, legacyProjection: true })
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  h.disposeEffects()
+  assert.equal(h.disposedHandles(), 0, 'the legacy handle has no dispose method')
+  assert.equal(h.calledRegistration(), 1, 'the callable effect disposer releases the old registration')
 })

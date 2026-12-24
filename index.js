@@ -1150,19 +1150,37 @@ export function apply(ctx, config) {
   let projection
   if (typeof ctx.sessionProjections?.register === 'function') {
     ctx.effect(() => {
-      const pending = ctx.sessionProjections.register(ROUND_PROJECTION)
       let live = true
+      let retained
+      /** Run one returned disposer or handle method, containing busy-link releases. */
+      const invoke = (fn, self) => {
+        try {
+          const disposal = fn.call(self)
+          if (disposal !== null && typeof disposal === 'object') void Promise.resolve(disposal).catch(() => {})
+        } catch { /* already released with the fiber */ }
+      }
+      const pending = ctx.sessionProjections.register(ROUND_PROJECTION)
+      const release = (handle) => {
+        if (handle !== undefined && handle !== null && typeof handle.dispose === 'function') invoke(handle.dispose, handle)
+        else if (typeof pending === 'function') invoke(pending, undefined)
+      }
+      // DSH 0.4 resolves to a ProjectionHandle carrying dispose(). Older hosts
+      // only expose the callable effect disposer returned by register(); keep
+      // both release paths so a reload cannot leave a duplicate registration.
       void Promise.resolve(pending).then(
-        (handle) => { if (live) projection = handle },
-        (error) => warn(`could not register the round projection: ${error?.message ?? error}`),
+        (handle) => {
+          retained = handle
+          if (live) projection = handle
+          else release(handle)
+        },
+        (error) => { if (live) warn(`could not register the round projection: ${error?.message ?? error}`) },
       )
       return () => {
         live = false
         projection = undefined
-        try {
-          const disposal = pending()
-          if (disposal !== null && typeof disposal === 'object') void Promise.resolve(disposal).catch(() => {})
-        } catch { /* already released with the fiber */ }
+        if (retained !== undefined) release(retained)
+        else if (typeof pending === 'function') invoke(pending, undefined)
+        retained = undefined
       }
     }, 'goal-iteration: round projection')
   }

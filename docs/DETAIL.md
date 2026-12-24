@@ -2,6 +2,10 @@
 
 面向维护者。README 讲机制，这里讲代码落点、时序和踩过的坑。宿主那套「目标 / 轮次 / 完成权」的完整流程另有专文：[FLOW.md](FLOW.md)——改任何跟轮次、位置、完成权有关的代码之前先读它。
 
+## 2.37.0：DSH 0.4 适配
+
+0.4.0-alpha.1 的 Cordis 关联服务键改为冒号（`remote:<namespace>`），gateway 用 `remote:models` 注册模型目录服务；客户端按 `remote:models` → `remote.models` 双拼写用 `ctx.get` 探测，`inject` 只留 `uiConversation`、`slots`、`locale`、`remote`，不把关联 namespace 写进必需依赖，旧宿主仍能回退到 `remote.session.modelCatalog()`。`sessionProjections.register` 在 0.4 返回可等待的 `ProjectionHandle`，异步 resolve 后以 `dispose()` 释放；旧宿主只返回可调用 disposer，插件两条释放路径都保留，重载后不会重复注册。其余使用的宿主/客户端契约（`GoalService` 调整后的 `goal/changed`、`agent.followup` 轮次驱动、`tools.guard`、`systemPrompt.section`、`sessions.flush`、`workspaceChanges`、`userQuestions.ask({ timeoutMs })`、`attachments.saveImages`、`officeKit.renderImages`、LLM 流块与消息构造、`dsh.client.inject` 五包清单、节点 `key` 稳定约束与 `conversation.chat.node` slot）均已按 0.4 源码核对，行为不变。
+
 ## 2.36.0：进展不是验收
 
 `progress-policy.js` 从原话里核对可选的有限声明；`progress-evidence.js` 从已授权、已读且版本一致的实际材料提取当前观察；`progress.js` 只判断同一焦点还能否推进。三者不为验证器新增工具权限。没有计划、来源不可信、范围或历史不连续时，使用原停滞判断。旧合同与没有本版进展信息的会话不需要迁移。
@@ -319,7 +323,7 @@ ctx.slots.inject('plugins.row.config', () => ctx.slots.register({
 - **路由是成对的**。「指定」模式在两个输入都非空之前禁用保存；切回「跟随」时两个字段一起 `unset`。
 - **模式是状态，不是推导**（draft 里单独存 `mode`，否则刚切到「指定」时 select 会跳回「跟随」）。
 - **volatile 字段必须标 `.volatile()`**，否则 `dsh-settings` 的 `describe()` 里 `volatileForm(schema) === undefined → return []`，页面只剩一句「当前无法读写这个插件的配置」。`provider` / `model` / `maxRounds` 是 volatile，保存后不重启插件，`plainConfig(config)` 每次调用重新解包。
-- **模型目录来自宿主**：DSH 0.3.0-rc.4 起是 `remote.models.catalog()`（`models` namespace）；更老的宿主是 `remote.session.modelCatalog()`。两者都回 `{ ok, value: { groups: [{ id, name, models: [{ id, name }] }] } }`。客户端用 `ctx.get('remote.models')` 读——不写进 `inject`，否则 0.2.x 宿主没有这个服务会让整页挂不上；拿不到就回退旧方法。写回去的是 `id`；手写 profile 可能只写了显示名，Host 侧 `canonicalProvider()` 会按 id 找、找不到按名字反查。
+- **模型目录来自宿主**：DSH 0.3.0-rc.4 起是 `remote.models.catalog()`（`models` namespace）；更老的宿主是 `remote.session.modelCatalog()`。两者都回 `{ ok, value: { groups: [{ id, name, models: [{ id, name }] }] } }`。客户端按 `remote:models` → `remote.models` 的先后用 `ctx.get` 读（0.4.0-alpha.1 的 Cordis 关联服务键是冒号，旧宿主是点号；`remote:session` → `remote.session` 的 `modelCatalog` 是更老的回退）——都不写进 `inject`，否则老宿主没有这个服务会让整页挂不上；拿不到才退回手填。写回去的是 `id`；手写 profile 可能只写了显示名，Host 侧 `canonicalProvider()` 会按 id 找、找不到按名字反查。
 - 目录里消失的路由/模型在下拉里**额外插一条** `xxx · 已不在目录中`，不静默替换。
 
 ## 状态与重启
@@ -337,7 +341,7 @@ ctx.slots.inject('plugins.row.config', () => ctx.slots.register({
 
 - 需要 `agents` / `goals` / `llm` / `tools` / `systemPrompt` / `sessions` 六个服务，外加 `sessionProjections`。未启用目标模式时，守卫和验证都不会触发。
 - `sessionProjections` 缺失（旧宿主 / 测试 harness）时插件照常加载：不注册投影，`roundFacts` 退回事件扫描，只是浏览器那一行没人给它数据。代码里的门是 `typeof ctx.sessionProjections?.register === 'function'`。测试同时覆盖两条路径——`verdict.test.mjs` 走回退，`projection.test.mjs` 走投影。
-- 配置页另外读浏览器侧的 `remote.models`（`ctx.get`，旧宿主回退 `remote.session.modelCatalog`），都缺了只让选择器退回手填，不影响轮末验证。
+- 配置页另外读浏览器侧的 `remote:models` → `remote.models`（`ctx.get`，旧宿主回退 `remote:session` → `remote.session.modelCatalog`），都缺了只让选择器退回手填，不影响轮末验证。
 - `userQuestions` 也是可选服务：缺失、`askUser:false` 或 `askUserMax:0` 时验证器不注册 `ask_user_question`，Host 的强制提问也得到 `unavailable`（照常停车并写明「无法提问」），其余流程不受影响；headless / 无交互客户端的 profile 不会出现提问框。
 - 验证器调用会产生额外模型请求；路由打不通时每次审计最多两条请求。
 - 停下（无 focus / 预算尽 / 停滞 / 验证器坏）一律 `pause`，不 `block`：目标是停下来等人，不是失败。
