@@ -4,6 +4,14 @@
 
 解决的不是「判完成」，而是「目标指导性逐轮衰减」——用户给了总目标，每轮只完成一小块，几轮之后目标已经没人记得原来要什么了。
 
+## 安装与更新
+
+DSH 插件市场索引 [`market/index.json`](./market/index.json) 以 GitHub 固定提交为安装与更新来源，不再依赖 npm。可直接从 GitHub 安装或更新：
+
+```sh
+dsh plugin --profile web add github:xiaobaga281/dsh-goal-iteration
+```
+
 ## 最近更新
 
 **2.37.0**
@@ -303,4 +311,5 @@ npm run replay  # node tools/replay.mjs tests/fixtures/stream-park-resume.jsonl�
 - [docs/DESIGN.md](docs/DESIGN.md) — 判决表、位置的机制、被否决与已接受的做法
 - [docs/DETAIL.md](docs/DETAIL.md) — 代码落点、时序、踩过的坑（维护者）
 - [project.md](project.md) — 项目志：插件目标、历史问题全录、DSH 规范与本插件遵循方式
+- [market/index.json](market/index.json) — DSH 插件市场索引（GitHub 固定提交来源）
 - [CHANGELOG.md](CHANGELOG.md) — 从 2.18.2 起

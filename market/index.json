@@ -1,0 +1,259 @@
+{
+  "format": 1,
+  "title": {
+    "en": "Goal Iteration Index",
+    "zh": "目标自迭代插件索引"
+  },
+  "description": {
+    "en": "Plugin index for dsh-goal-iteration. Every version is installed and updated from a pinned GitHub commit, without relying on npm.",
+    "zh": "dsh-goal-iteration 的插件索引。所有版本都从固定的 GitHub 提交安装与更新，不依赖 npm。"
+  },
+  "metadata": {
+    "categories": {
+      "workflow": {
+        "title": {
+          "en": "Workflow",
+          "zh": "工作流"
+        }
+      }
+    },
+    "labels": {
+      "goal": {
+        "title": {
+          "en": "Goal",
+          "zh": "目标"
+        }
+      },
+      "verification": {
+        "title": {
+          "en": "Verification",
+          "zh": "验证"
+        }
+      },
+      "automation": {
+        "title": {
+          "en": "Automation",
+          "zh": "自动化"
+        }
+      }
+    }
+  },
+  "plugins": [
+    {
+      "name": "dsh-goal-iteration",
+      "title": {
+        "en": "Goal Iteration",
+        "zh": "目标自迭代"
+      },
+      "description": {
+        "en": "Goal self-iteration: the user's own words stay verbatim, an independent contract fixes the acceptance items, and a verifier judges evidence against it before completing or continuing.",
+        "zh": "目标自迭代：以用户原话锚点为不可改写基准，先用独立合同拆出验收项，再由验证器逐条对照证据判决；通过才收工，未通过自动续轮。"
+      },
+      "icon": "icon.svg",
+      "author": "xiaobaga281",
+      "homepage": "https://github.com/xiaobaga281/dsh-goal-iteration#readme",
+      "repository": {
+        "url": "https://github.com/xiaobaga281/dsh-goal-iteration"
+      },
+      "metadata": {
+        "category": "workflow",
+        "labels": [
+          "goal",
+          "verification",
+          "automation"
+        ]
+      },
+      "versions": [
+        {
+          "version": "2.37.0",
+          "publishTimestamp": 1798073985,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/xiaobaga281/dsh-goal-iteration",
+            "commit": "b37e73e2bac586c9aedc682cfd993c49f2b58391"
+          }
+        },
+        {
+          "version": "2.36.1",
+          "publishTimestamp": 1798067590,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/xiaobaga281/dsh-goal-iteration",
+            "commit": "449a26185292a6fa849470f36930c790a743d32b"
+          }
+        },
+        {
+          "version": "2.34.6",
+          "publishTimestamp": 1797947408,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/xiaobaga281/dsh-goal-iteration",
+            "commit": "ba7bc63b6092fea80e24ce922bb6eae6e67a125b"
+          }
+        },
+        {
+          "version": "2.34.5",
+          "publishTimestamp": 1797940070,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/xiaobaga281/dsh-goal-iteration",
+            "commit": "bc94b8526e2072db6e8c91820559e74356faa0c1"
+          }
+        },
+        {
+          "version": "2.34.2",
+          "publishTimestamp": 1797928459,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/xiaobaga281/dsh-goal-iteration",
+            "commit": "ea16c8021bb18921a4519fc94da9e13fa3f48406"
+          }
+        },
+        {
+          "version": "2.34.1",
+          "publishTimestamp": 1797917819,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/xiaobaga281/dsh-goal-iteration",
+            "commit": "60b183934df7668a092817f49ad6ea158a88c3b1"
+          }
+        },
+        {
+          "version": "2.34.0",
+          "publishTimestamp": 1797841093,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/xiaobaga281/dsh-goal-iteration",
+            "commit": "2370d639fa60864ae30bca9fd39131145d47d840"
+          }
+        },
+        {
+          "version": "2.33.0",
+          "publishTimestamp": 1797320947,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/xiaobaga281/dsh-goal-iteration",
+            "commit": "a3010848511dc5314f69fc78b8651f053401808d"
+          }
+        },
+        {
+          "version": "2.32.2",
+          "publishTimestamp": 1796475949,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/xiaobaga281/dsh-goal-iteration",
+            "commit": "1ffdacde97c156ed52557240337ad7df93aec324"
+          }
+        },
+        {
+          "version": "2.32.1",
+          "publishTimestamp": 1796458041,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/xiaobaga281/dsh-goal-iteration",
+            "commit": "0f30e58196b91f1c5af2523404b10e0531882919"
+          }
+        },
+        {
+          "version": "2.32.0",
+          "publishTimestamp": 1796394567,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/xiaobaga281/dsh-goal-iteration",
+            "commit": "19c2180a5b2a604f2d37b5b72a2f72f7b68c196d"
+          }
+        },
+        {
+          "version": "2.31.0",
+          "publishTimestamp": 1796376272,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/xiaobaga281/dsh-goal-iteration",
+            "commit": "662a6d428b76df929f7c3746020fe31d60dd5e21"
+          }
+        },
+        {
+          "version": "2.30.1",
+          "publishTimestamp": 1796369977,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/xiaobaga281/dsh-goal-iteration",
+            "commit": "10c91f0f9195ea6a64c1d0074a1b64d8a41c27a5"
+          }
+        },
+        {
+          "version": "2.29.0",
+          "publishTimestamp": 1796199345,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/xiaobaga281/dsh-goal-iteration",
+            "commit": "da6627396a10a1225ea0fe4a31b41169caab93fd"
+          }
+        },
+        {
+          "version": "2.28.7",
+          "publishTimestamp": 1796188392,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/xiaobaga281/dsh-goal-iteration",
+            "commit": "1a8686c99e95b8e8495324d5bc2a33af26567e5d"
+          }
+        },
+        {
+          "version": "2.28.5",
+          "publishTimestamp": 1796187710,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/xiaobaga281/dsh-goal-iteration",
+            "commit": "276d0d6d56b75b7a228038a0b738fd1c1da5500a"
+          }
+        },
+        {
+          "version": "2.28.4",
+          "publishTimestamp": 1796187047,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/xiaobaga281/dsh-goal-iteration",
+            "commit": "fc16974ba8f92e0e8b177c2c2c95cab835bd283d"
+          }
+        },
+        {
+          "version": "2.28.3",
+          "publishTimestamp": 1796178642,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/xiaobaga281/dsh-goal-iteration",
+            "commit": "c800f8dd8d5df44a2c547d2b48aafb0d0eaf3fc9"
+          }
+        },
+        {
+          "version": "2.27.1",
+          "publishTimestamp": 1796137748,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/xiaobaga281/dsh-goal-iteration",
+            "commit": "d38a1ecbe9b3a34a65ed4388c487782af6549990"
+          }
+        },
+        {
+          "version": "2.27.0",
+          "publishTimestamp": 1796136724,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/xiaobaga281/dsh-goal-iteration",
+            "commit": "ec781656eb56c1969d90f301e304750042d47425"
+          }
+        },
+        {
+          "version": "2.24.3",
+          "publishTimestamp": 1796124182,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/xiaobaga281/dsh-goal-iteration",
+            "commit": "6fbb6fe91db37e60a785d8d2b3f460fbcd282dee"
+          }
+        }
+      ]
+    }
+  ]
+}

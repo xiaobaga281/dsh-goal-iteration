@@ -40,6 +40,7 @@
     "cordis.patch.yml",
     "locale/*.json",
     "docs",
+    "market",
     "icon.svg",
     "promo",
     "!promo/compare-234/compare@2x.png",
